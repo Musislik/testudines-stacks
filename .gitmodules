@@ -1,0 +1,3 @@
+[submodule "stacks/anteny"]
+	path = stacks/anteny
+	url = https://github.com/Musislik/anteny.git

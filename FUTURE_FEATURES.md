@@ -47,6 +47,7 @@ git fetch origin deploy
 if [ -z "$(git status --porcelain)" ]; then
   PREV_REV=$(git rev-parse HEAD)
   git pull --ff-only origin deploy
+  git submodule update --init --recursive
   CURR_REV=$(git rev-parse HEAD)
 
   # Automatický reload pouze těch stacků, jejichž soubory se změnily:
@@ -63,6 +64,8 @@ else
   echo "Varování: Na serveru byly detekovány lokální změny. Pull pozastaven pro zamezení konfliktů."
 fi
 ```
+
+- **Automatická správa submodulů:** Samotný repozitář (`.gitmodules`) neumí v Gitu automaticky vynutit stažení nově přidaných submodulů při `git pull`. Příkaz `git submodule update --init --recursive` v deploy skriptu proto zajistí jak aktualizaci existujících submodulů, tak inicializaci případných nových (pro ruční práci na serveru lze navíc nastavit `git config submodule.recurse true`; při prvotním provisioningu přes Ansible v `testudines-system` řeší submoduly modul `ansible.builtin.git` automaticky díky výchozímu `recursive: true`).
 
 #### 4. Metody spouštění synchronizace
 - **Systemd Timer / Cron:** Periodická kontrola přímo na hostiteli (např. každých 5 minut). Jednoduché, robustní, nevyžaduje otevírání portů.
