@@ -1,0 +1,52 @@
+services:
+  forgejo:
+    image: codeberg.org/forgejo/forgejo:15 # LTS verze (podpora do 07/2027)
+    container_name: forgejo
+    restart: unless-stopped
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+      - FORGEJO__database__DB_TYPE=sqlite3
+      - FORGEJO__server__DOMAIN=${FORGEJO_DOMAIN:-${TAILSCALE_IP}}
+      - FORGEJO__server__ROOT_URL=${FORGEJO_ROOT_URL:-http://${TAILSCALE_IP}:3030/}
+      - FORGEJO__server__SSH_PORT=2222
+      - FORGEJO__actions__ENABLED=true
+    volumes:
+      - ${FORGEJO_DATA_DIR:-/mnt/data-sync/forgejo}:/data
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      - "127.0.0.1:3030:3000"
+      - "${TAILSCALE_IP}:3030:3000"
+      - "127.0.0.1:2222:22"
+      - "${TAILSCALE_IP}:2222:22"
+    networks:
+      - forgejo-net
+
+  runner:
+    image: code.forgejo.org/forgejo/runner:13
+    container_name: forgejo-runner
+    restart: unless-stopped
+    group_add:
+      - "${DOCKER_GID:-999}"
+    depends_on:
+      - forgejo
+    volumes:
+      - ${FORGEJO_RUNNER_DATA_DIR:-/mnt/data-sync/forgejo-runner}:/data
+      - ./runner-config.yaml:/config.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    working_dir: /data
+    command: daemon --config /config.yaml
+    networks:
+      - forgejo-net
+
+  agent-worker-build:
+    profiles: ["build"]
+    image: agent-worker:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+
+networks:
+  forgejo-net:
+    name: forgejo-net

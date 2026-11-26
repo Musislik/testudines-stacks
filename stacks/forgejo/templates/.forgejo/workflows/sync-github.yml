@@ -1,0 +1,26 @@
+name: Sync Selected Branches to GitHub
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - releases
+
+jobs:
+  mirror-to-github:
+    runs-on: agent-worker
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push Branch to GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_MIRROR_TOKEN }}
+          GH_REPO: ${{ vars.GITHUB_REPO }}
+        run: |
+          GH_REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git"
+          # Forgejo is the single source of truth; fast-forward push fails loudly if GitHub diverged.
+          # Use `git push --force` only if intentional history rewrites on Forgejo must overwrite GitHub.
+          git push "$GH_REMOTE" "HEAD:${{ github.ref }}"

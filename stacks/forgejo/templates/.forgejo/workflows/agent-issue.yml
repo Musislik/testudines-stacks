@@ -1,0 +1,133 @@
+name: AI Agent Worker
+
+on:
+  issues:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+
+jobs:
+  run-agent:
+    if: >
+      (github.event_name == 'issues' && github.event.label.name == 'agent') ||
+      (github.event_name == 'issue_comment' &&
+       startsWith(github.event.comment.body, '/agent') &&
+       github.event.comment.user.login != 'forgejo-agent')
+    runs-on: agent-worker
+    env:
+      GEMINI_API_KEY: ${{ secrets.LLM_API_KEY }}
+      TEA_TOKEN: ${{ secrets.FORGEJO_AGENT_TOKEN }}
+      FORGEJO_URL: ${{ vars.FORGEJO_URL || 'http://forgejo:3000' }}
+      OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL || 'google/gemini-2.5-pro' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.FORGEJO_AGENT_TOKEN }}
+
+      - name: Configure Git and Tea CLI
+        run: |
+          git config user.name "forgejo-agent"
+          git config user.email "agent@forgejo.local"
+          tea login add --name local --url "$FORGEJO_URL" --token "$TEA_TOKEN"
+
+      - name: Prepare Branch and Prompt
+        id: ctx
+        env:
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          IS_PR: ${{ github.event.issue.pull_request != null }}
+        run: |
+          DEFAULT_BRANCH=$(git ls-remote --symref origin HEAD | awk '/^ref:/ {sub("refs/heads/", "", $2); print $2; exit}')
+          if [ -z "$DEFAULT_BRANCH" ]; then
+            if git show-ref --verify --quiet refs/remotes/origin/main; then
+              DEFAULT_BRANCH="main"
+            else
+              DEFAULT_BRANCH="master"
+            fi
+          fi
+
+          if [ "$IS_PR" = "true" ]; then
+            tea pr checkout "$ISSUE_NUM"
+            BRANCH=$(git branch --show-current)
+          else
+            BRANCH="agent/issue-${ISSUE_NUM}"
+            if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+              git fetch origin "$BRANCH"
+              git checkout -B "$BRANCH" "origin/$BRANCH"
+            else
+              git checkout -B "$BRANCH" "origin/$DEFAULT_BRANCH"
+            fi
+          fi
+
+          {
+            echo "branch=$BRANCH"
+            echo "base_branch=$DEFAULT_BRANCH"
+            echo "is_pr=$IS_PR"
+          } >> "$GITHUB_OUTPUT"
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          parts = [
+              "Read AGENTS.md and DEVLOG.md (if present) first and strictly follow all project rules.",
+              f"Task from #{os.environ.get('ISSUE_NUM', '')}: {os.environ.get('ISSUE_TITLE', '')}",
+              "",
+              "Description:",
+              os.environ.get("ISSUE_BODY") or "(empty)",
+          ]
+          comment = (os.environ.get("COMMENT_BODY") or "").strip()
+          if comment:
+              parts.extend(["", "Additional instruction:", comment])
+
+          Path("/tmp/prompt.txt").write_text("\n".join(parts) + "\n", encoding="utf-8")
+          PY
+
+      - name: Execute Headless Agent
+        run: |
+          PROMPT_TEXT=$(cat /tmp/prompt.txt)
+          opencode run --model "$OPENCODE_MODEL" "$PROMPT_TEXT"
+
+      - name: Verify Build / Tests
+        id: verify
+        continue-on-error: true
+        run: |
+          if [ -f Makefile ]; then
+            make test || make
+          elif [ -f pytest.ini ] || [ -d tests ]; then
+            pytest
+          fi
+
+      - name: Commit, Push and Update PR
+        env:
+          ISSUE_NUM: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          BRANCH: ${{ steps.ctx.outputs.branch }}
+          BASE_BRANCH: ${{ steps.ctx.outputs.base_branch }}
+          IS_PR: ${{ steps.ctx.outputs.is_pr }}
+          VERIFY_OK: ${{ steps.verify.outcome }}
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            tea comment "$ISSUE_NUM" "Agent finished without file changes."
+            exit 0
+          fi
+
+          git add -A
+          git commit -m "feat(agent): resolve #${ISSUE_NUM} - ${ISSUE_TITLE}"
+          git push -u origin "$BRANCH"
+
+          if [ "$IS_PR" = "true" ]; then
+            tea comment "$ISSUE_NUM" "Updated \`${BRANCH}\`. Verification status: **${VERIFY_OK}**."
+          else
+            tea pr create --base "$BASE_BRANCH" --head "$BRANCH" \
+              --title "Agent: ${ISSUE_TITLE} (#${ISSUE_NUM})" \
+              --description "Closes #${ISSUE_NUM}. Build/test status: **${VERIFY_OK}**." || true
+          fi
+
+          if [ "$VERIFY_OK" != "success" ]; then
+            tea comment "$ISSUE_NUM" "Changes pushed to \`${BRANCH}\`, but verification failed. Check the Actions log."
+            exit 1
+          fi
