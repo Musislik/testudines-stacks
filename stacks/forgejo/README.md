@@ -28,6 +28,37 @@ docker compose --profile build build
      --name testudines-runner --secret <RUNNER_TOKEN>
    docker compose up -d runner
    ```
-3. Do cílových repozitářů hostovaných ve Forgejo zkopírujte šablony ze složky `templates/` (`.forgejo/workflows/agent-issue.yml`, `.forgejo/workflows/sync-github.yml`, `AGENTS.md`) a v nastavení repozitáře doplňte:
+3. Do cílových repozitářů hostovaných ve Forgejo zkopírujte šablony ze složky `templates/` (`.forgejo/workflows/agent-issue.yml`, případně pro jednotlivé repozitáře `sync-github.yml` / `sync-from-github.yml`, a `AGENTS.md`) a v nastavení repozitáře doplňte:
    - **Secrets:** `LLM_API_KEY`, `FORGEJO_AGENT_TOKEN`, `GITHUB_MIRROR_TOKEN`
    - **Variables:** `GITHUB_REPO`, volitelně `OPENCODE_MODEL`, `FORGEJO_URL`
+
+## Centrální obousměrná synchronizace všech repozitářů (`github-sync`)
+
+Služba `github-sync` v `compose.yaml` umí automaticky obousměrně synchronizovat **všechna ne-forkovaná repozitáře** jednoho vlastníka podle `.env`:
+
+- **Nové repozitáře:** zakládají se obousměrně (nové repo na GitHubu → vytvoří se ve Forgejo se stejným `private` příznakem; nové repo ve Forgejo → vytvoří se na GitHubu jako `private`).
+- **Forky:** přeskakují se na obou stranách.
+- **Větve:**
+  - **GitHub → Forgejo:** synchronizují se **všechny** větve.
+  - **Forgejo → GitHub:** synchronizují se jen větve z `GITHUB_SYNC_PUSH_BRANCHES` (výchozí `main,master,releases`), takže pracovní větve `agent/*` a `sync/*` zůstávají jen ve Forgejo.
+- **Konflikty (divergence):** při souběžných commitech na obou stranách se nic nepřepíše násilím; ve Forgejo se otevře PR z větve `sync/github-<větev>`.
+
+Do `/opt/stacks/forgejo/.env` stačí doplnit:
+
+```env
+GITHUB_MIRROR_OWNER=musislik
+GITHUB_MIRROR_TOKEN=<github_pat_s_pravem_repo_nebo_administration+contents>
+FORGEJO_SYNC_TOKEN=<forgejo_api_token_uctu>
+# Volitelné:
+# FORGEJO_SYNC_OWNER=musislik
+# GITHUB_SYNC_PUSH_BRANCHES=main,master,releases
+# GITHUB_SYNC_INTERVAL=900
+```
+
+A spustit/restartovat službu:
+
+```bash
+docker compose up -d --build github-sync
+# Okamžitý jednorázový běh a kontrola logů:
+docker compose exec github-sync python3 /app/github-sync.py --once
+```

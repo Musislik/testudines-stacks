@@ -1,0 +1,9 @@
+FROM python:3.12-alpine
+
+RUN apk add --no-cache git ca-certificates
+
+COPY git-askpass.sh /usr/local/bin/git-askpass.sh
+RUN chmod 755 /usr/local/bin/git-askpass.sh
+
+WORKDIR /app
+CMD ["python3", "-u", "/app/github-sync.py"]

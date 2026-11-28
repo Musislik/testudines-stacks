@@ -16,6 +16,8 @@ stacks/openttd-server/scenario/
 # Temporary & backup files
 *.bak
 *.tmp
+__pycache__/
+*.py[cod]
 
 # IDE & OS files
 .DS_Store

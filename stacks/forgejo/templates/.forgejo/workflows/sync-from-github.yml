@@ -1,0 +1,92 @@
+name: Sync Selected Branches from GitHub
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  pull-from-github:
+    if: vars.GITHUB_REPO != ''
+    runs-on: agent-worker
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_MIRROR_TOKEN }}
+      GH_REPO: ${{ vars.GITHUB_REPO }}
+      TEA_TOKEN: ${{ secrets.FORGEJO_AGENT_TOKEN }}
+      FORGEJO_URL: ${{ vars.FORGEJO_URL || 'http://forgejo:3000' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.FORGEJO_AGENT_TOKEN }}
+
+      - name: Sync Branches from GitHub (Fast-Forward or PR on Divergence)
+        run: |
+          if [ -z "$GH_REPO" ] || [ -z "$GH_TOKEN" ]; then
+            echo "GITHUB_REPO or GITHUB_MIRROR_TOKEN is not set; skipping."
+            exit 0
+          fi
+
+          GH_URL="https://github.com/${GH_REPO}.git"
+          ASKPASS_SCRIPT=$(mktemp)
+          chmod 700 "$ASKPASS_SCRIPT"
+          cat > "$ASKPASS_SCRIPT" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) echo "x-access-token" ;;
+            *Password*) printf '%s\n' "$GH_TOKEN" ;;
+          esac
+          EOF
+          trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
+
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_ASKPASS="$ASKPASS_SCRIPT"
+
+          tea login add --name local --url "$FORGEJO_URL" --token "$TEA_TOKEN" || true
+
+          for BRANCH in master main releases; do
+            if ! git ls-remote --exit-code --heads "$GH_URL" "$BRANCH" >/dev/null 2>&1; then
+              continue
+            fi
+
+            git fetch "$GH_URL" "refs/heads/${BRANCH}:refs/remotes/github/${BRANCH}"
+            GH_SHA=$(git rev-parse "refs/remotes/github/${BRANCH}")
+
+            if ! git show-ref --verify --quiet "refs/remotes/origin/${BRANCH}"; then
+              echo "Creating missing branch '${BRANCH}' in Forgejo from GitHub (${GH_SHA})."
+              git push origin "refs/remotes/github/${BRANCH}:refs/heads/${BRANCH}"
+              continue
+            fi
+
+            LOCAL_SHA=$(git rev-parse "refs/remotes/origin/${BRANCH}")
+            if [ "$LOCAL_SHA" = "$GH_SHA" ]; then
+              echo "Branch '${BRANCH}' is already in sync (${LOCAL_SHA})."
+              continue
+            fi
+
+            if git merge-base --is-ancestor "$GH_SHA" "$LOCAL_SHA"; then
+              echo "Branch '${BRANCH}' on Forgejo is ahead of GitHub; skipping pull."
+              continue
+            fi
+
+            if git merge-base --is-ancestor "$LOCAL_SHA" "$GH_SHA"; then
+              echo "Fast-forwarding '${BRANCH}' in Forgejo to ${GH_SHA}."
+              git push origin "refs/remotes/github/${BRANCH}:refs/heads/${BRANCH}"
+              continue
+            fi
+
+            SYNC_BRANCH="sync/github-${BRANCH}"
+            if git show-ref --verify --quiet "refs/remotes/origin/${SYNC_BRANCH}"; then
+              SYNC_SHA=$(git rev-parse "refs/remotes/origin/${SYNC_BRANCH}")
+              if [ "$SYNC_SHA" = "$GH_SHA" ]; then
+                echo "Divergence PR branch '${SYNC_BRANCH}' is already at ${GH_SHA}; skipping."
+                continue
+              fi
+            fi
+
+            echo "Branch '${BRANCH}' diverged between Forgejo (${LOCAL_SHA}) and GitHub (${GH_SHA}). Opening sync PR."
+            git push -f origin "refs/remotes/github/${BRANCH}:refs/heads/${SYNC_BRANCH}"
+            tea pr create --base "$BRANCH" --head "$SYNC_BRANCH" \
+              --title "Sync: GitHub ${BRANCH} diverged" \
+              --description "GitHub \`${BRANCH}\` (\`${GH_SHA}\`) diverged from Forgejo \`${BRANCH}\` (\`${LOCAL_SHA}\`). Review and merge to reconcile." || true
+          done

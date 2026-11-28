@@ -47,6 +47,33 @@ services:
       context: .
       dockerfile: Dockerfile.agent
 
+  github-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile.sync
+    image: forgejo-github-sync:latest
+    container_name: forgejo-github-sync
+    restart: unless-stopped
+    depends_on:
+      - forgejo
+    environment:
+      - FORGEJO_INTERNAL_URL=http://forgejo:3000
+      - FORGEJO_SYNC_TOKEN=${FORGEJO_SYNC_TOKEN:-}
+      - FORGEJO_SYNC_OWNER=${FORGEJO_SYNC_OWNER:-}
+      - GITHUB_MIRROR_OWNER=${GITHUB_MIRROR_OWNER:-}
+      - GITHUB_MIRROR_TOKEN=${GITHUB_MIRROR_TOKEN:-}
+      - GITHUB_SYNC_PUSH_BRANCHES=${GITHUB_SYNC_PUSH_BRANCHES:-main,master,releases}
+      - GITHUB_SYNC_INTERVAL=${GITHUB_SYNC_INTERVAL:-900}
+      - GITHUB_SYNC_CACHE_DIR=/cache
+    volumes:
+      - ./github-sync.py:/app/github-sync.py:ro
+      - github-sync-cache:/cache
+    networks:
+      - forgejo-net
+
+volumes:
+  github-sync-cache:
+
 networks:
   forgejo-net:
     name: forgejo-net
