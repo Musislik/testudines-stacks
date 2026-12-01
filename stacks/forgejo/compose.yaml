@@ -36,7 +36,7 @@ services:
       - ./runner-config.yaml:/config.yaml:ro
       - /var/run/docker.sock:/var/run/docker.sock
     working_dir: /data
-    command: daemon --config /config.yaml
+    command: forgejo-runner daemon --config /config.yaml
     networks:
       - forgejo-net
 
