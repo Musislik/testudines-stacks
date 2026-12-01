@@ -16,14 +16,14 @@ jobs:
     runs-on: agent-worker
     env:
       GEMINI_API_KEY: ${{ secrets.LLM_API_KEY }}
-      TEA_TOKEN: ${{ secrets.FORGEJO_AGENT_TOKEN }}
-      FORGEJO_URL: ${{ vars.FORGEJO_URL || 'http://forgejo:3000' }}
+      TEA_TOKEN: ${{ secrets.AGENT_FORGEJO_TOKEN }}
+      FORGEJO_URL: ${{ vars.INTERNAL_FORGEJO_URL || 'http://forgejo:3000' }}
       OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL || 'google/gemini-2.5-pro' }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.FORGEJO_AGENT_TOKEN }}
+          token: ${{ secrets.AGENT_FORGEJO_TOKEN }}
 
       - name: Configure Git and Tea CLI
         run: |

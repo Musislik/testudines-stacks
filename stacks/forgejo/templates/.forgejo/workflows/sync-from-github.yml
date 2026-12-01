@@ -7,18 +7,18 @@ on:
 
 jobs:
   pull-from-github:
-    if: vars.GITHUB_REPO != ''
+    if: vars.GH_MIRROR_REPO != ''
     runs-on: agent-worker
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_MIRROR_TOKEN }}
-      GH_REPO: ${{ vars.GITHUB_REPO }}
-      TEA_TOKEN: ${{ secrets.FORGEJO_AGENT_TOKEN }}
-      FORGEJO_URL: ${{ vars.FORGEJO_URL || 'http://forgejo:3000' }}
+      GH_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
+      GH_REPO: ${{ vars.GH_MIRROR_REPO }}
+      TEA_TOKEN: ${{ secrets.AGENT_FORGEJO_TOKEN }}
+      FORGEJO_URL: ${{ vars.INTERNAL_FORGEJO_URL || 'http://forgejo:3000' }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.FORGEJO_AGENT_TOKEN }}
+          token: ${{ secrets.AGENT_FORGEJO_TOKEN }}
 
       - name: Sync Branches from GitHub (Fast-Forward or PR on Divergence)
         run: |

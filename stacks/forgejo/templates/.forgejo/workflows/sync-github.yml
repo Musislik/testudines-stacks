@@ -17,8 +17,8 @@ jobs:
 
       - name: Push Branch to GitHub
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_MIRROR_TOKEN }}
-          GH_REPO: ${{ vars.GITHUB_REPO }}
+          GH_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
+          GH_REPO: ${{ vars.GH_MIRROR_REPO }}
         run: |
           GH_REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git"
           # Forgejo is the single source of truth; fast-forward push fails loudly if GitHub diverged.
