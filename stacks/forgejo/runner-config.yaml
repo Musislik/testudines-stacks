@@ -16,5 +16,5 @@ server:
   connections:
     testudines:
       url: http://forgejo:3000/
-      uuid: "<UUID_RUNNERU>"
+      uuid: "64376533-3430-3333-3632-353161323439"
       token_url: file:/data/runner-token.txt
