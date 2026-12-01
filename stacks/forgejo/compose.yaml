@@ -71,9 +71,44 @@ services:
     networks:
       - forgejo-net
 
+  nextcloud-notes-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile.sync
+    image: forgejo-nextcloud-notes-sync:latest
+    container_name: forgejo-nextcloud-notes-sync
+    restart: unless-stopped
+    depends_on:
+      - forgejo
+    command: ["python3", "-u", "/app/nextcloud-notes-sync.py"]
+    environment:
+      - FORGEJO_INTERNAL_URL=http://forgejo:3000
+      - FORGEJO_NOTES_TOKEN=${FORGEJO_NOTES_TOKEN:-${FORGEJO_SYNC_TOKEN:-}}
+      - FORGEJO_NOTES_OWNER=${FORGEJO_NOTES_OWNER:-${FORGEJO_SYNC_OWNER:-}}
+      - FORGEJO_NOTES_REPO=${FORGEJO_NOTES_REPO:-notes}
+      - FORGEJO_NOTES_BRANCH=${FORGEJO_NOTES_BRANCH:-main}
+      - FORGEJO_AGENT_LABEL=${FORGEJO_AGENT_LABEL:-agent}
+      - NEXTCLOUD_WEBDAV_URL=${NEXTCLOUD_WEBDAV_URL:-}
+      - NEXTCLOUD_USER=${NEXTCLOUD_USER:-}
+      - NEXTCLOUD_PASSWORD=${NEXTCLOUD_PASSWORD:-}
+      - NEXTCLOUD_HOST_HEADER=${NEXTCLOUD_HOST_HEADER:-}
+      - NOTES_SYNC_INTERVAL=${NOTES_SYNC_INTERVAL:-90}
+      - NOTES_SYNC_CACHE_DIR=/cache
+      - NOTES_INBOX_DIRS=${NOTES_INBOX_DIRS:-}
+      - NOTES_SYNC_EXTRA_IGNORES=${NOTES_SYNC_EXTRA_IGNORES:-}
+    volumes:
+      - ./nextcloud-notes-sync.py:/app/nextcloud-notes-sync.py:ro
+      - nextcloud-notes-sync-cache:/cache
+    networks:
+      - forgejo-net
+      - proxy-tier
+
 volumes:
   github-sync-cache:
+  nextcloud-notes-sync-cache:
 
 networks:
   forgejo-net:
     name: forgejo-net
+  proxy-tier:
+    external: true

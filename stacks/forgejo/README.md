@@ -62,3 +62,39 @@ docker compose up -d --build github-sync
 # Okamžitý jednorázový běh a kontrola logů:
 docker compose exec github-sync python3 /app/github-sync.py --once
 ```
+
+## Obousměrná synchronizace poznámek (`nextcloud-notes-sync`)
+
+Služba `nextcloud-notes-sync` v `compose.yaml` provádí deterministickou 3-way synchronizaci mezi Nextcloud WebDAV (`Poznámky`) a větví `main` repozitáře `musislik/notes` ve Forgejo:
+
+- **Směr Nextcloud ↔ Git (`main`):** synchronizuje přidání, úpravy i mazání podle pravidel `.gitignore` v repozitáři (přes `git check-ignore`, navíc vždy ignoruje `.git` a případné vzory v `NOTES_SYNC_EXTRA_IGNORES`).
+- **Konflikty:** při souběžné změně na obou stranách se `main` nepřepíše; Nextcloud verze se uloží do větve `sync/nextcloud-conflict-<timestamp>` a ve Forgejo se otevře Pull Request.
+- **Hlídání `00_Inbox/`:** pro nové nebo nezpracované `*.md` (bez `dispatched: true` / `#dispatched`) i nově nahrané `*.pdf` v libovolné složce `00_Inbox/` založí ve Forgejo issue s labelem `agent`.
+- **Síť:** kontejner je připojen k `forgejo-net` i `proxy-tier`, takže může komunikovat přímo s `http://nextcloud/remote.php/dav/files/...` (s volitelnou hlavičkou `NEXTCLOUD_HOST_HEADER`, pokud `nextcloud` není v `NEXTCLOUD_TRUSTED_DOMAINS`).
+
+Do `/opt/stacks/forgejo/.env` doplňte:
+
+```env
+FORGEJO_NOTES_REPO=notes
+# Volitelné (výchozí se dědí z FORGEJO_SYNC_TOKEN / FORGEJO_SYNC_OWNER):
+# FORGEJO_NOTES_TOKEN=<forgejo_api_token_uctu>
+# FORGEJO_NOTES_OWNER=musislik
+NEXTCLOUD_WEBDAV_URL=http://nextcloud/remote.php/dav/files/musislik/Poznámky
+NEXTCLOUD_USER=<nextcloud_uzivatel>
+NEXTCLOUD_PASSWORD=<nextcloud_app_password>
+# Pokud `nextcloud` není v NEXTCLOUD_TRUSTED_DOMAINS:
+NEXTCLOUD_HOST_HEADER=testudines-vm.tailfc3888.ts.net
+# Volitelné:
+# NOTES_SYNC_INTERVAL=90
+# NOTES_INBOX_DIRS=00_Inbox,Škola/00_Inbox
+```
+
+Sestavení agenta a spuštění synchronizace:
+
+```bash
+cd /opt/stacks/forgejo
+docker compose --profile build build
+docker compose up -d --build nextcloud-notes-sync
+# Okamžitý jednorázový běh:
+docker compose exec nextcloud-notes-sync python3 /app/nextcloud-notes-sync.py --once
+```

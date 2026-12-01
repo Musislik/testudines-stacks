@@ -5,6 +5,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git curl ca-certificates jq python3 python3-venv build-essential \
     && rm -rf /var/lib/apt/lists/*
 
+# Python tools for PDF extraction, YAML metadata, and math verification
+RUN python3 -m venv /opt/agent-venv \
+    && /opt/agent-venv/bin/pip install --no-cache-dir \
+       pymupdf pyyaml sympy numpy
+
+ENV PATH="/opt/agent-venv/bin:${PATH}"
+
 # Headless agent CLI (alternative: @anthropic-ai/claude-code or @openai/codex)
 RUN npm install -g opencode-ai
 
