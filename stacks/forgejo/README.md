@@ -2,6 +2,8 @@
 
 Tento stack nasazuje Forgejo LTS (`15`) a Forgejo Actions Runner (`13`) s lokálně sestaveným obrazem `agent-worker:latest` (`Dockerfile.agent`).
 
+> Stručný kontrolní seznam pro zprovoznění účtu a nového repozitáře najdete v [REPO_SETUP.md](./REPO_SETUP.md).
+
 ## Síťování a porty
 
 - Web UI / HTTP Git: `127.0.0.1:3030` a `${TAILSCALE_IP}:3030` (interně v kontejneru port `3000`, aby nedocházelo ke kolizi s `stacks/web-client` na portu `3000`).
@@ -10,7 +12,7 @@ Tento stack nasazuje Forgejo LTS (`15`) a Forgejo Actions Runner (`13`) s lokál
 
 ## Sestavení obrazu `agent-worker:latest`
 
-Před prvním spuštěním (nebo při aktualizaci `Dockerfile.agent`) je nutné obraz sestavit:
+Před prvním spuštěním (nebo při aktualizaci `Dockerfile.agent`, případně po `docker system prune -a`, protože v `runner-config.yaml` je `force_pull: false`) je nutné obraz sestavit:
 
 ```bash
 docker compose --profile build build
@@ -20,17 +22,22 @@ docker compose --profile build build
 
 ## Jednorázová inicializace po prvním nasazení
 
-1. Otevřete `http://<TAILSCALE_IP>:3030/`, založte administrátorský účet a zkopírujte registrační token runneru (*Site Administration → Actions → Runners*).
-2. V `/opt/stacks/forgejo` zaregistrujte a nastartujte runner:
+1. Otevřete `http://<TAILSCALE_IP>:3030/`, založte administrátorský účet a vytvořte runner v *Správa webu → Actions → Runners* (*Vytvořit nový runner*), čímž získáte jeho **UUID** a **Token** (alternativně lze použít CLI příkazy `forgejo forgejo-cli actions generate-secret` a `register` uvnitř kontejneru `forgejo`).
+2. Uložte tajný token na disk (kontejner `forgejo-runner` běží pod UID `1000`, proto nastavte práva `0600` pro `1000:1000`):
    ```bash
-   docker compose run --rm runner create-runner-file \
-     --connect --instance http://forgejo:3000 \
-     --name testudines-runner --secret <RUNNER_TOKEN>
+   install -d -m 755 -o 1000 -g 1000 /mnt/data-sync/forgejo-runner
+   printf '%s' '<RUNNER_TOKEN>' > /mnt/data-sync/forgejo-runner/runner-token.txt
+   chown 1000:1000 /mnt/data-sync/forgejo-runner/runner-token.txt
+   chmod 600 /mnt/data-sync/forgejo-runner/runner-token.txt
+   ```
+3. Doplňte získané `uuid` do `runner-config.yaml` pod `server.connections.testudines.uuid` (a pokud v `/mnt/data-sync/forgejo-runner/` zůstal starší soubor `.runner`, odstraňte jej) a nastartujte runner:
+   ```bash
+   cd /opt/stacks/forgejo
    docker compose up -d runner
    ```
-3. Do cílových repozitářů hostovaných ve Forgejo zkopírujte šablony ze složky `templates/` (`.forgejo/workflows/agent-issue.yml`, případně pro jednotlivé repozitáře `sync-github.yml` / `sync-from-github.yml`, a `AGENTS.md`) a v nastavení repozitáře doplňte:
-   - **Secrets:** `LLM_API_KEY`, `FORGEJO_AGENT_TOKEN`, `GITHUB_MIRROR_TOKEN`
-   - **Variables:** `GITHUB_REPO`, volitelně `OPENCODE_MODEL`, `FORGEJO_URL`
+4. Do cílových repozitářů hostovaných ve Forgejo zkopírujte šablony ze složky `templates/` (`.forgejo/workflows/agent-issue.yml`, případně pro jednotlivé repozitáře `sync-github.yml` / `sync-from-github.yml`, a `AGENTS.md`) a v nastavení repozitáře (nebo v **Nastavení účtu → Actions**) doplňte:
+   - **Secrets:** `LLM_API_KEY`, `AGENT_FORGEJO_TOKEN`, případně `GH_MIRROR_TOKEN` *(Forgejo zakazuje prefixy `FORGEJO_`, `GITEA_`, `GITHUB_` v názvech Actions Secrets/Variables)*
+   - **Variables:** `GH_MIRROR_REPO`, volitelně `OPENCODE_MODEL`, `INTERNAL_FORGEJO_URL`
 
 ## Centrální obousměrná synchronizace všech repozitářů (`github-sync`)
 
