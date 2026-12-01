@@ -1,0 +1,12 @@
+version: "3.8"
+services:
+  voter:
+    build: .
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+      - LOGIN_EMAIL=${LOGIN_EMAIL}
+      - LOGIN_PASSWORD=${LOGIN_PASSWORD}
+      - TARGET_OPTION=${TARGET_OPTION}
+      - RAW_COOKIES=${RAW_COOKIES}
+networks: {}

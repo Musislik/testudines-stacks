@@ -1,0 +1,13 @@
+FROM mcr.microsoft.com/playwright/python:v1.63.0-jammy
+
+WORKDIR /app
+
+# Příklad instalace případných dalších závislostí
+# COPY requirements.txt .
+# RUN pip install -r requirements.txt
+
+RUN pip install "setuptools<70.0.0" playwright playwright-stealth==1.0.6
+
+COPY voter.py .
+
+CMD ["python", "voter.py"]
