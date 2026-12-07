@@ -22,7 +22,15 @@ docker compose --profile build build
 
 ## Jednorázová inicializace po prvním nasazení
 
-1. Otevřete `http://<TAILSCALE_IP>:3030/`, založte administrátorský účet a vytvořte runner v *Správa webu → Actions → Runners* (*Vytvořit nový runner*), čímž získáte jeho **UUID** a **Token** (alternativně lze použít CLI příkazy `forgejo forgejo-cli actions generate-secret` a `register` uvnitř kontejneru `forgejo`).
+1. Otevřete `http://<TAILSCALE_IP>:3030/`, založte administrátorský účet a vytvořte runner v *Správa webu → Actions → Runners* (*Vytvořit nový runner*), čímž získáte jeho **UUID** a **Token**.
+   Alternativně lze runner zaregistrovat přes CLI uvnitř běžícího kontejneru `forgejo` (nutno spustit pod uživatelem `git`, nikoliv `root`):
+   ```bash
+   cd /opt/stacks/forgejo
+   SECRET=$(docker compose exec -T -u git forgejo forgejo forgejo-cli actions generate-secret)
+   docker compose exec -T -u git forgejo forgejo forgejo-cli actions register \
+     --name testudines-runner --secret "$SECRET"
+   ```
+   *(Příkaz vypíše **UUID** runneru; tajný token je `$SECRET`.)*
 2. Uložte tajný token na disk (kontejner `forgejo-runner` běží pod UID `1000`, proto nastavte práva `0600` pro `1000:1000`):
    ```bash
    install -d -m 755 -o 1000 -g 1000 /mnt/data-sync/forgejo-runner
@@ -30,10 +38,13 @@ docker compose --profile build build
    chown 1000:1000 /mnt/data-sync/forgejo-runner/runner-token.txt
    chmod 600 /mnt/data-sync/forgejo-runner/runner-token.txt
    ```
-3. Doplňte získané `uuid` do `runner-config.yaml` pod `server.connections.testudines.uuid` (a pokud v `/mnt/data-sync/forgejo-runner/` zůstal starší soubor `.runner`, odstraňte jej) a nastartujte runner:
+3. Doplňte získané `uuid` do `runner-config.yaml` pod `server.connections.testudines.uuid`, odstraňte případný starší soubor `.runner` a nastartujte runner (pokud ještě není sestaven lokální obraz `agent-worker:latest`, nejprve ho sestavte):
    ```bash
+   rm -f /mnt/data-sync/forgejo-runner/.runner
    cd /opt/stacks/forgejo
+   docker compose --profile build build
    docker compose up -d runner
+   docker compose logs --tail=30 runner
    ```
 4. Do cílových repozitářů hostovaných ve Forgejo zkopírujte šablony ze složky `templates/` (`.forgejo/workflows/agent-issue.yml`, případně pro jednotlivé repozitáře `sync-github.yml` / `sync-from-github.yml`, a `AGENTS.md`) a v nastavení repozitáře (nebo v **Nastavení účtu → Actions**) doplňte:
    - **Secrets:** `LLM_API_KEY`, `AGENT_FORGEJO_TOKEN`, případně `GH_MIRROR_TOKEN` *(Forgejo zakazuje prefixy `FORGEJO_`, `GITEA_`, `GITHUB_` v názvech Actions Secrets/Variables)*

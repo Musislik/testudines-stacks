@@ -39,10 +39,11 @@ Stručný souhrn kroků pro zprovoznění celého účtu (jednorázově) a násl
 | `NEXTCLOUD_HOST_HEADER` | Podle potřeby *(pro `notes-sync`)* | Tailscale doména `...ts.net` (pokud `nextcloud` není v `NEXTCLOUD_TRUSTED_DOMAINS`) |
 | `NOTES_SYNC_EXTRA_IGNORES` | Volitelné | např. `.forgejo,.gitignore,AGENTS.md,scripts` |
 
-Po úpravě `.env` na serveru:
+Po úpravě `.env` na serveru sestav obrazy (včetně `agent-worker:latest` s profilem `build`) a spusť Forgejo + sync služby (samotný `runner` se spustí v kroku 4 po doplnění tokenu a UUID):
 ```bash
 cd /opt/stacks/forgejo
-docker compose up -d --build
+docker compose --profile build build
+docker compose up -d --build forgejo github-sync nextcloud-notes-sync
 ```
 
 ### 3. Forgejo Web UI: **Nastavení účtu → Actions**
@@ -59,12 +60,27 @@ docker compose up -d --build
 
 ### 4. Runner
 V *Správa webu → Actions → Runners* ověř, že je `testudines-runner` (štítek `agent-worker`) online. Pokud ne:
-1. Vytvoř runner ve Forgejo UI (*Správa webu → Actions → Runners → Vytvořit nový runner*), nebo vygeneruj tajemství a registruj přes `forgejo forgejo-cli actions register`.
-2. Zapiš získaný token do `/mnt/data-sync/forgejo-runner/runner-token.txt` (bez koncového odřádkování, vlastník `1000:1000`, práva `0600`) a `uuid` doplň do `runner-config.yaml`.
-3. V `/opt/stacks/forgejo` spusť (případně po `docker system prune -a` nejprve znovu sestav `agent-worker:latest`):
+1. Vytvoř runner ve Forgejo UI (*Správa webu → Actions → Runners → Vytvořit nový runner*), nebo ho zaregistruj přes CLI v kontejneru `forgejo` (nutno pod uživatelem `-u git`):
    ```bash
+   cd /opt/stacks/forgejo
+   SECRET=$(docker compose exec -T -u git forgejo forgejo forgejo-cli actions generate-secret)
+   docker compose exec -T -u git forgejo forgejo forgejo-cli actions register \
+     --name testudines-runner --secret "$SECRET"
+   ```
+2. Zapiš získaný token (případně `"$SECRET"`) do `runner-token.txt` se správným vlastníkem `1000:1000` a doplň vypsané `uuid` do `runner-config.yaml`:
+   ```bash
+   install -d -m 755 -o 1000 -g 1000 /mnt/data-sync/forgejo-runner
+   printf '%s' '<RUNNER_TOKEN>' > /mnt/data-sync/forgejo-runner/runner-token.txt
+   chown 1000:1000 /mnt/data-sync/forgejo-runner/runner-token.txt
+   chmod 600 /mnt/data-sync/forgejo-runner/runner-token.txt
+   ```
+3. Odstraň případný starší soubor `.runner`, spusť runner a ověř log (po `docker system prune -a` je nutné znovu pustit i `docker compose --profile build build`):
+   ```bash
+   rm -f /mnt/data-sync/forgejo-runner/.runner
+   cd /opt/stacks/forgejo
    docker compose --profile build build
    docker compose up -d runner
+   docker compose logs --tail=30 runner
    ```
 
 ---
