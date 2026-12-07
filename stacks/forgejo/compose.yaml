@@ -53,6 +53,7 @@ services:
       dockerfile: Dockerfile.sync
     image: forgejo-github-sync:latest
     container_name: forgejo-github-sync
+    init: true
     restart: unless-stopped
     depends_on:
       - forgejo
@@ -77,6 +78,7 @@ services:
       dockerfile: Dockerfile.sync
     image: forgejo-nextcloud-notes-sync:latest
     container_name: forgejo-nextcloud-notes-sync
+    init: true
     restart: unless-stopped
     depends_on:
       - forgejo
