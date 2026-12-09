@@ -1,0 +1,529 @@
+"""Vault Git operations, worktree isolation, Anti-Balast Split Rule, and Diff Review actions."""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from app.db import StudyDatabase
+
+ALLOWED_NOTE_PREFIXES = (
+    "01_Zdroje/",
+    "02_Koncepty/",
+    "03_MOC/",
+    "04_Zkouska/",
+    "05_Priklady/",
+)
+ALLOWED_ATTACHMENT_RE = re.compile(r"^99_Prilohy/[A-Za-z0-9_.-]+_(Imgs|Calc)/.+$")
+
+
+def is_allowed_auto_new_path(rel_path: str) -> bool:
+    rel = rel_path.lstrip("/")
+    if rel.startswith(ALLOWED_NOTE_PREFIXES) and rel.lower().endswith(".md"):
+        return True
+    if ALLOWED_ATTACHMENT_RE.match(rel):
+        return True
+    return False
+
+
+def enforce_rozpracovano_status(markdown_text: str) -> str:
+    """Force 'status: rozpracovano' inside YAML frontmatter for newly created notes."""
+    lines = markdown_text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return markdown_text
+    end_idx = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx is None:
+        return markdown_text
+
+    fm_lines = lines[1:end_idx]
+    note_type = ""
+    status_idx = None
+    for idx, line in enumerate(fm_lines):
+        if re.match(r"^\s*typ\s*:", line):
+            note_type = line.split(":", 1)[1].strip().strip("\"'").lower()
+        if re.match(r"^\s*status\s*:", line):
+            status_idx = idx
+
+    if note_type in {"moc", "zkouska"} and status_idx is None:
+        return markdown_text
+
+    newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
+    if status_idx is not None:
+        fm_lines[status_idx] = f"status: rozpracovano{newline}"
+    else:
+        fm_lines.append(f"status: rozpracovano{newline}")
+
+    return "".join([lines[0], *fm_lines, *lines[end_idx:]])
+
+
+def compute_unified_diff(rel_path: str, original: str, proposed: str) -> str:
+    diff_lines = difflib.unified_diff(
+        original.splitlines(keepends=True),
+        proposed.splitlines(keepends=True),
+        fromfile=f"a/{rel_path}",
+        tofile=f"b/{rel_path}",
+    )
+    return "".join(diff_lines)
+
+
+def _ascii_commit_message(prefix: str, subject: str, title: str) -> str:
+    raw = f"{subject} {title}".strip()
+    ascii_part = raw.encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-zA-Z0-9 _./:-]+", "", ascii_part).strip() or "update study notes"
+    scope = re.sub(r"[^a-z0-9_-]+", "", subject.lower()) or "notes"
+    return f"{prefix}({scope}): {cleaned[:64]}"
+
+
+class VaultManager:
+    """Manages vault validation, isolated worktrees in /work, Split Rule, and Diff Review."""
+
+    def __init__(self, vault_dir: Path | str, work_dir: Path | str, db: StudyDatabase):
+        self.vault_dir = Path(vault_dir)
+        self.work_dir = Path(work_dir)
+        self.db = db
+        (self.work_dir / "worktrees").mkdir(parents=True, exist_ok=True)
+        (self.work_dir / "uploads").mkdir(parents=True, exist_ok=True)
+        (self.work_dir / "tmp").mkdir(parents=True, exist_ok=True)
+        (self.work_dir / "exports").mkdir(parents=True, exist_ok=True)
+
+    def _run_git(self, args: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+        target_cwd = cwd or self.vault_dir
+        cmd = [
+            "git",
+            "-c",
+            "safe.directory=*",
+            "-c",
+            "user.name=study-hub",
+            "-c",
+            "user.email=study-hub@testudines.local",
+            *args,
+        ]
+        proc = subprocess.run(cmd, cwd=str(target_cwd), capture_output=True, text=True, check=False)
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        return proc
+
+    def ensure_git_ready(self) -> None:
+        if not self.vault_dir.exists():
+            raise FileNotFoundError(f"Vault directory does not exist: {self.vault_dir}")
+        if not (self.vault_dir / ".git").exists():
+            self._run_git(["init", "-b", "main"])
+        has_head = self._run_git(["rev-parse", "--verify", "HEAD"], check=False).returncode == 0
+        if not has_head:
+            self._run_git(["add", "-A"])
+            self._run_git(["commit", "--allow-empty", "-m", "chore(vault): initialize study vault"])
+
+    def run_validator(self, root: Path | None = None, verify_calc: bool = True) -> tuple[bool, str]:
+        target_root = root or self.vault_dir
+        validator = target_root / "scripts" / "validate_notes.py"
+        if not validator.is_file():
+            validator = self.vault_dir / "scripts" / "validate_notes.py"
+        if not validator.is_file():
+            return False, f"Missing validator script at {target_root / 'scripts' / 'validate_notes.py'}"
+
+        cmd = [sys.executable, str(validator), "--root", str(target_root)]
+        if verify_calc:
+            cmd.append("--verify-calc")
+        proc = subprocess.run(cmd, cwd=str(target_root), capture_output=True, text=True, check=False)
+        output = (proc.stdout + "\n" + proc.stderr).strip()
+        return proc.returncode == 0, output
+
+    @staticmethod
+    def snapshot_files(root: Path) -> dict[str, bytes]:
+        """Hash non-hidden vault files for fast post-job diff detection."""
+        hashes: dict[str, bytes] = {}
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                continue
+            if rel.as_posix().endswith(".pdf"):
+                continue
+            hashes[rel.as_posix()] = hashlib.sha256(path.read_bytes()).digest()
+        return hashes
+
+    @contextmanager
+    def isolated_worktree(self, job_id: int) -> Iterator[Path]:
+        """Create a detached Git worktree inside /work/worktrees/job-<id> (on data-nosync)."""
+        self.ensure_git_ready()
+        wt_path = self.work_dir / "worktrees" / f"job-{job_id}"
+        if wt_path.exists():
+            self._run_git(["worktree", "remove", "--force", str(wt_path)], check=False)
+            shutil.rmtree(wt_path, ignore_errors=True)
+        self._run_git(["worktree", "prune"], check=False)
+        self._run_git(["worktree", "add", "--detach", str(wt_path), "HEAD"])
+
+        # Ensure standard vault directories and existing empty subdirs (e.g., 05_Priklady, 99_Prilohy/*_Calc) exist in worktree.
+        for std_dir in ("00_Inbox", "01_Zdroje", "02_Koncepty", "03_MOC", "04_Zkouska", "05_Priklady", "99_Prilohy"):
+            (wt_path / std_dir).mkdir(parents=True, exist_ok=True)
+        att_root = self.vault_dir / "99_Prilohy"
+        if att_root.is_dir():
+            for child in att_root.iterdir():
+                if child.is_dir():
+                    (wt_path / "99_Prilohy" / child.name).mkdir(parents=True, exist_ok=True)
+
+        # Overlay any uncommitted local edits/notes (e.g. recently synced via Syncthing) into the worktree.
+        status_proc = self._run_git(["status", "--porcelain", "-uall"], check=False)
+        for line in status_proc.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel = line[3:].strip().strip('"')
+            if " -> " in rel:
+                rel = rel.split(" -> ", 1)[1].strip()
+            src = self.vault_dir / rel
+            dst = wt_path / rel
+            if src.is_file() and not rel.endswith(".pdf"):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+        try:
+            yield wt_path
+        finally:
+            self._run_git(["worktree", "remove", "--force", str(wt_path)], check=False)
+            shutil.rmtree(wt_path, ignore_errors=True)
+            self._run_git(["worktree", "prune"], check=False)
+
+    def apply_worktree_outputs(
+        self,
+        *,
+        wt_path: Path,
+        before_snapshot: dict[str, bytes],
+        job_id: int,
+        subject: str,
+        title: str,
+        auditor_notes: str = "",
+        rework_diff_id: int | None = None,
+    ) -> dict[str, Any]:
+        """
+        Enforce the Anti-Balast Split Rule:
+        - New allowed files -> written directly to /vault (with status: rozpracovano), validated, committed.
+        - Modified existing .md files -> NOT written to /vault; staged in pending_diffs for user review.
+        """
+        after_snapshot = self.snapshot_files(wt_path)
+        changed_paths = [
+            rel
+            for rel, digest in sorted(after_snapshot.items())
+            if before_snapshot.get(rel) != digest
+        ]
+
+        if not changed_paths:
+            return {"committed_files": [], "staged_diffs": [], "ignored_files": []}
+
+        # Validate full candidate state inside worktree first (including --verify-calc).
+        # Enforce status: rozpracovano on new .md files inside worktree before validation.
+        new_files: list[str] = []
+        modified_md_files: list[str] = []
+        ignored_files: list[str] = []
+
+        for rel in changed_paths:
+            vault_target = self.vault_dir / rel
+            wt_file = wt_path / rel
+            if not vault_target.exists():
+                if is_allowed_auto_new_path(rel):
+                    if rel.lower().endswith(".md"):
+                        content = wt_file.read_text(encoding="utf-8")
+                        wt_file.write_text(enforce_rozpracovano_status(content), encoding="utf-8")
+                    new_files.append(rel)
+                else:
+                    ignored_files.append(rel)
+            else:
+                if rel.lower().endswith(".md"):
+                    modified_md_files.append(rel)
+                else:
+                    ignored_files.append(rel)
+
+        val_ok, val_output = self.run_validator(root=wt_path, verify_calc=True)
+        if not val_ok:
+            raise ValueError(f"Worktree validation failed:\n{val_output}")
+
+        committed_files: list[str] = []
+        if new_files:
+            for rel in new_files:
+                dst = self.vault_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(wt_path / rel, dst)
+            val_vault_ok, val_vault_out = self.run_validator(root=self.vault_dir, verify_calc=True)
+            if not val_vault_ok:
+                for rel in new_files:
+                    target = self.vault_dir / rel
+                    if target.exists():
+                        target.unlink()
+                raise ValueError(f"Vault validation failed after applying new files:\n{val_vault_out}")
+
+            self._run_git(["add", *new_files])
+            diff_staged = self._run_git(["diff", "--cached", "--name-only"])
+            if diff_staged.stdout.strip():
+                msg = _ascii_commit_message("feat", subject, title)
+                self._run_git(["commit", "-m", msg])
+            committed_files = list(new_files)
+
+        staged_diffs: list[dict[str, Any]] = []
+        for rel in modified_md_files:
+            orig_text = (self.vault_dir / rel).read_text(encoding="utf-8")
+            prop_text = (wt_path / rel).read_text(encoding="utf-8")
+            if orig_text == prop_text:
+                continue
+            unified = compute_unified_diff(rel, orig_text, prop_text)
+
+            if rework_diff_id is not None:
+                existing = self.db.get_diff(rework_diff_id)
+                if existing and existing["file_path"] == rel:
+                    updated = self.db.update_diff(
+                        rework_diff_id,
+                        job_id=job_id,
+                        proposed_content=prop_text,
+                        unified_diff=unified,
+                        auditor_notes=auditor_notes or existing.get("auditor_notes", ""),
+                        status="pending",
+                    )
+                    if updated:
+                        staged_diffs.append(updated)
+                        continue
+
+            created = self.db.create_diff(
+                job_id=job_id,
+                file_path=rel,
+                original_content=orig_text,
+                proposed_content=prop_text,
+                unified_diff=unified,
+                auditor_notes=auditor_notes,
+                status="pending",
+            )
+            staged_diffs.append(created)
+
+        return {
+            "committed_files": committed_files,
+            "staged_diffs": staged_diffs,
+            "ignored_files": ignored_files,
+        }
+
+    def apply_distill_submission(
+        self,
+        *,
+        subject: str,
+        title: str,
+        target_path: str,
+        content: str,
+        auditor_notes: str = "",
+        calc_scripts: list[dict[str, str]] | None = None,
+        force_diff: bool = False,
+    ) -> dict[str, Any]:
+        """Process a direct chat-distill submission using the same Split Rule + validation."""
+        self.ensure_git_ready()
+        clean_target = target_path.strip().lstrip("/")
+        if not clean_target:
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", title.strip()) or "distilled_note"
+            clean_target = f"05_Priklady/{subject.strip()} - {slug}.md"
+
+        job = self.db.create_job(
+            job_type="chat_distill",
+            subject=subject,
+            title=title,
+            prompt=f"Direct chat distillation to {clean_target}",
+            provider="antigravity-chat",
+            schedule_mode="immediate",
+            target_path=clean_target,
+            status="running",
+        )
+
+        try:
+            before = self.snapshot_files(self.vault_dir)
+            with self.isolated_worktree(job["id"]) as wt_path:
+                for script in calc_scripts or []:
+                    s_rel = str(script.get("path", "")).strip().lstrip("/")
+                    s_code = str(script.get("content", ""))
+                    if not s_rel or not ALLOWED_ATTACHMENT_RE.match(s_rel):
+                        raise ValueError(f"Invalid calc script path: '{s_rel}'")
+                    s_dst = wt_path / s_rel
+                    s_dst.parent.mkdir(parents=True, exist_ok=True)
+                    s_dst.write_text(s_code, encoding="utf-8")
+
+                t_dst = wt_path / clean_target
+                existed_in_vault = (self.vault_dir / clean_target).exists()
+                t_dst.parent.mkdir(parents=True, exist_ok=True)
+                t_dst.write_text(content, encoding="utf-8")
+
+                if force_diff and not existed_in_vault:
+                    val_ok, val_out = self.run_validator(root=wt_path, verify_calc=True)
+                    if not val_ok:
+                        raise ValueError(f"Validation failed:\n{val_out}")
+                    unified = compute_unified_diff(clean_target, "", content)
+                    diff = self.db.create_diff(
+                        job_id=job["id"],
+                        file_path=clean_target,
+                        original_content="",
+                        proposed_content=enforce_rozpracovano_status(content),
+                        unified_diff=unified,
+                        auditor_notes=auditor_notes,
+                        status="pending",
+                    )
+                    outcome = {"committed_files": [], "staged_diffs": [diff], "ignored_files": []}
+                else:
+                    outcome = self.apply_worktree_outputs(
+                        wt_path=wt_path,
+                        before_snapshot=before,
+                        job_id=job["id"],
+                        subject=subject,
+                        title=title,
+                        auditor_notes=auditor_notes,
+                    )
+
+            self.db.update_job(
+                job["id"],
+                status="completed",
+                result_summary=f"committed={len(outcome['committed_files'])}, diffs={len(outcome['staged_diffs'])}",
+                created_files=outcome["committed_files"],
+            )
+            return {"job_id": job["id"], **outcome}
+        except Exception as exc:
+            self.db.update_job(job["id"], status="failed", error_message=str(exc))
+            raise
+
+    # ------------------------------------------------------------------
+    # 4 Diff Review Actions
+    # ------------------------------------------------------------------
+    def _write_and_commit_diff_content(
+        self,
+        diff: dict[str, Any],
+        new_content: str,
+        commit_msg: str,
+    ) -> None:
+        self.ensure_git_ready()
+        rel = diff["file_path"]
+        target = self.vault_dir / rel
+        existed = target.exists()
+        prev_content = target.read_text(encoding="utf-8") if existed else None
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(new_content, encoding="utf-8")
+        val_ok, val_output = self.run_validator(root=self.vault_dir, verify_calc=True)
+        if not val_ok:
+            if existed and prev_content is not None:
+                target.write_text(prev_content, encoding="utf-8")
+            elif target.exists():
+                target.unlink()
+            raise ValueError(f"Validation failed:\n{val_output}")
+
+        self._run_git(["add", rel])
+        staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
+        if staged:
+            self._run_git(["commit", "-m", commit_msg])
+
+    def approve_diff(self, diff_id: int) -> dict[str, Any]:
+        diff = self.db.get_diff(diff_id)
+        if not diff:
+            raise KeyError(f"Diff #{diff_id} not found")
+        if diff["status"] not in {"pending", "reworking"}:
+            raise ValueError(f"Diff #{diff_id} is already '{diff['status']}'")
+
+        self._write_and_commit_diff_content(
+            diff,
+            diff["proposed_content"],
+            f"docs(notes): approve study hub diff #{diff_id}",
+        )
+        updated = self.db.update_diff(diff_id, status="approved")
+        assert updated is not None
+        return updated
+
+    def manual_edit_diff(self, diff_id: int, edited_content: str) -> dict[str, Any]:
+        diff = self.db.get_diff(diff_id)
+        if not diff:
+            raise KeyError(f"Diff #{diff_id} not found")
+        if diff["status"] not in {"pending", "reworking"}:
+            raise ValueError(f"Diff #{diff_id} is already '{diff['status']}'")
+
+        self._write_and_commit_diff_content(
+            diff,
+            edited_content,
+            f"docs(notes): apply manually edited diff #{diff_id}",
+        )
+        new_unified = compute_unified_diff(diff["file_path"], diff["original_content"], edited_content)
+        updated = self.db.update_diff(
+            diff_id,
+            proposed_content=edited_content,
+            unified_diff=new_unified,
+            status="approved",
+        )
+        assert updated is not None
+        return updated
+
+    def rework_diff(self, diff_id: int, feedback: str, provider: str | None = None) -> dict[str, Any]:
+        diff = self.db.get_diff(diff_id)
+        if not diff:
+            raise KeyError(f"Diff #{diff_id} not found")
+        if not feedback.strip():
+            raise ValueError("Rework feedback cannot be empty")
+
+        orig_job = self.db.get_job(diff["job_id"]) if diff.get("job_id") else None
+        chosen_provider = (
+            provider
+            or (orig_job["provider"] if orig_job and orig_job["provider"] in {"agy", "gemini-api", "claude-api"} else None)
+            or self.db.get_setting("default_provider", "agy")
+        )
+        subject = (orig_job["subject"] if orig_job else "") or Path(diff["file_path"]).stem
+        prompt = (
+            f"Rework proposed diff #{diff_id} for `{diff['file_path']}` based on user feedback.\n"
+            f"User feedback: {feedback.strip()}\n\n"
+            f"Original file content:\n```markdown\n{diff['original_content']}\n```\n\n"
+            f"Previous proposed content:\n```markdown\n{diff['proposed_content']}\n```\n"
+        )
+        new_job = self.db.create_job(
+            job_type="rework_diff",
+            subject=subject,
+            title=f"Rework #{diff_id}: {Path(diff['file_path']).name}",
+            prompt=prompt,
+            provider=chosen_provider,
+            schedule_mode="immediate",
+            allow_api_fallback=bool(orig_job["allow_api_fallback"]) if orig_job else False,
+            target_path=f"{diff_id}:{diff['file_path']}",
+        )
+        updated = self.db.update_diff(diff_id, status="reworking", feedback=feedback.strip())
+        return {"diff": updated, "job": new_job}
+
+    def reject_diff(self, diff_id: int) -> dict[str, Any]:
+        diff = self.db.get_diff(diff_id)
+        if not diff:
+            raise KeyError(f"Diff #{diff_id} not found")
+        updated = self.db.update_diff(diff_id, status="rejected")
+        assert updated is not None
+        return updated
+
+    # ------------------------------------------------------------------
+    # Calc scripts & stats helpers
+    # ------------------------------------------------------------------
+    def list_calc_scripts(self) -> list[dict[str, str]]:
+        attachments = self.vault_dir / "99_Prilohy"
+        if not attachments.is_dir():
+            return []
+        items: list[dict[str, str]] = []
+        for script in sorted(attachments.glob("*_Calc/*.py")):
+            rel = script.relative_to(self.vault_dir).as_posix()
+            items.append(
+                {
+                    "path": rel,
+                    "subject": script.parent.name.removesuffix("_Calc"),
+                    "name": script.name,
+                    "size_bytes": str(script.stat().st_size),
+                }
+            )
+        return items
+
+    def count_notes(self) -> int:
+        count = 0
+        for folder in ("01_Zdroje", "02_Koncepty", "03_MOC", "04_Zkouska", "05_Priklady"):
+            d = self.vault_dir / folder
+            if d.is_dir():
+                count += sum(1 for _ in d.rglob("*.md"))
+        return count

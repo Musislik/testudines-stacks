@@ -1,0 +1,387 @@
+"""SQLite WAL storage for Study Hub jobs, pending diffs, and runtime settings."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class StudyDatabase:
+    """Thread-safe SQLite store (WAL mode) for jobs, pending_diffs, and settings."""
+
+    def __init__(self, db_path: Path | str, default_provider: str = "agy", default_drain_window: str = "22:00-07:00"):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.default_provider = default_provider
+        self.default_drain_window = default_drain_window
+        self._init_schema()
+
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    job_type TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    schedule_mode TEXT NOT NULL DEFAULT 'immediate',
+                    allow_api_fallback INTEGER NOT NULL DEFAULT 0,
+                    attachment_path TEXT NOT NULL DEFAULT '',
+                    target_path TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    logs TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    result_summary TEXT NOT NULL DEFAULT '',
+                    created_files_json TEXT NOT NULL DEFAULT '[]'
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_jobs_status_mode
+                    ON jobs(status, schedule_mode, created_at);
+
+                CREATE TABLE IF NOT EXISTS pending_diffs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    original_content TEXT NOT NULL,
+                    proposed_content TEXT NOT NULL,
+                    unified_diff TEXT NOT NULL,
+                    auditor_notes TEXT NOT NULL DEFAULT '',
+                    feedback TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending'
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_diffs_status_created
+                    ON pending_diffs(status, created_at);
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            defaults = {
+                "default_provider": self.default_provider,
+                "agy_drain_window": self.default_drain_window,
+                "gemini_model": "gemini-2.5-pro",
+                "claude_model": "claude-3-7-sonnet-latest",
+                "drain_trigger_requested": "0",
+            }
+            for k, v in defaults.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?, ?, ?)",
+                    (k, v, now),
+                )
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        if "created_files_json" in d:
+            try:
+                d["created_files"] = json.loads(d["created_files_json"])
+            except json.JSONDecodeError:
+                d["created_files"] = []
+        return d
+
+    # ------------------------------------------------------------------
+    # Settings
+    # ------------------------------------------------------------------
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+
+    def get_all_settings(self) -> dict[str, str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall()
+            return {str(r["key"]): str(r["value"]) for r in rows}
+
+    # ------------------------------------------------------------------
+    # Jobs
+    # ------------------------------------------------------------------
+    def create_job(
+        self,
+        *,
+        job_type: str,
+        subject: str,
+        title: str,
+        prompt: str,
+        provider: str = "agy",
+        schedule_mode: str = "immediate",
+        allow_api_fallback: bool = False,
+        attachment_path: str = "",
+        target_path: str = "",
+        status: str = "queued",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO jobs(
+                    created_at, updated_at, job_type, subject, title, prompt,
+                    provider, schedule_mode, allow_api_fallback,
+                    attachment_path, target_path, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    now,
+                    job_type,
+                    subject.strip(),
+                    title.strip(),
+                    prompt,
+                    provider.strip(),
+                    schedule_mode.strip(),
+                    1 if allow_api_fallback else 0,
+                    attachment_path,
+                    target_path,
+                    status,
+                ),
+            )
+            job_id = int(cur.lastrowid)
+        job = self.get_job(job_id)
+        assert job is not None
+        return job
+
+    def get_job(self, job_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_dict(row)
+
+    def list_jobs(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows if r is not None]
+
+    def list_queued_jobs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'queued' ORDER BY id ASC"
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows if r is not None]
+
+    def claim_job(self, job_id: int) -> bool:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
+                (now, job_id),
+            )
+            return cur.rowcount == 1
+
+    def append_job_log(self, job_id: int, line: str) -> None:
+        now = utc_now_iso()
+        chunk = line.rstrip("\n") + "\n"
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET logs = logs || ?, updated_at = ? WHERE id = ?",
+                (chunk, now, job_id),
+            )
+
+    def update_job(
+        self,
+        job_id: int,
+        *,
+        status: str | None = None,
+        provider: str | None = None,
+        schedule_mode: str | None = None,
+        error_message: str | None = None,
+        result_summary: str | None = None,
+        created_files: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        fields: list[str] = ["updated_at = ?"]
+        params: list[Any] = [utc_now_iso()]
+        if status is not None:
+            fields.append("status = ?")
+            params.append(status)
+        if provider is not None:
+            fields.append("provider = ?")
+            params.append(provider)
+        if schedule_mode is not None:
+            fields.append("schedule_mode = ?")
+            params.append(schedule_mode)
+        if error_message is not None:
+            fields.append("error_message = ?")
+            params.append(error_message)
+        if result_summary is not None:
+            fields.append("result_summary = ?")
+            params.append(result_summary)
+        if created_files is not None:
+            fields.append("created_files_json = ?")
+            params.append(json.dumps(created_files))
+        params.append(job_id)
+
+        with self._connect() as conn:
+            conn.execute(f"UPDATE jobs SET {', '.join(fields)} WHERE id = ?", params)
+        return self.get_job(job_id)
+
+    def promote_drain_jobs(self) -> int:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'queued', schedule_mode = 'immediate', updated_at = ?
+                WHERE (status = 'queued' AND schedule_mode = 'drain')
+                   OR (status = 'paused_quota')
+                """,
+                (now,),
+            )
+            return int(cur.rowcount)
+
+    def retry_job(self, job_id: int) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'queued', schedule_mode = 'immediate', error_message = '', updated_at = ?
+                WHERE id = ? AND status IN ('paused_quota', 'failed')
+                """,
+                (now, job_id),
+            )
+        return self.get_job(job_id)
+
+    # ------------------------------------------------------------------
+    # Pending Diffs
+    # ------------------------------------------------------------------
+    def create_diff(
+        self,
+        *,
+        job_id: int | None,
+        file_path: str,
+        original_content: str,
+        proposed_content: str,
+        unified_diff: str,
+        auditor_notes: str = "",
+        status: str = "pending",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO pending_diffs(
+                    job_id, created_at, updated_at, file_path,
+                    original_content, proposed_content, unified_diff,
+                    auditor_notes, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    now,
+                    now,
+                    file_path,
+                    original_content,
+                    proposed_content,
+                    unified_diff,
+                    auditor_notes,
+                    status,
+                ),
+            )
+            diff_id = int(cur.lastrowid)
+        diff = self.get_diff(diff_id)
+        assert diff is not None
+        return diff
+
+    def get_diff(self, diff_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM pending_diffs WHERE id = ?", (diff_id,)).fetchone()
+            return self._row_to_dict(row)
+
+    def list_diffs(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM pending_diffs WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM pending_diffs ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            return [self._row_to_dict(r) for r in rows if r is not None]
+
+    def update_diff(
+        self,
+        diff_id: int,
+        *,
+        status: str | None = None,
+        proposed_content: str | None = None,
+        unified_diff: str | None = None,
+        auditor_notes: str | None = None,
+        feedback: str | None = None,
+        job_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        fields: list[str] = ["updated_at = ?"]
+        params: list[Any] = [utc_now_iso()]
+        if status is not None:
+            fields.append("status = ?")
+            params.append(status)
+        if proposed_content is not None:
+            fields.append("proposed_content = ?")
+            params.append(proposed_content)
+        if unified_diff is not None:
+            fields.append("unified_diff = ?")
+            params.append(unified_diff)
+        if auditor_notes is not None:
+            fields.append("auditor_notes = ?")
+            params.append(auditor_notes)
+        if feedback is not None:
+            fields.append("feedback = ?")
+            params.append(feedback)
+        if job_id is not None:
+            fields.append("job_id = ?")
+            params.append(job_id)
+        params.append(diff_id)
+
+        with self._connect() as conn:
+            conn.execute(f"UPDATE pending_diffs SET {', '.join(fields)} WHERE id = ?", params)
+        return self.get_diff(diff_id)

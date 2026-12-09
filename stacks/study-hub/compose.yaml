@@ -1,0 +1,42 @@
+services:
+  syncthing:
+    image: syncthing/syncthing:latest
+    container_name: study-syncthing
+    hostname: testudines-study
+    restart: unless-stopped
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/Prague
+    ports:
+      - "127.0.0.1:8384:8384"
+      - "${TAILSCALE_IP}:8384:8384"
+      - "22000:22000/tcp"
+      - "22000:22000/udp"
+    volumes:
+      - ${STUDY_SYNCTHING_CONFIG_DIR:-/mnt/data-sync/study-syncthing}:/var/syncthing/config
+      - ${STUDY_VAULT_DIR:-/mnt/data-sync/study-vault}:/var/syncthing/study-vault
+
+  study-hub:
+    build: .
+    image: study-hub:latest
+    container_name: study-hub
+    user: "1000:1000"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3040:3040"
+      - "${TAILSCALE_IP}:3040:3040"
+    volumes:
+      - ${STUDY_VAULT_DIR:-/mnt/data-sync/study-vault}:/vault
+      - ${STUDY_HUB_DATA_DIR:-/mnt/data-sync/study-hub}:/data
+      - ${STUDY_HUB_WORK_DIR:-/mnt/data-nosync/study-hub-work}:/work
+    environment:
+      - TZ=Europe/Prague
+      - HOME=/data/home
+      - STUDY_VAULT_DIR=/vault
+      - STUDY_HUB_DATA_DIR=/data
+      - STUDY_HUB_WORK_DIR=/work
+      - GEMINI_API_KEY=${STUDY_HUB_GEMINI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${STUDY_HUB_ANTHROPIC_API_KEY:-}
+      - DEFAULT_PROVIDER=${STUDY_HUB_DEFAULT_PROVIDER:-agy}
+      - AGY_DRAIN_WINDOW=${STUDY_HUB_DRAIN_WINDOW:-22:00-07:00}

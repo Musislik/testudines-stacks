@@ -1,0 +1,359 @@
+"""Offline-capable unit and integration tests for Study Hub."""
+
+from __future__ import annotations
+
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+STACK_DIR = Path(__file__).resolve().parents[1]
+VALIDATOR_SRC = Path("/home/musislik/Projekty/zaloha/Škola/scripts/validate_notes.py")
+if str(STACK_DIR) not in sys.path:
+    sys.path.insert(0, str(STACK_DIR))
+
+from app.anki import export_subject_apkg, parse_vault_anki_cards, summarize_anki_subjects  # noqa: E402
+from app.main import create_context  # noqa: E402
+from app.providers import ProviderContext, ProviderResult, QuotaOrAuthError  # noqa: E402
+from app.worker import is_within_drain_window  # noqa: E402
+
+
+class _MockProvider:
+    def __init__(self, handler):
+        self.handler = handler
+
+    def run(self, ctx: ProviderContext, on_log) -> ProviderResult:
+        on_log("[mock] running")
+        return self.handler(ctx)
+
+
+def _init_test_vault(root: Path) -> None:
+    (root / "scripts").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(VALIDATOR_SRC, root / "scripts" / "validate_notes.py")
+    (root / "02_Koncepty").mkdir(parents=True, exist_ok=True)
+    (root / "03_MOC").mkdir(parents=True, exist_ok=True)
+    (root / "05_Priklady").mkdir(parents=True, exist_ok=True)
+    (root / "99_Prilohy" / "POVa_Calc").mkdir(parents=True, exist_ok=True)
+
+    (root / "LaTeX Makra.md").write_text(
+        "# Makra\n\n$$\n\\def\\vect#1{\\mathbf{#1}}\n$$\n", encoding="utf-8"
+    )
+    (root / "03_MOC" / "MOC - POVa.md").write_text(
+        "---\ntyp: moc\npredmet: [POVa]\ntags: [moc]\n---\n\n# MOC - POVa\n- [[RANSAC]]\n",
+        encoding="utf-8",
+    )
+    (root / "02_Koncepty" / "RANSAC.md").write_text(
+        "---\n"
+        "typ: koncept\n"
+        "predmet: [POVa]\n"
+        "status: prostudovano\n"
+        "tags: [koncept]\n"
+        "posledni_revize: 2026-12-01\n"
+        "---\n\n"
+        "# RANSAC\n\n"
+        "## 1. Jadro konceptu\n"
+        "Robustni odhad modelu pri pritomnosti outlieru.\n\n"
+        "## Karticky (Anki)\n\n"
+        "<!-- anki-id: pova-ransac-01 | tags: POVa, chytak -->\n"
+        "**Q:** Kolik bodu potrebuje RANSAC pro odhad homografie s $p=0.99$?\n"
+        "**A:** Minimalne 4 korespondence; pocet iteraci je $$N = \\frac{\\ln(1-p)}{\\ln(1-(1-\\varepsilon)^4)}$$.\n\n"
+        "<!-- anki-id: pova-ransac-02 | type: cloze | tags: POVa, vzorec -->\n"
+        "**C:** Homografie ma {{c1::8}} stupnu volnosti a vyzaduje {{c2::4}} body.\n\n"
+        "<!-- anki-id: pova-ransac-skip | tags: POVa -->\n"
+        "<!-- anki-skip -->\n"
+        "**Q:** Preskocena karta?\n"
+        "**A:** Ano.\n",
+        encoding="utf-8",
+    )
+
+
+class StudyHubTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.vault_dir = base / "data-sync" / "study-vault"
+        self.data_dir = base / "data-sync" / "study-hub"
+        self.work_dir = base / "data-nosync" / "study-hub-work"
+        _init_test_vault(self.vault_dir)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_split_rule_new_file_auto_commits_and_edit_stages_diff(self) -> None:
+        def handler(ctx: ProviderContext) -> ProviderResult:
+            calc_path = ctx.wt_path / "99_Prilohy" / "POVa_Calc" / "ransac_iters.py"
+            calc_path.write_text(
+                "import math\n"
+                "n = math.ceil(math.log(1 - 0.99) / math.log(1 - (1 - 0.5) ** 4))\n"
+                "assert n == 72\n"
+                "print('N =', n)\n",
+                encoding="utf-8",
+            )
+            new_ex = ctx.wt_path / "05_Priklady" / "POVa - RANSAC iterace.md"
+            new_ex.write_text(
+                "---\ntyp: priklad\npredmet: [POVa]\nstatus: zpracovano\ntags: [priklad]\n---\n\n"
+                "# Vypocet RANSAC\n"
+                "> Overeno skriptem: [ransac_iters.py](../99_Prilohy/POVa_Calc/ransac_iters.py)\n\n"
+                "Navazuje na [[RANSAC]].\n",
+                encoding="utf-8",
+            )
+            existing = ctx.wt_path / "02_Koncepty" / "RANSAC.md"
+            existing.write_text(
+                existing.read_text(encoding="utf-8") + "\n### Doplneni\nPri 50 % outlieru je N = 72.\n",
+                encoding="utf-8",
+            )
+            return ProviderResult(summary="Added calc example and updated RANSAC", auditor_notes="Verified with Python")
+
+        ctx = create_context(
+            vault_dir=self.vault_dir,
+            data_dir=self.data_dir,
+            work_dir=self.work_dir,
+            providers_override={"agy": _MockProvider(handler)},
+        )
+        job = ctx.db.create_job(
+            job_type="qa_calc",
+            subject="POVa",
+            title="RANSAC N=72",
+            prompt="Spocitej N",
+            provider="agy",
+        )
+        res_job = ctx.worker.run_job(job["id"])
+        assert res_job is not None
+        self.assertEqual(res_job["status"], "completed")
+
+        # New files must be committed directly in /vault with status: rozpracovano enforced.
+        new_note = self.vault_dir / "05_Priklady" / "POVa - RANSAC iterace.md"
+        self.assertTrue(new_note.is_file())
+        self.assertIn("status: rozpracovano", new_note.read_text(encoding="utf-8"))
+        self.assertTrue((self.vault_dir / "99_Prilohy" / "POVa_Calc" / "ransac_iters.py").is_file())
+
+        # Existing note MUST NOT be overwritten directly on disk; must sit in pending_diffs.
+        ransac_on_disk = (self.vault_dir / "02_Koncepty" / "RANSAC.md").read_text(encoding="utf-8")
+        self.assertNotIn("Pri 50 % outlieru", ransac_on_disk)
+
+        diffs = ctx.db.list_diffs(status="pending")
+        self.assertEqual(len(diffs), 1)
+        self.assertEqual(diffs[0]["file_path"], "02_Koncepty/RANSAC.md")
+        self.assertIn("+Pri 50 % outlieru", diffs[0]["unified_diff"])
+
+        # Ephemeral worktree inside /work/worktrees must be cleaned up.
+        self.assertEqual(list((self.work_dir / "worktrees").iterdir()), [])
+
+    def test_four_diff_review_actions(self) -> None:
+        def handler(ctx: ProviderContext) -> ProviderResult:
+            p = ctx.wt_path / "02_Koncepty" / "RANSAC.md"
+            text = p.read_text(encoding="utf-8")
+            if "OPRAVENO" in ctx.job["prompt"]:
+                p.write_text(text + "\n### Reworked\nStrucna oprava.\n", encoding="utf-8")
+            else:
+                p.write_text(text + "\n### Draft\nPuvodni navrh.\n", encoding="utf-8")
+            return ProviderResult(summary="ok", auditor_notes="audited")
+
+        ctx = create_context(
+            vault_dir=self.vault_dir,
+            data_dir=self.data_dir,
+            work_dir=self.work_dir,
+            providers_override={"agy": _MockProvider(handler)},
+        )
+
+        # 1. Rework action -> creates rework_diff job -> updates diff back to pending.
+        j1 = ctx.db.create_job(job_type="qa_calc", subject="POVa", title="Edit 1", prompt="Initial", provider="agy")
+        ctx.worker.run_job(j1["id"])
+        diff = ctx.db.list_diffs(status="pending")[0]
+        rework_res = ctx.vault.rework_diff(diff["id"], "Pridej sekci OPRAVENO")
+        self.assertEqual(rework_res["diff"]["status"], "reworking")
+        ctx.worker.run_job(rework_res["job"]["id"])
+        refreshed = ctx.db.get_diff(diff["id"])
+        assert refreshed is not None
+        self.assertEqual(refreshed["status"], "pending")
+        self.assertIn("Strucna oprava.", refreshed["proposed_content"])
+
+        # 2. Approve action -> commits to vault.
+        approved = ctx.vault.approve_diff(diff["id"])
+        self.assertEqual(approved["status"], "approved")
+        self.assertIn("Strucna oprava.", (self.vault_dir / "02_Koncepty" / "RANSAC.md").read_text(encoding="utf-8"))
+
+        # 3. Manual edit action -> rejects invalid YAML, accepts valid edit.
+        j2 = ctx.db.create_job(job_type="qa_calc", subject="POVa", title="Edit 2", prompt="Initial", provider="agy")
+        ctx.worker.run_job(j2["id"])
+        diff2 = ctx.db.list_diffs(status="pending")[0]
+        with self.assertRaises(ValueError):
+            ctx.vault.manual_edit_diff(diff2["id"], "# Broken without frontmatter\n")
+        self.assertNotIn("Broken without frontmatter", (self.vault_dir / "02_Koncepty" / "RANSAC.md").read_text(encoding="utf-8"))
+
+        valid_manual = diff2["original_content"] + "\n### Rucni uprava\nOvereny detail.\n"
+        edited = ctx.vault.manual_edit_diff(diff2["id"], valid_manual)
+        self.assertEqual(edited["status"], "approved")
+        self.assertIn("Rucni uprava", (self.vault_dir / "02_Koncepty" / "RANSAC.md").read_text(encoding="utf-8"))
+
+        # 4. Reject action -> does not touch disk.
+        j3 = ctx.db.create_job(job_type="qa_calc", subject="POVa", title="Edit 3", prompt="Initial", provider="agy")
+        ctx.worker.run_job(j3["id"])
+        diff3 = ctx.db.list_diffs(status="pending")[0]
+        rejected = ctx.vault.reject_diff(diff3["id"])
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertNotIn("Puvodni navrh", (self.vault_dir / "02_Koncepty" / "RANSAC.md").read_text(encoding="utf-8"))
+
+    def test_chat_distill_submission(self) -> None:
+        ctx = create_context(vault_dir=self.vault_dir, data_dir=self.data_dir, work_dir=self.work_dir)
+        orig = (self.vault_dir / "02_Koncepty" / "RANSAC.md").read_text(encoding="utf-8")
+        res = ctx.vault.apply_distill_submission(
+            subject="POVa",
+            title="Distilled RANSAC check",
+            target_path="02_Koncepty/RANSAC.md",
+            content=orig + "\n> Ověřeno skriptem: [check_p.py](../99_Prilohy/POVa_Calc/check_p.py)\n",
+            auditor_notes="Distilled from chat",
+            calc_scripts=[{"path": "99_Prilohy/POVa_Calc/check_p.py", "content": "assert 2 + 2 == 4\nprint('ok')\n"}],
+        )
+        self.assertEqual(res["committed_files"], ["99_Prilohy/POVa_Calc/check_p.py"])
+        self.assertEqual(len(res["staged_diffs"]), 1)
+        self.assertEqual(res["staged_diffs"][0]["status"], "pending")
+
+    def test_anki_parser_and_deterministic_apkg_export(self) -> None:
+        cards = parse_vault_anki_cards(self.vault_dir, subject_filter="POVa")
+        self.assertEqual([c.anki_id for c in cards], ["pova-ransac-01", "pova-ransac-02"])
+        self.assertEqual(cards[0].card_type, "basic")
+        self.assertEqual(cards[1].card_type, "cloze")
+
+        counts = summarize_anki_subjects(self.vault_dir)
+        self.assertEqual(counts, {"POVa": 2})
+
+        apkg1, n1 = export_subject_apkg(self.vault_dir, "POVa", self.work_dir / "exports")
+        self.assertEqual(n1, 2)
+        self.assertTrue(apkg1.is_file())
+        self.assertEqual(apkg1.parent, self.work_dir / "exports")
+
+        with zipfile.ZipFile(apkg1, "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("collection.anki2", names)
+            with tempfile.TemporaryDirectory() as tmpdb:
+                db_path = Path(zf.extract("collection.anki2", tmpdb))
+                conn = sqlite3.connect(str(db_path))
+                rows = conn.execute("SELECT guid, flds, tags FROM notes ORDER BY id").fetchall()
+                card_rows = conn.execute("SELECT ord FROM cards ORDER BY id").fetchall()
+                conn.close()
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(card_rows), 3)  # 1 basic + 2 cloze cards (c1, c2)
+        rows_by_guid = {r[0]: r[1] for r in rows}
+        self.assertEqual(set(rows_by_guid.keys()), {c.guid for c in cards})
+        self.assertIn(r"\(p=0.99\)", rows_by_guid[cards[0].guid])
+        self.assertIn(r"\[N =", rows_by_guid[cards[0].guid])
+
+        # Re-exporting preserves identical GUIDs so AnkiDroid flags/history are untouched.
+        apkg2, _ = export_subject_apkg(self.vault_dir, "POVa", self.work_dir / "exports")
+        with zipfile.ZipFile(apkg2, "r") as zf2, tempfile.TemporaryDirectory() as tmpdb2:
+            db2 = Path(zf2.extract("collection.anki2", tmpdb2))
+            conn2 = sqlite3.connect(str(db2))
+            guids2 = {r[0] for r in conn2.execute("SELECT guid FROM notes").fetchall()}
+            conn2.close()
+        self.assertEqual(guids2, set(rows_by_guid.keys()))
+
+    def test_drain_window_and_quota_fallback(self) -> None:
+        self.assertTrue(is_within_drain_window("22:00-07:00", datetime(2026, 12, 9, 23, 30)))
+        self.assertTrue(is_within_drain_window("22:00-07:00", datetime(2026, 12, 9, 5, 15)))
+        self.assertFalse(is_within_drain_window("22:00-07:00", datetime(2026, 12, 9, 14, 0)))
+
+        def quota_fail(_ctx: ProviderContext) -> ProviderResult:
+            raise QuotaOrAuthError("5-day quota exhausted")
+
+        def gemini_ok(ctx: ProviderContext) -> ProviderResult:
+            (ctx.wt_path / "05_Priklady" / "POVa - Fallback.md").write_text(
+                "---\ntyp: priklad\npredmet: [POVa]\nstatus: zpracovano\ntags: [priklad]\n---\n\n# Fallback\n[[RANSAC]]\n",
+                encoding="utf-8",
+            )
+            return ProviderResult(summary="fallback ok", auditor_notes="ok")
+
+        ctx = create_context(
+            vault_dir=self.vault_dir,
+            data_dir=self.data_dir,
+            work_dir=self.work_dir,
+            providers_override={"agy": _MockProvider(quota_fail), "gemini-api": _MockProvider(gemini_ok)},
+        )
+
+        # Without fallback -> paused_quota
+        j_pause = ctx.db.create_job(
+            job_type="qa_calc", subject="POVa", title="Pause test", prompt="x", provider="agy", allow_api_fallback=False
+        )
+        res_pause = ctx.worker.run_job(j_pause["id"])
+        assert res_pause is not None
+        self.assertEqual(res_pause["status"], "paused_quota")
+
+        # With fallback -> switches to gemini-api and completes
+        j_fb = ctx.db.create_job(
+            job_type="qa_calc", subject="POVa", title="Fallback test", prompt="x", provider="agy", allow_api_fallback=True
+        )
+        res_fb = ctx.worker.run_job(j_fb["id"])
+        assert res_fb is not None
+        self.assertEqual(res_fb["status"], "completed")
+        self.assertEqual(res_fb["provider"], "gemini-api")
+
+    def test_validator_catches_broken_calc_and_anki_errors(self) -> None:
+        # 1. Failing calc script
+        bad_py = self.vault_dir / "99_Prilohy" / "POVa_Calc" / "bad_calc.py"
+        bad_py.write_text("assert 1 == 2\n", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(self.vault_dir / "scripts" / "validate_notes.py"), "--root", str(self.vault_dir), "--verify-calc"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("bad_calc.py", proc.stdout)
+        bad_py.unlink()
+
+        # 2. Duplicate anki-id + missing .py link
+        dup_note = self.vault_dir / "05_Priklady" / "Broken.md"
+        dup_note.write_text(
+            "---\ntyp: priklad\npredmet: [POVa]\nstatus: rozpracovano\ntags: [priklad]\n---\n\n"
+            "[missing.py](../99_Prilohy/POVa_Calc/missing.py)\n\n"
+            "<!-- anki-id: pova-ransac-01 -->\n"
+            "**Q:** Duplicate?\n"
+            "**A:** Yes.\n",
+            encoding="utf-8",
+        )
+        proc2 = subprocess.run(
+            [sys.executable, str(self.vault_dir / "scripts" / "validate_notes.py"), "--root", str(self.vault_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc2.returncode, 0)
+        self.assertIn("missing linked Python calc script", proc2.stdout)
+        self.assertIn("duplicate anki-id 'pova-ransac-01'", proc2.stdout)
+
+
+try:
+    from fastapi.testclient import TestClient  # type: ignore
+    from app.main import create_app  # noqa: E402
+except ImportError:
+    TestClient = None  # type: ignore
+
+
+@unittest.skipIf(TestClient is None, "FastAPI TestClient not installed in offline sandbox")
+class StudyHubApiTests(unittest.TestCase):
+    def test_http_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            v_dir = base / "vault"
+            _init_test_vault(v_dir)
+            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
+            app = create_app(ctx)
+            client = TestClient(app)
+
+            r = client.get("/api/health")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["status"], "ok")
+
+            r_anki = client.get("/api/anki/export/POVa")
+            self.assertEqual(r_anki.status_code, 200)
+            self.assertEqual(r_anki.headers.get("X-Anki-Card-Count"), "2")
+
+
+if __name__ == "__main__":
+    unittest.main()

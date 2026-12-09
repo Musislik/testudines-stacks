@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Study Hub — Testudines</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: #020617;
+      border-bottom: 1px solid var(--border);
+      padding: 12px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand { font-weight: 700; font-size: 1.15rem; color: var(--accent); }
+    .meta-pills { display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.82rem; }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .pill.ok { border-color: var(--green); color: #86efac; }
+    .pill.warn { border-color: var(--amber); color: #fcd34d; }
+    nav.tabs {
+      display: flex;
+      overflow-x: auto;
+      gap: 6px;
+      padding: 10px 16px;
+      background: #0b1220;
+      border-bottom: 1px solid var(--border);
+    }
+    nav.tabs button {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    nav.tabs button.active {
+      background: var(--accent);
+      color: #020617;
+      border-color: var(--accent);
+    }
+    main { max-width: 1120px; margin: 0 auto; padding: 16px; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    h2, h3 { margin-top: 0; }
+    label { display: block; font-size: 0.88rem; color: var(--muted); margin: 10px 0 4px; }
+    input[type="text"], select, textarea {
+      width: 100%;
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 0.95rem;
+    }
+    textarea { min-height: 110px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: none;
+      font-weight: 600;
+      font-size: 0.92rem;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn-primary { background: var(--accent); color: #020617; }
+    .btn-green { background: var(--green); color: #022c22; }
+    .btn-amber { background: var(--amber); color: #451a03; }
+    .btn-purple { background: var(--purple); color: #2e1065; }
+    .btn-red { background: var(--red); color: #fff; }
+    .btn-ghost { background: transparent; color: var(--text); border: 1px solid var(--border); }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    pre.diff-box {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow-x: auto;
+      font-size: 0.83rem;
+      line-height: 1.45;
+    }
+    .diff-line-add { color: #86efac; display: block; background: rgba(34, 197, 94, 0.1); }
+    .diff-line-del { color: #fca5a5; display: block; background: rgba(239, 68, 68, 0.1); }
+    .diff-line-hdr { color: #7dd3fc; display: block; }
+    .preview-box {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      white-space: pre-wrap;
+    }
+    .status-badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .status-queued { background: #334155; color: #e2e8f0; }
+    .status-running { background: #0369a1; color: #e0f2fe; }
+    .status-completed, .status-approved { background: #166534; color: #dcfce7; }
+    .status-paused_quota, .status-reworking { background: #92400e; color: #fef3c7; }
+    .status-failed, .status-rejected { background: #991b1b; color: #fee2e2; }
+    .status-pending { background: #3730a3; color: #e0e7ff; }
+    .muted { color: var(--muted); font-size: 0.88rem; }
+    .hidden { display: none; }
+    .flash { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; background: #1e3a8a; color: #dbeafe; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">Study Hub</div>
+    <div class="meta-pills">
+      <span class="pill">Poznámek ve vaultu: <strong>{{ notes_count }}</strong></span>
+      <span class="pill {% if pending_count > 0 %}warn{% else %}ok{% endif %}">
+        Ke schválení: <strong id="hdr-pending">{{ pending_count }}</strong>
+      </span>
+      <span class="pill {% if agy.installed and agy.has_auth_state %}ok{% else %}warn{% endif %}">
+        agy CLI:
+        {% if agy.installed and agy.has_auth_state %}Přihlášeno
+        {% elif agy.installed %}Nainstalováno (nutné SSH OAuth přihlášení)
+        {% else %}Není v PATH (použijte API nebo nainstalujte agy)
+        {% endif %}
+      </span>
+      <span class="pill">Drain okno: <strong>{{ settings.agy_drain_window }}</strong></span>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="active" data-tab="upload">Nahrát / Zadání</button>
+    <button data-tab="review">Ke schválení ({{ pending_count }})</button>
+    <button data-tab="queue">Fronta &amp; agy Kvóta</button>
+    <button data-tab="anki">Anki &amp; Výpočty</button>
+  </nav>
+
+  <main>
+    <div id="flash-area" class="flash hidden"></div>
+
+    <!-- TAB 1: UPLOAD & PROMPT -->
+    <section id="tab-upload" class="tab-panel active">
+      <div class="card">
+        <h2>Nový studijní úkol (PDF / Fotka / Dotaz)</h2>
+        <form id="job-form">
+          <div class="grid-2">
+            <div>
+              <label for="subject">Předmět / Téma</label>
+              <input id="subject" name="subject" type="text" placeholder="POVa, PSO, RKO, Zephyr..." required />
+            </div>
+            <div>
+              <label for="job_type">Typ úkolu</label>
+              <select id="job_type" name="job_type">
+                <option value="ingest_pdf">Zpracovat PDF přednášku / cvičení</option>
+                <option value="quick_capture">Rychlá poznámka / fotka tabule</option>
+                <option value="qa_calc">Výpočet příkladu + ověřovací Python skript</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label for="title">Název úkolu</label>
+              <input id="title" name="title" type="text" placeholder="Např. P11 - Stereo vize nebo Bayes příklad" required />
+            </div>
+            <div>
+              <label for="target_path">Cílová poznámka (volitelné — pokud upravuješ existující)</label>
+              <input id="target_path" name="target_path" type="text" placeholder="Např. 02_Koncepty/RANSAC.md" />
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label for="provider">Provider (AI Model)</label>
+              <select id="provider" name="provider">
+                <option value="agy" {% if settings.default_provider == 'agy' %}selected{% endif %}>Antigravity CLI (agy — 5denní kvóta)</option>
+                <option value="gemini-api" {% if settings.default_provider == 'gemini-api' %}selected{% endif %}>Google Gemini API</option>
+                <option value="claude-api" {% if settings.default_provider == 'claude-api' %}selected{% endif %}>Anthropic Claude API</option>
+              </select>
+            </div>
+            <div>
+              <label for="schedule_mode">Plánování spuštění</label>
+              <select id="schedule_mode" name="schedule_mode">
+                <option value="immediate">Okamžitě</option>
+                <option value="drain">Drain okno (dočerpat zbytek 5denní kvóty)</option>
+              </select>
+            </div>
+          </div>
+
+          <label for="file">Příloha (PDF slidy, fotka tabule nebo textový soubor)</label>
+          <input id="file" name="file" type="file" />
+
+          <label for="prompt">Instrukce / zadání</label>
+          <textarea id="prompt" name="prompt" placeholder="Co má agent zpracovat, spočítat nebo vysvětlit..."></textarea>
+
+          <label style="display:flex; align-items:center; gap:8px; color:var(--text); margin-top:12px;">
+            <input type="checkbox" name="allow_api_fallback" value="true" />
+            Při vyčerpané kvótě agy automaticky přepnout na Gemini/Claude API
+          </label>
+
+          <div class="btn-row">
+            <button type="submit" class="btn btn-primary">Zařadit do fronty</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- TAB 2: DIFF REVIEW QUEUE -->
+    <section id="tab-review" class="tab-panel">
+      {% for diff in diffs %}
+      <div class="card diff-card" data-diff-id="{{ diff.id }}">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <div>
+            <strong>#{{ diff.id }} — {{ diff.file_path }}</strong>
+            <div class="muted">{{ diff.created_at }} {% if diff.auditor_notes %}| Auditor: {{ diff.auditor_notes }}{% endif %}</div>
+          </div>
+          <span class="status-badge status-{{ diff.status }}">{{ diff.status }}</span>
+        </div>
+
+        {% if diff.feedback %}
+        <p class="muted">Poslední feedback: <em>{{ diff.feedback }}</em></p>
+        {% endif %}
+
+        <div class="btn-row" style="margin-bottom:8px;">
+          <button type="button" class="btn btn-ghost" onclick="toggleDiffView({{ diff.id }}, 'diff')">Diff</button>
+          <button type="button" class="btn btn-ghost" onclick="toggleDiffView({{ diff.id }}, 'preview')">KaTeX náhled</button>
+        </div>
+
+        <pre id="diff-view-{{ diff.id }}" class="diff-box">{{ diff.unified_diff }}</pre>
+        <div id="preview-view-{{ diff.id }}" class="preview-box hidden">{{ diff.proposed_content }}</div>
+
+        {% if diff.status in ['pending', 'reworking'] %}
+        <div class="btn-row">
+          <button type="button" class="btn btn-green" onclick="approveDiff({{ diff.id }})">Schválit</button>
+          <button type="button" class="btn btn-amber" onclick="toggleBox('rework-box-{{ diff.id }}')">Přepracovat agentem</button>
+          <button type="button" class="btn btn-purple" onclick="toggleBox('edit-box-{{ diff.id }}')">Upravit ručně</button>
+          <button type="button" class="btn btn-red" onclick="rejectDiff({{ diff.id }})">Zahodit</button>
+        </div>
+
+        <div id="rework-box-{{ diff.id }}" class="hidden" style="margin-top:10px;">
+          <label for="rework-input-{{ diff.id }}">Zpětná vazba pro agenta (1 věta z mobilu/PC):</label>
+          <input id="rework-input-{{ diff.id }}" type="text" placeholder="Např. Zkrať úvod a přidej mezní případ pro sigma = 0" />
+          <div class="btn-row">
+            <button type="button" class="btn btn-amber" onclick="submitRework({{ diff.id }})">Odeslat k přepracování</button>
+          </div>
+        </div>
+
+        <div id="edit-box-{{ diff.id }}" class="hidden" style="margin-top:10px;">
+          <label for="edit-textarea-{{ diff.id }}">Ruční úprava navrženého Markdownu:</label>
+          <textarea id="edit-textarea-{{ diff.id }}" style="min-height:240px;">{{ diff.proposed_content }}</textarea>
+          <div class="btn-row">
+            <button type="button" class="btn btn-purple" onclick="submitManualEdit({{ diff.id }})">Uložit a schválit</button>
+          </div>
+        </div>
+        {% endif %}
+      </div>
+      {% else %}
+      <div class="card"><p class="muted">Žádné čekající ani archivované diffy k revizi.</p></div>
+      {% endfor %}
+    </section>
+
+    <!-- TAB 3: QUEUE & AGY QUOTA -->
+    <section id="tab-queue" class="tab-panel">
+      <div class="card">
+        <h2>Plánovač agy kvóty &amp; Nastavení</h2>
+        <p class="muted">
+          Osobní kvóta Antigravity běží přímo na serveru přes <code>agy -p ... --output-format stream-json</code>.
+          {% if not agy.has_auth_state %}
+          <br />Pro první přihlášení spusť přes SSH: <code>docker exec -it study-hub agy</code> a dokonči OAuth v prohlížeči.
+          {% endif %}
+        </p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" onclick="triggerDrain()">Spustit drain frontu teď</button>
+        </div>
+
+        <form id="settings-form" style="margin-top:14px;">
+          <div class="grid-2">
+            <div>
+              <label for="agy_drain_window">Drain okno (HH:MM-HH:MM)</label>
+              <input id="agy_drain_window" name="agy_drain_window" type="text" value="{{ settings.agy_drain_window }}" />
+            </div>
+            <div>
+              <label for="default_provider">Výchozí provider</label>
+              <select id="default_provider" name="default_provider">
+                <option value="agy" {% if settings.default_provider == 'agy' %}selected{% endif %}>agy</option>
+                <option value="gemini-api" {% if settings.default_provider == 'gemini-api' %}selected{% endif %}>gemini-api</option>
+                <option value="claude-api" {% if settings.default_provider == 'claude-api' %}selected{% endif %}>claude-api</option>
+              </select>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn btn-ghost">Uložit nastavení</button>
+          </div>
+        </form>
+      </div>
+
+      {% for job in jobs %}
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <div>
+            <strong>#{{ job.id }} [{{ job.subject }}] {{ job.title }}</strong>
+            <div class="muted">{{ job.provider }} | {{ job.schedule_mode }} | {{ job.created_at }}</div>
+          </div>
+          <span class="status-badge status-{{ job.status }}">{{ job.status }}</span>
+        </div>
+        {% if job.result_summary %}<p>{{ job.result_summary }}</p>{% endif %}
+        {% if job.error_message %}<p style="color:#fca5a5;">{{ job.error_message }}</p>{% endif %}
+        <details>
+          <summary class="muted" style="cursor:pointer;">Zobrazit log běhu</summary>
+          <pre class="diff-box">{{ job.logs }}</pre>
+        </details>
+        {% if job.status in ['paused_quota', 'failed'] %}
+        <div class="btn-row">
+          <button type="button" class="btn btn-amber" onclick="retryJob({{ job.id }})">Zkusit znovu</button>
+        </div>
+        {% endif %}
+      </div>
+      {% else %}
+      <div class="card"><p class="muted">Fronta úloh je zatím prázdná.</p></div>
+      {% endfor %}
+    </section>
+
+    <!-- TAB 4: ANKI & CALC SCRIPTS -->
+    <section id="tab-anki" class="tab-panel">
+      <div class="card">
+        <h2>Export Anki balíčků (.apkg)</h2>
+        <p class="muted">Kartičky mají stabilní GUID z <code>&lt;!-- anki-id: ... --&gt;</code> — re-import do AnkiDroidu zachová všechny barevné flagy, pozastavení i FSRS/SM-2 historii.</p>
+        {% if anki_subjects %}
+        <div class="btn-row">
+          {% for subj, cnt in anki_subjects.items() %}
+          <a class="btn btn-primary" href="/api/anki/export/{{ subj }}">Stáhnout {{ subj }}.apkg ({{ cnt }} karet)</a>
+          {% endfor %}
+        </div>
+        {% else %}
+        <p class="muted">Ve vaultu zatím nejsou žádné kartičky s <code>&lt;!-- anki-id: ... --&gt;</code>.</p>
+        {% endif %}
+      </div>
+
+      <div class="card">
+        <h2>Ověřovací Python výpočty (99_Prilohy/*_Calc/)</h2>
+        <div class="btn-row" style="margin-bottom:12px;">
+          <button type="button" class="btn btn-green" onclick="verifyAllCalc()">Ověřit všechny výpočty (--verify-calc)</button>
+        </div>
+        <pre id="calc-verify-out" class="diff-box hidden"></pre>
+        {% if calc_scripts %}
+        <ul>
+          {% for s in calc_scripts %}
+          <li><code>{{ s.path }}</code> ({{ s.subject }}, {{ s.size_bytes }} B)</li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p class="muted">Zatím zde nejsou uložené žádné výpočetní skripty.</p>
+        {% endif %}
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const KATEX_MACROS = {{ katex_macros | tojson }};
+
+    function showFlash(msg) {
+      const el = document.getElementById("flash-area");
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+
+    function toggleBox(id) {
+      document.getElementById(id).classList.toggle("hidden");
+    }
+
+    function toggleDiffView(diffId, mode) {
+      const diffEl = document.getElementById("diff-view-" + diffId);
+      const prevEl = document.getElementById("preview-view-" + diffId);
+      if (mode === "preview") {
+        diffEl.classList.add("hidden");
+        prevEl.classList.remove("hidden");
+        if (window.renderMathInElement) {
+          renderMathInElement(prevEl, {
+            delimiters: [
+              { left: "$$", right: "$$", display: true },
+              { left: "$", right: "$", display: false }
+            ],
+            macros: KATEX_MACROS,
+            throwOnError: false
+          });
+        }
+      } else {
+        prevEl.classList.add("hidden");
+        diffEl.classList.remove("hidden");
+      }
+    }
+
+    function colorizeDiffs() {
+      document.querySelectorAll("pre.diff-box").forEach((el) => {
+        if (!el.id.startsWith("diff-view-")) return;
+        const lines = el.textContent.split("\n");
+        el.textContent = "";
+        lines.forEach((line) => {
+          const span = document.createElement("span");
+          span.textContent = line;
+          if (line.startsWith("+") && !line.startsWith("+++")) span.className = "diff-line-add";
+          else if (line.startsWith("-") && !line.startsWith("---")) span.className = "diff-line-del";
+          else if (line.startsWith("@@")) span.className = "diff-line-hdr";
+          el.appendChild(span);
+        });
+      });
+    }
+
+    document.querySelectorAll("nav.tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("nav.tabs button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+      });
+    });
+
+    document.getElementById("job-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const res = await fetch("/api/jobs", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) return showFlash("Chyba: " + (data.detail || res.statusText));
+      showFlash("Úkol #" + data.id + " zařazen do fronty.");
+      setTimeout(() => location.reload(), 700);
+    });
+
+    document.getElementById("settings-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const payload = {
+        agy_drain_window: document.getElementById("agy_drain_window").value,
+        default_provider: document.getElementById("default_provider").value
+      };
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) showFlash("Nastavení uloženo.");
+    });
+
+    async function approveDiff(id) {
+      const res = await fetch("/api/diffs/" + id + "/approve", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) return showFlash("Validace/Schválení selhalo: " + (data.detail || res.statusText));
+      location.reload();
+    }
+
+    async function submitRework(id) {
+      const feedback = document.getElementById("rework-input-" + id).value;
+      const res = await fetch("/api/diffs/" + id + "/rework", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ feedback })
+      });
+      const data = await res.json();
+      if (!res.ok) return showFlash("Chyba: " + (data.detail || res.statusText));
+      location.reload();
+    }
+
+    async function submitManualEdit(id) {
+      const content = document.getElementById("edit-textarea-" + id).value;
+      const res = await fetch("/api/diffs/" + id + "/manual-edit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content })
+      });
+      const data = await res.json();
+      if (!res.ok) return showFlash("Chyba validace: " + (data.detail || res.statusText));
+      location.reload();
+    }
+
+    async function rejectDiff(id) {
+      const res = await fetch("/api/diffs/" + id + "/reject", { method: "POST" });
+      if (res.ok) location.reload();
+    }
+
+    async function retryJob(id) {
+      const res = await fetch("/api/jobs/" + id + "/retry", { method: "POST" });
+      if (res.ok) location.reload();
+    }
+
+    async function triggerDrain() {
+      const res = await fetch("/api/queue/trigger-drain", { method: "POST" });
+      const data = await res.json();
+      showFlash("Drain spuštěn (" + data.promoted + " úloh přesunuto).");
+      setTimeout(() => location.reload(), 700);
+    }
+
+    async function verifyAllCalc() {
+      const out = document.getElementById("calc-verify-out");
+      out.classList.remove("hidden");
+      out.textContent = "Spouštím Python ověřovací skripty...";
+      const res = await fetch("/api/calc/verify", { method: "POST" });
+      const data = await res.json();
+      out.textContent = (data.ok ? "[OK]\n" : "[CHYBA]\n") + data.output;
+    }
+
+    colorizeDiffs();
+  </script>
+</body>
+</html>
