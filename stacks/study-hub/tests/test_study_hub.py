@@ -12,8 +12,24 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
+import os
+
 STACK_DIR = Path(__file__).resolve().parents[1]
-VALIDATOR_SRC = Path("/home/musislik/Projekty/zaloha/Škola/scripts/validate_notes.py")
+
+
+def _resolve_validator_src() -> Path:
+    candidates = [
+        Path("/home/musislik/Projekty/zaloha/Škola/scripts/validate_notes.py"),
+        Path(os.environ.get("STUDY_VAULT_DIR", "/vault")) / "scripts" / "validate_notes.py",
+        Path("/vault/scripts/validate_notes.py"),
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    raise FileNotFoundError(f"Could not locate validate_notes.py in {candidates}")
+
+
+VALIDATOR_SRC = _resolve_validator_src()
 if str(STACK_DIR) not in sys.path:
     sys.path.insert(0, str(STACK_DIR))
 
