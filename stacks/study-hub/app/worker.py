@@ -29,7 +29,7 @@ from app.providers import (
     QuotaOrAuthError,
     build_vault_catalog,
 )
-from app.vault import VaultManager
+from app.vault import VaultManager, load_subject_cheat_sheet
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -239,6 +239,10 @@ class StudyWorker:
                 if (wt_path / "LaTeX Makra.md").is_file():
                     macros = (wt_path / "LaTeX Makra.md").read_text(encoding="utf-8")
 
+                cheat_sheet_path, cheat_sheet_content = load_subject_cheat_sheet(wt_path, job["subject"])
+                if cheat_sheet_path:
+                    self.db.append_job_log(job_id, f"[prep] Active exam cheat sheet detected: {cheat_sheet_path}")
+
                 ctx = ProviderContext(
                     job=job,
                     wt_path=wt_path,
@@ -249,6 +253,8 @@ class StudyWorker:
                     target_existing_content=existing_content,
                     attachment_files=attachment_files,
                     tmp_job_dir=tmp_job_dir if tmp_job_dir.exists() else None,
+                    cheat_sheet_path=cheat_sheet_path,
+                    cheat_sheet_content=cheat_sheet_content,
                 )
 
                 active_provider_name = job["provider"]

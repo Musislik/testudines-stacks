@@ -35,6 +35,8 @@ class ProviderContext:
     target_existing_content: str = ""
     attachment_files: list[Path] = field(default_factory=list)
     tmp_job_dir: Path | None = None
+    cheat_sheet_path: str = ""
+    cheat_sheet_content: str = ""
 
 
 @dataclass
@@ -228,6 +230,24 @@ def _pass1_instructions(ctx: ProviderContext, *, max_extracted_chars: int = 4500
                 f"(Truncated inline at {max_extracted_chars} chars; read full extracted input via "
                 f"read_file at `{ctx.tmp_job_dir / 'extracted_input.txt'}`.)"
             )
+    if ctx.cheat_sheet_content.strip():
+        cs_path = ctx.cheat_sheet_path or f"04_Zkouska/{subject} - Tahák.md"
+        cs_text = sanitize_cli_text(ctx.cheat_sheet_content.strip())[:16000]
+        base.append(
+            f"\nActive Exam Cheat Sheet for {subject} ({cs_path}):\n"
+            "This subject allows an exam cheat sheet. Follow these content rules strictly (do NOT restrict length):\n"
+            "- Keep complete, exact formulas in the concept/source note body (`## 2. ...`) as canonical reference.\n"
+            "- In `## Kartičky (Anki)`, DO NOT create rote-memorization cards asking to recite formulas, PMFs/PDFs, "
+            "moments, test statistics, critical regions, or tables already covered by this cheat sheet.\n"
+            "- Instead, focus Anki cards on: step-by-step solving procedures/workflows, model/distribution/test selection, "
+            "assumptions and boundary conditions, exam traps, and interpretation of results.\n"
+            f"- If a concept is shared with another closed-book subject (`predmet: [{subject}, ...]`), you may keep a "
+            f"formula card for the other subject by adding `| skip-for: {subject}` inside its `<!-- anki-id: ... -->` comment.\n"
+            f"- If the input introduces an important new formula, distribution, or test statistic missing from `{cs_path}` "
+            "that fits its allowed content (no worked calculation steps), propose adding it to "
+            f"`{cs_path}` (it will be staged in Diff Review for user approval).\n\n"
+            f"Current cheat sheet content (`{cs_path}`):\n```markdown\n{cs_text}\n```"
+        )
     if ctx.vault_catalog:
         base.append(f"\nVault Catalog (prevent duplicates):\n{ctx.vault_catalog}")
     if ctx.latex_macros:
@@ -236,6 +256,16 @@ def _pass1_instructions(ctx: ProviderContext, *, max_extracted_chars: int = 4500
 
 
 def _pass2_auditor_instructions(ctx: ProviderContext, draft_summary: str = "") -> str:
+    cheat_sheet_rule = ""
+    if ctx.cheat_sheet_content.strip():
+        cs_path = ctx.cheat_sheet_path or f"04_Zkouska/{ctx.job.get('subject', '')} - Tahák.md"
+        subj = ctx.job.get("subject", "")
+        cheat_sheet_rule = (
+            f"7. CHEAT SHEET ANKI AUDIT (`{cs_path}` is active for {subj}): "
+            "Verify NO Anki flashcard asks for rote memorization of formulas/tables already covered by "
+            f"`{cs_path}`; rewrite any such card to test calculation procedures, model/test selection, "
+            f"assumptions, or traps (or add `| skip-for: {subj}` ONLY if the note is shared with another closed-book subject).\n"
+        )
     return (
         "PASS 2 — ANTI-BALAST AUDITOR.\n"
         "Inspect all newly created or modified Markdown notes and Python calculation scripts in the worktree.\n"
@@ -246,6 +276,7 @@ def _pass2_auditor_instructions(ctx: ProviderContext, draft_summary: str = "") -
         "4. Verify exam concepts include crisp `## Kartičky (Anki)` cards with valid ASCII `anki-id`s and `**Q:**`/`**A:**` or `**C:**`.\n"
         "5. Verify `status: rozpracovano` on brand-new notes and valid YAML frontmatter.\n"
         "6. Fix any issues found by `python3 scripts/validate_notes.py --verify-calc`.\n"
+        f"{cheat_sheet_rule}"
         f"Pass 1 context: {draft_summary}\n"
     )
 

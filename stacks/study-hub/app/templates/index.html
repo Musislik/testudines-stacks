@@ -426,11 +426,19 @@
         {% if anki_subjects %}
         <div class="btn-row">
           {% for subj, cnt in anki_subjects.items() %}
-          <a class="btn btn-primary" href="/api/anki/export/{{ subj }}">Stáhnout {{ subj }}.apkg ({{ cnt }} karet)</a>
+          <a class="btn btn-primary" href="/api/anki/export/{{ subj }}">Stáhnout {{ subj }}.apkg ({{ cnt }} karet{% if subj.lower() in cheat_sheets_lower %} · tahák{% endif %})</a>
           {% endfor %}
         </div>
         {% else %}
         <p class="muted">Ve vaultu zatím nejsou žádné kartičky s <code>&lt;!-- anki-id: ... --&gt;</code>.</p>
+        {% endif %}
+        {% if cheat_sheets %}
+        <p class="muted" style="margin-top:10px;">
+          Aktivní zkouškové taháky:
+          {% for subj, cs in cheat_sheets.items() %}
+            <code>{{ subj }}</code> ({{ cs.path }}){% if not loop.last %}, {% endif %}
+          {% endfor %}
+        </p>
         {% endif %}
       </div>
 

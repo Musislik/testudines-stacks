@@ -83,6 +83,7 @@ class AnkiCard:
     answer: str = ""
     cloze_text: str = ""
     skipped: bool = False
+    skip_subjects: list[str] = field(default_factory=list)
     guid: str = field(default="")
 
     def __post_init__(self) -> None:
@@ -206,7 +207,7 @@ def markdown_math_to_anki_html(text: str) -> str:
     return s
 
 
-def _parse_card_metadata(meta_str: str) -> tuple[str, list[str]]:
+def _parse_card_metadata(meta_str: str) -> tuple[str, list[str], list[str]]:
     card_type = "cloze" if re.search(r"\btype\s*:\s*cloze\b", meta_str, re.IGNORECASE) else "basic"
     tags: list[str] = []
     tags_match = re.search(r"\btags?\s*:\s*([^|>]+)", meta_str, re.IGNORECASE)
@@ -215,7 +216,11 @@ def _parse_card_metadata(meta_str: str) -> tuple[str, list[str]]:
             cleaned = re.sub(r"[^a-zA-Z0-9_:/-]+", "_", raw_tag.strip().lstrip("#"))
             if cleaned:
                 tags.append(cleaned)
-    return card_type, tags
+    skip_subjects: list[str] = []
+    skip_match = re.search(r"\bskip-for\s*:\s*([^|>]+)", meta_str, re.IGNORECASE)
+    if skip_match:
+        skip_subjects = [s.strip() for s in skip_match.group(1).split(",") if s.strip()]
+    return card_type, tags, skip_subjects
 
 
 def _extract_subjects(fm: dict[str, object], tags: list[str], rel_path: str) -> list[str]:
@@ -266,16 +271,19 @@ def parse_vault_anki_cards(vault_dir: Path, subject_filter: str | None = None) -
                 if heading_m:
                     chunk = chunk[: heading_m.start()]
 
-                skipped = bool(re.search(r"<!--\s*anki-skip\s*-->", chunk, re.IGNORECASE))
+                skipped = bool(re.search(r"<!--\s*anki-skip(?:\s*:[^>]*)?\s*-->", chunk, re.IGNORECASE))
                 if skipped:
                     continue
 
-                card_type, tags = _parse_card_metadata(match.group(2))
+                card_type, tags, skip_subjects = _parse_card_metadata(match.group(2))
                 subjects = _extract_subjects(fm, tags, rel)
-                if subject_filter and not any(
-                    s.lower() == subject_filter.strip().lower() for s in subjects
-                ):
-                    continue
+                skip_lower = {s.lower() for s in skip_subjects}
+                if subject_filter:
+                    target_subj = subject_filter.strip().lower()
+                    if target_subj in skip_lower or not any(
+                        s.lower() == target_subj for s in subjects
+                    ):
+                        continue
 
                 chunk_clean = re.sub(r"<!--.*?-->", "", chunk, flags=re.DOTALL)
                 if card_type == "cloze":
@@ -291,6 +299,7 @@ def parse_vault_anki_cards(vault_dir: Path, subject_filter: str | None = None) -
                             tags=tags,
                             source_path=rel,
                             cloze_text=cloze_body,
+                            skip_subjects=skip_subjects,
                         )
                     )
                 else:
@@ -311,6 +320,7 @@ def parse_vault_anki_cards(vault_dir: Path, subject_filter: str | None = None) -
                             source_path=rel,
                             question=q_body,
                             answer=a_body,
+                            skip_subjects=skip_subjects,
                         )
                     )
 
@@ -321,7 +331,10 @@ def summarize_anki_subjects(vault_dir: Path) -> dict[str, int]:
     """Return {subject: card_count} across the vault."""
     counts: dict[str, int] = {}
     for card in parse_vault_anki_cards(vault_dir):
+        skip_lower = {s.lower() for s in card.skip_subjects}
         for subj in card.subjects:
+            if subj.lower() in skip_lower:
+                continue
             counts[subj] = counts.get(subj, 0) + 1
     return dict(sorted(counts.items()))
 

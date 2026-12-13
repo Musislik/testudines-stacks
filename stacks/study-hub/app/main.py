@@ -15,7 +15,7 @@ from typing import Any
 from app.anki import export_subject_apkg, summarize_anki_subjects
 from app.db import StudyDatabase
 from app.providers import check_agy_status
-from app.vault import VaultManager
+from app.vault import VaultManager, discover_cheat_sheets
 from app.worker import StudyWorker, is_within_drain_window
 
 try:
@@ -204,6 +204,8 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         except Exception:
             anki_subjects = {}
         calc_scripts = hub.vault.list_calc_scripts() if hub.vault_dir.is_dir() else []
+        cheat_sheets = discover_cheat_sheets(hub.vault_dir) if hub.vault_dir.is_dir() else {}
+        cheat_sheets_lower = {k.lower(): v for k, v in cheat_sheets.items()}
         diffs = hub.db.list_diffs(status=None, limit=50)
         return templates.TemplateResponse(
             request,
@@ -217,6 +219,8 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
                 "approvable_count": sum(1 for d in diffs if d["status"] in {"pending", "reworking"}),
                 "pending_count": len(hub.db.list_diffs(status="pending")),
                 "anki_subjects": anki_subjects,
+                "cheat_sheets": cheat_sheets,
+                "cheat_sheets_lower": cheat_sheets_lower,
                 "calc_scripts": calc_scripts,
                 "katex_macros": extract_katex_macros(hub.vault_dir),
                 "notes_count": hub.vault.count_notes() if hub.vault_dir.is_dir() else 0,
@@ -396,7 +400,11 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     @app.get("/api/anki/subjects")
     async def anki_subjects():
         try:
-            return {"subjects": summarize_anki_subjects(hub.vault_dir)}
+            cheat_sheets = discover_cheat_sheets(hub.vault_dir) if hub.vault_dir.is_dir() else {}
+            return {
+                "subjects": summarize_anki_subjects(hub.vault_dir),
+                "cheat_sheets": {k: v["path"] for k, v in cheat_sheets.items()},
+            }
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

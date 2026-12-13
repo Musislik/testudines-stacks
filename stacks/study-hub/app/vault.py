@@ -12,6 +12,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+try:
+    import yaml  # type: ignore
+except ImportError:
+    yaml = None
+
 from app.db import StudyDatabase
 
 ALLOWED_NOTE_PREFIXES = (
@@ -55,7 +60,7 @@ def enforce_rozpracovano_status(markdown_text: str) -> str:
         if re.match(r"^\s*status\s*:", line):
             status_idx = idx
 
-    if note_type in {"moc", "zkouska"} and status_idx is None:
+    if note_type in {"moc", "zkouska", "tahak"} and status_idx is None:
         return markdown_text
 
     newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
@@ -83,6 +88,102 @@ def _ascii_commit_message(prefix: str, subject: str, title: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9 _./:-]+", "", ascii_part).strip() or "update study notes"
     scope = re.sub(r"[^a-z0-9_-]+", "", subject.lower()) or "notes"
     return f"{prefix}({scope}): {cleaned[:64]}"
+
+
+def _parse_frontmatter_mapping(text: str) -> dict[str, Any]:
+    """Extract YAML frontmatter dictionary with line-based fallback if PyYAML is absent."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    end_idx = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx is None:
+        return {}
+    raw = "\n".join(lines[1:end_idx])
+    if yaml is not None:
+        try:
+            data = yaml.safe_load(raw) or {}
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    parsed: dict[str, Any] = {}
+    current_key: str | None = None
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- ") and current_key is not None:
+            existing = parsed.get(current_key)
+            if not isinstance(existing, list):
+                existing = []
+                parsed[current_key] = existing
+            existing.append(stripped[2:].strip().strip("\"'"))
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            current_key = k
+            if v.startswith("[") and v.endswith("]"):
+                parsed[k] = [x.strip().strip("\"'") for x in v[1:-1].split(",") if x.strip()]
+            elif v == "":
+                parsed[k] = ""
+            else:
+                parsed[k] = v.strip("\"'")
+    return parsed
+
+
+def discover_cheat_sheets(vault_dir: Path) -> dict[str, dict[str, str]]:
+    """Discover optional typ: tahak files in 04_Zkouska/, keyed by subject code."""
+    exam_dir = vault_dir / "04_Zkouska"
+    if not exam_dir.is_dir():
+        return {}
+
+    found: dict[str, dict[str, str]] = {}
+    for md_path in sorted(exam_dir.glob("*.md")):
+        try:
+            text = md_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        fm = _parse_frontmatter_mapping(text)
+        if str(fm.get("typ", "")).strip().lower() != "tahak":
+            continue
+
+        raw_predmet = fm.get("predmet")
+        subjects: list[str] = []
+        if isinstance(raw_predmet, list):
+            subjects = [str(s).strip() for s in raw_predmet if str(s).strip()]
+        elif isinstance(raw_predmet, str) and raw_predmet.strip():
+            subjects = [raw_predmet.strip()]
+
+        for subj in subjects:
+            if subj in found:
+                continue
+            found[subj] = {
+                "path": md_path.relative_to(vault_dir).as_posix(),
+                "subject": subj,
+                "title": str(fm.get("nazev") or md_path.stem).strip(),
+                "povoleno": str(fm.get("povoleno") or "").strip(),
+                "zakazano": str(fm.get("zakazano") or "").strip(),
+            }
+    return dict(sorted(found.items()))
+
+
+def load_subject_cheat_sheet(vault_dir: Path, subject: str) -> tuple[str, str]:
+    """Return (rel_path, markdown_content) for an optional subject cheat sheet, or ('', '')."""
+    target = (subject or "").strip().lower()
+    if not target:
+        return "", ""
+    for subj, info in discover_cheat_sheets(vault_dir).items():
+        if subj.lower() == target:
+            cs_file = vault_dir / info["path"]
+            if cs_file.is_file():
+                return info["path"], cs_file.read_text(encoding="utf-8")
+    return "", ""
 
 
 class VaultManager:

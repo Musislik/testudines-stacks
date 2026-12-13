@@ -43,10 +43,12 @@ from app.providers import (  # noqa: E402
     ProviderContext,
     ProviderResult,
     QuotaOrAuthError,
+    _pass1_instructions,
+    _pass2_auditor_instructions,
     parse_agy_usage,
     select_agy_model,
 )
-from app.vault import compute_unified_diff  # noqa: E402
+from app.vault import compute_unified_diff, discover_cheat_sheets, load_subject_cheat_sheet  # noqa: E402
 from app.worker import is_within_drain_window  # noqa: E402
 
 
@@ -694,6 +696,156 @@ class StudyHubTests(unittest.TestCase):
             self.assertTrue((tmp_job / "prompt_overflow.txt").is_file())
             self.assertNotIn("\x00", (tmp_job / "prompt_overflow.txt").read_text(encoding="utf-8"))
 
+    def test_optional_cheat_sheet_discovery_prompt_injection_and_diff_review(self) -> None:
+        # 1. Default vault without 04_Zkouska -> empty discovery and unchanged prompts.
+        self.assertEqual(discover_cheat_sheets(self.vault_dir), {})
+        self.assertEqual(load_subject_cheat_sheet(self.vault_dir, "POVa"), ("", ""))
+
+        empty_ctx = ProviderContext(
+            job={"job_type": "qa_calc", "subject": "POVa", "title": "T", "prompt": "P"},
+            wt_path=self.vault_dir,
+        )
+        self.assertNotIn("Active Exam Cheat Sheet", _pass1_instructions(empty_ctx))
+        self.assertNotIn("CHEAT SHEET ANKI AUDIT", _pass2_auditor_instructions(empty_ctx))
+
+        # 2. Add optional typ: tahak for PSO (no status required) and link from MOC - PSO.
+        (self.vault_dir / "04_Zkouska").mkdir(parents=True, exist_ok=True)
+        cs_rel = "04_Zkouska/PSO - Tahák.md"
+        cs_content = (
+            "---\n"
+            "typ: tahak\n"
+            "predmet: [PSO]\n"
+            "nazev: PSO - Zkouskovy tahak\n"
+            "povoleno: Vzorce a tabulky\n"
+            "zakazano: Postupy vypoctu\n"
+            "tags: [zkouska, tahak, pso]\n"
+            "---\n\n"
+            "# PSO Tahak\n\n"
+            "$f(k) = \\binom{n}{k} p^k (1-p)^{n-k}$\n"
+        )
+        (self.vault_dir / cs_rel).write_text(cs_content, encoding="utf-8")
+        (self.vault_dir / "03_MOC" / "MOC - PSO.md").write_text(
+            "---\ntyp: moc\npredmet: [PSO]\ntags: [moc]\n---\n\n# MOC - PSO\n- [[PSO - Tahák]]\n",
+            encoding="utf-8",
+        )
+
+        # Validator passes with 0 errors and 0 orphan warnings.
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.vault_dir / "scripts" / "validate_notes.py"),
+                "--root",
+                str(self.vault_dir),
+                "--strict-warnings",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        # 3. Run jobs for POVa (no cheat sheet) and PSO (active cheat sheet + diff review on edit).
+        captured_by_subj: dict[str, ProviderContext] = {}
+
+        def handler(ctx: ProviderContext) -> ProviderResult:
+            captured_by_subj[ctx.job["subject"]] = ctx
+            if ctx.job["subject"].lower() == "pso":
+                cs_file = ctx.wt_path / cs_rel
+                cs_file.write_text(cs_file.read_text(encoding="utf-8") + "\n$E[X] = np$\n", encoding="utf-8")
+            return ProviderResult(summary="ok", auditor_notes="checked")
+
+        hub_ctx = create_context(
+            vault_dir=self.vault_dir,
+            data_dir=self.data_dir,
+            work_dir=self.work_dir,
+            providers_override={"agy": _MockProvider(handler)},
+        )
+
+        j_pova = hub_ctx.db.create_job(job_type="qa_calc", subject="POVa", title="POVa check", prompt="P", provider="agy")
+        res_pova = hub_ctx.worker.run_job(j_pova["id"])
+        assert res_pova is not None
+        self.assertEqual(res_pova["status"], "completed")
+        self.assertEqual(captured_by_subj["POVa"].cheat_sheet_path, "")
+        self.assertEqual(captured_by_subj["POVa"].cheat_sheet_content, "")
+        self.assertNotIn("Active exam cheat sheet detected", res_pova["logs"])
+
+        j_pso = hub_ctx.db.create_job(job_type="qa_calc", subject="pso", title="PSO check", prompt="P", provider="agy")
+        res_pso = hub_ctx.worker.run_job(j_pso["id"])
+        assert res_pso is not None
+        self.assertEqual(res_pso["status"], "completed")
+        pso_ctx = captured_by_subj["pso"]
+        self.assertEqual(pso_ctx.cheat_sheet_path, cs_rel)
+        self.assertIn("\\binom{n}{k}", pso_ctx.cheat_sheet_content)
+        self.assertIn(f"[prep] Active exam cheat sheet detected: {cs_rel}", res_pso["logs"])
+
+        p1 = _pass1_instructions(pso_ctx)
+        p2 = _pass2_auditor_instructions(pso_ctx, "draft")
+        self.assertIn("Active Exam Cheat Sheet for pso", p1)
+        self.assertIn("do NOT restrict length", p1)
+        self.assertNotIn("1x A4", p1)
+        self.assertIn("CHEAT SHEET ANKI AUDIT", p2)
+
+        # Cheat sheet edit staged into Diff Review instead of overwriting /vault directly.
+        self.assertNotIn("E[X] = np", (self.vault_dir / cs_rel).read_text(encoding="utf-8"))
+        diffs = hub_ctx.db.list_diffs(status="pending")
+        self.assertEqual(len(diffs), 1)
+        self.assertEqual(diffs[0]["file_path"], cs_rel)
+
+    def test_anki_skip_for_shared_subject_and_skip_reason(self) -> None:
+        (self.vault_dir / "02_Koncepty" / "Bayes.md").write_text(
+            "---\n"
+            "typ: koncept\n"
+            "predmet: [PSO, POVa]\n"
+            "status: prostudovano\n"
+            "tags: [koncept]\n"
+            "posledni_revize: 2026-12-13\n"
+            "---\n\n"
+            "# Bayes\n\n"
+            "## Karticky (Anki)\n\n"
+            "<!-- anki-id: shared-bayes-01 | type: cloze | tags: POVa, PSO, vzorec | skip-for: PSO -->\n"
+            "**C:** Bayesuv vzorec: {{c1::$P(H|A)$}}.\n\n"
+            "<!-- anki-id: shared-bayes-02 | tags: POVa, PSO, chytak -->\n"
+            "**Q:** Co je inverse fallacy?\n"
+            "**A:** Zamena P(A|B) a P(B|A).\n\n"
+            "<!-- anki-id: shared-bayes-03 | tags: POVa, PSO -->\n"
+            "<!-- anki-skip: tahak -->\n"
+            "**Q:** Docasne preskocena?\n"
+            "**A:** Ano.\n",
+            encoding="utf-8",
+        )
+
+        counts = summarize_anki_subjects(self.vault_dir)
+        self.assertEqual(counts, {"POVa": 4, "PSO": 1})
+
+        pova_cards = parse_vault_anki_cards(self.vault_dir, subject_filter="POVa")
+        self.assertIn("shared-bayes-01", [c.anki_id for c in pova_cards])
+        self.assertIn("shared-bayes-02", [c.anki_id for c in pova_cards])
+        self.assertNotIn("shared-bayes-03", [c.anki_id for c in pova_cards])
+
+        pso_cards = parse_vault_anki_cards(self.vault_dir, subject_filter="PSO")
+        self.assertEqual([c.anki_id for c in pso_cards], ["shared-bayes-02"])
+
+        apkg_pso, n_pso = export_subject_apkg(self.vault_dir, "PSO", self.work_dir / "exports")
+        self.assertEqual(n_pso, 1)
+        self.assertTrue(apkg_pso.is_file())
+
+        # Empty skip-for metadata must fail validation.
+        (self.vault_dir / "05_Priklady" / "BadSkipFor.md").write_text(
+            "---\ntyp: priklad\npredmet: [PSO]\nstatus: rozpracovano\ntags: [priklad]\n---\n\n"
+            "<!-- anki-id: pso-bad-skip | skip-for: -->\n"
+            "**Q:** Bad?\n"
+            "**A:** Yes.\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, str(self.vault_dir / "scripts" / "validate_notes.py"), "--root", str(self.vault_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("empty 'skip-for:' metadata", proc.stdout)
+
 
 try:
     from fastapi.testclient import TestClient  # type: ignore
@@ -828,6 +980,36 @@ class StudyHubApiTests(unittest.TestCase):
                 data={"subject": "PSO", "title": "Empty", "prompt": "   "},
             )
             self.assertEqual(r_empty.status_code, 400)
+
+    def test_cheat_sheet_api_and_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            v_dir = base / "vault"
+            _init_test_vault(v_dir)
+            (v_dir / "04_Zkouska").mkdir(parents=True, exist_ok=True)
+            (v_dir / "04_Zkouska" / "PSO - Tahák.md").write_text(
+                "---\ntyp: tahak\npredmet: [PSO]\ntags: [zkouska, tahak]\n---\n\n# PSO Tahak\n",
+                encoding="utf-8",
+            )
+            (v_dir / "02_Koncepty" / "PSO_Test.md").write_text(
+                "---\ntyp: koncept\npredmet: [PSO]\nstatus: rozpracovano\ntags: [koncept]\n---\n\n"
+                "# PSO Test\n\n<!-- anki-id: pso-api-01 | tags: PSO -->\n**Q:** Postup?\n**A:** Krok 1.\n",
+                encoding="utf-8",
+            )
+            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
+            app = create_app(ctx)
+            client = TestClient(app)
+
+            r_subj = client.get("/api/anki/subjects")
+            self.assertEqual(r_subj.status_code, 200)
+            data = r_subj.json()
+            self.assertEqual(data["subjects"], {"POVa": 2, "PSO": 1})
+            self.assertEqual(data["cheat_sheets"], {"PSO": "04_Zkouska/PSO - Tahák.md"})
+
+            r_ui = client.get("/")
+            self.assertEqual(r_ui.status_code, 200)
+            self.assertIn("Aktivní zkouškové taháky", r_ui.text)
+            self.assertIn("04_Zkouska/PSO - Tahák.md", r_ui.text)
 
 
 if __name__ == "__main__":
