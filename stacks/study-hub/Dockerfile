@@ -2,6 +2,7 @@ FROM python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    STUDY_HUB_GOLDEN_ROOT="/app" \
     PATH="/usr/local/bin:/data/home/.local/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -27,9 +28,11 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY app /app/app
+COPY tests /app/tests
+COPY README.md /app/README.md
 
 RUN mkdir -p /vault /data /work && chmod 777 /data /work
 
 EXPOSE 3040
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "3040"]
+CMD ["python3", "-m", "app.supervisor"]

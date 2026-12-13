@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import os
@@ -48,17 +48,38 @@ from app.providers import (  # noqa: E402
     parse_agy_usage,
     select_agy_model,
 )
-from app.vault import compute_unified_diff, discover_cheat_sheets, load_subject_cheat_sheet  # noqa: E402
+from app.quota import compute_remaining_5h_windows, evaluate_agy_schedule  # noqa: E402
+from app.sandbox import SandboxContext  # noqa: E402
+from app.supervisor import (  # noqa: E402
+    compute_app_fingerprint,
+    detach_active_overlay,
+    mark_proposal_rolled_back,
+    resolve_boot_target,
+)
+from app.vault import (  # noqa: E402
+    compute_unified_diff,
+    discover_cheat_sheets,
+    discover_vault_subjects,
+    load_subject_cheat_sheet,
+    resolve_active_subjects,
+)
 from app.worker import is_within_drain_window  # noqa: E402
 
 
 class _MockProvider:
-    def __init__(self, handler):
+    def __init__(self, handler=None, sandbox_handler=None):
         self.handler = handler
+        self.sandbox_handler = sandbox_handler
 
     def run(self, ctx: ProviderContext, on_log) -> ProviderResult:
         on_log("[mock] running")
+        assert self.handler is not None
         return self.handler(ctx)
+
+    def run_sandbox(self, sb_ctx: SandboxContext, on_log) -> dict[str, str]:
+        on_log("[mock:sandbox] running")
+        assert self.sandbox_handler is not None
+        return self.sandbox_handler(sb_ctx)
 
 
 def _init_test_vault(root: Path) -> None:
@@ -846,6 +867,460 @@ class StudyHubTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("empty 'skip-for:' metadata", proc.stdout)
 
+    def test_two_horizon_quota_reserve_5h_windows_and_daytime_sprints(self) -> None:
+        # 1. Exact remaining 5h window calculations.
+        self.assertAlmostEqual(
+            compute_remaining_5h_windows(
+                hours_to_weekly_reset=10.0,
+                is_5h_active=False,
+                hours_to_5h_reset=0.0,
+                five_hour_pct=100,
+            ),
+            2.0,
+        )
+        self.assertAlmostEqual(
+            compute_remaining_5h_windows(
+                hours_to_weekly_reset=7.0,
+                is_5h_active=False,
+                hours_to_5h_reset=0.0,
+                five_hour_pct=100,
+            ),
+            2.0,
+        )
+        self.assertAlmostEqual(
+            compute_remaining_5h_windows(
+                hours_to_weekly_reset=5.75,
+                is_5h_active=False,
+                hours_to_5h_reset=0.0,
+                five_hour_pct=100,
+            ),
+            1.5,
+        )
+
+        settings = {
+            "agy_model": "auto",
+            "agy_active_window": "08:00-22:00",
+            "agy_daytime_5h_reserve_pct": "30",
+            "agy_5h_reset_anchor": "09:00",
+            "agy_pre_reset_5h_minutes": "60",
+            "agy_pre_reset_5h_floor_pct": "15",
+            "agy_weekly_daily_reserve_pct": "7.0",
+            "agy_weekly_extra_buffer_days": "1.0",
+            "agy_weekly_burn_per_5h_pct": "22.0",
+            "agy_pre_reset_weekly_minutes": "120",
+        }
+
+        # 2. Linear + extra-day constant buffer protects early-week user quota even at night!
+        # 5 days left -> reserve = 7 * (5 + 1) = 42%. At 38% weekly remaining, drain MUST be blocked.
+        now_night = datetime(2026, 12, 13, 22, 30)  # CET = UTC+1 -> 21:30Z
+        usage_tight_wk = {
+            "gemini_weekly_pct": 38,
+            "gemini_weekly_reset": "2026-12-18T21:30:00Z",
+            "gemini_5h_pct": 95,
+            "gemini_5h_reset": "2026-12-14T01:30:00Z",
+            "claude_weekly_pct": 35,
+            "claude_weekly_reset": "2026-12-18T21:30:00Z",
+            "claude_5h_pct": 100,
+            "claude_5h_reset": "",
+        }
+        dec_tight = evaluate_agy_schedule(usage_tight_wk, settings, now=now_night)
+        self.assertFalse(dec_tight.can_drain)
+        self.assertEqual(dec_tight.pools["gemini"].reason, "weekly_reserve_protected")
+
+        # 3. Daytime protection vs 1-hour pre-5h-reset sprint (14:00 local = 13:00Z).
+        now_day = datetime(2026, 12, 14, 14, 0)
+        usage_day_normal = {
+            "gemini_weekly_pct": 55,
+            "gemini_weekly_reset": "2026-12-16T13:00:00Z",  # 2 days left -> reserve = 7*(2+1) = 21%
+            "gemini_5h_pct": 70,
+            "gemini_5h_reset": "2026-12-14T16:30:00Z",  # 3.5h left (> 60 min) -> protected
+            "claude_weekly_pct": 20,
+            "claude_weekly_reset": "2026-12-17T13:00:00Z",
+            "claude_5h_pct": 100,
+            "claude_5h_reset": "",
+        }
+        dec_day_block = evaluate_agy_schedule(usage_day_normal, settings, now=now_day)
+        self.assertFalse(dec_day_block.can_drain)
+        self.assertEqual(dec_day_block.pools["gemini"].reason, "active_hours_protected")
+
+        # Move 5h reset to 40 minutes away (13:40Z) -> daytime 5h pre-reset sprint engages down to 15% floor!
+        usage_day_sprint = {**usage_day_normal, "gemini_5h_reset": "2026-12-14T13:40:00Z"}
+        dec_day_sprint = evaluate_agy_schedule(usage_day_sprint, settings, now=now_day)
+        self.assertTrue(dec_day_sprint.can_drain)
+        self.assertEqual(dec_day_sprint.recommended_drain_pool, "gemini")
+        self.assertEqual(dec_day_sprint.reason, "daytime_5h_pre_reset")
+        self.assertEqual(dec_day_sprint.pools["gemini"].min_5h_floor_pct, 15)
+
+        # Once 5h drops to 15%, daytime sprint stops to keep emergency interactive cushion.
+        dec_day_floor = evaluate_agy_schedule({**usage_day_sprint, "gemini_5h_pct": 15}, settings, now=now_day)
+        self.assertFalse(dec_day_floor.can_drain)
+        self.assertEqual(dec_day_floor.pools["gemini"].reason, "daytime_5h_floor_reached")
+
+        # 4. Multi-5h-window burn pacing catch-up during daytime when weekly balance is high relative to remaining 5h windows.
+        usage_catchup = {
+            "gemini_weekly_pct": 72,
+            "gemini_weekly_reset": "2026-12-15T04:00:00Z",  # 15h left (~3 windows), 72/3 = 24% > 65% of 22%
+            "gemini_5h_pct": 85,
+            "gemini_5h_reset": "2026-12-14T16:30:00Z",  # 3.5h left, NOT in 1h pre-reset
+            "claude_weekly_pct": 10,
+            "claude_weekly_reset": "2026-12-18T13:00:00Z",
+            "claude_5h_pct": 100,
+            "claude_5h_reset": "",
+        }
+        dec_catchup = evaluate_agy_schedule(usage_catchup, settings, now=now_day)
+        self.assertTrue(dec_catchup.can_drain)
+        self.assertEqual(dec_catchup.reason, "multi_5h_window_catchup")
+
+        # 5. Pool-aware selection: Gemini has fresh week (95%, 6 days left), Claude has 35% expiring in 50 minutes!
+        usage_claude_expiring = {
+            "gemini_weekly_pct": 95,
+            "gemini_weekly_reset": "2026-12-20T13:00:00Z",
+            "gemini_5h_pct": 100,
+            "gemini_5h_reset": "",
+            "claude_weekly_pct": 35,
+            "claude_weekly_reset": "2026-12-14T13:50:00Z",  # 50 min left!
+            "claude_5h_pct": 80,
+            "claude_5h_reset": "2026-12-14T14:30:00Z",
+        }
+        dec_claude = evaluate_agy_schedule(usage_claude_expiring, settings, now=now_day)
+        self.assertTrue(dec_claude.can_drain)
+        self.assertEqual(dec_claude.recommended_drain_pool, "claude")
+        self.assertEqual(dec_claude.recommended_drain_model, "claude-sonnet-5-5-high")
+        self.assertEqual(dec_claude.reason, "weekly_pre_reset_sprint")
+
+    def test_morning_5h_reset_anchor_phase_alignment(self) -> None:
+        settings = {
+            "agy_model": "auto",
+            "agy_active_window": "08:00-22:00",
+            "agy_daytime_5h_reserve_pct": "30",
+            "agy_5h_reset_anchor": "09:00",
+            "agy_pre_reset_5h_minutes": "60",
+            "agy_pre_reset_5h_floor_pct": "15",
+            "agy_weekly_daily_reserve_pct": "7.0",
+            "agy_weekly_extra_buffer_days": "1.0",
+            "agy_weekly_burn_per_5h_pct": "22.0",
+            "agy_pre_reset_weekly_minutes": "120",
+            "agy_conserve_claude": "1",
+        }
+        base_usage = {
+            "gemini_weekly_pct": 80,
+            "gemini_weekly_reset": "2026-12-18T12:00:00Z",
+            "gemini_5h_pct": 100,
+            "gemini_5h_reset": "",
+            "claude_weekly_pct": 80,
+            "claude_weekly_reset": "2026-12-18T12:00:00Z",
+            "claude_5h_pct": 100,
+            "claude_5h_reset": "",
+        }
+
+        # 22:15 local -> 10.75h before 09:00 anchor -> starts deep night cycle #1 (floor 5%).
+        d_2215 = evaluate_agy_schedule(base_usage, settings, now=datetime(2026, 12, 13, 22, 15))
+        self.assertTrue(d_2215.can_drain)
+        self.assertEqual(d_2215.pools["gemini"].min_5h_floor_pct, 5)
+
+        # 03:20 local (after night cycle #1 reset to 100% idle) -> 5.67h before 09:00 -> waits for 04:00 anchor!
+        d_0320 = evaluate_agy_schedule(base_usage, settings, now=datetime(2026, 12, 14, 3, 20))
+        self.assertFalse(d_0320.can_drain)
+        self.assertEqual(d_0320.pools["gemini"].reason, "waiting_for_5h_anchor")
+
+        # 04:00 local -> 5.0h before 09:00 -> fires morning_5h_anchor, capping at 30% reserve!
+        d_0400 = evaluate_agy_schedule(base_usage, settings, now=datetime(2026, 12, 14, 4, 0))
+        self.assertTrue(d_0400.can_drain)
+        self.assertTrue(d_0400.is_anchor_trigger)
+        self.assertEqual(d_0400.reason, "morning_5h_anchor")
+        self.assertEqual(d_0400.pools["gemini"].min_5h_floor_pct, 30)
+
+        # 05:30 local -> active window resetting at 09:00 local (08:00Z), 5h reached 30% -> holds 30%!
+        anchored_30 = {**base_usage, "gemini_5h_pct": 30, "gemini_5h_reset": "2026-12-14T08:00:00Z"}
+        d_0530 = evaluate_agy_schedule(anchored_30, settings, now=datetime(2026, 12, 14, 5, 30))
+        self.assertFalse(d_0530.can_drain)
+        self.assertEqual(d_0530.pools["gemini"].reason, "morning_5h_reserve_reached")
+
+        # 08:30 local (inside active window, 30 min before 09:00 anchor reset) -> preserves 30% for user morning start!
+        d_0830 = evaluate_agy_schedule(anchored_30, settings, now=datetime(2026, 12, 14, 8, 30))
+        self.assertFalse(d_0830.can_drain)
+        self.assertEqual(d_0830.pools["gemini"].min_5h_floor_pct, 30)
+
+    def test_paused_quota_auto_revival_and_four_tier_idle_cascade(self) -> None:
+        # Add a PSO note and an unprocessed 00_Inbox markdown note.
+        (self.vault_dir / "03_MOC" / "MOC - PSO.md").write_text(
+            "---\ntyp: moc\npredmet: [PSO]\ntags: [moc]\n---\n\n# MOC - PSO\n- [[Rozptyl]]\n",
+            encoding="utf-8",
+        )
+        (self.vault_dir / "02_Koncepty" / "Rozptyl.md").write_text(
+            "---\ntyp: koncept\npredmet: [PSO]\nstatus: rozpracovano\ntags: [koncept]\nposledni_revize: 2026-12-01\n---\n\n"
+            "# Rozptyl\n\nStredni kvadraticka odchylka.\n",
+            encoding="utf-8",
+        )
+        (self.vault_dir / "00_Inbox").mkdir(parents=True, exist_ok=True)
+        inbox_md = self.vault_dir / "00_Inbox" / "POVa_poznamka.md"
+        inbox_md.write_text("---\npredmet: [POVa]\n---\nRychla poznamka o epipolarni geometrii.\n", encoding="utf-8")
+
+        live_usage = {
+            "gemini_weekly_pct": 85,
+            "gemini_weekly_reset": "2026-12-18T12:00:00Z",
+            "gemini_5h_pct": 90,
+            "gemini_5h_reset": "2026-12-13T23:00:00Z",
+            "claude_weekly_pct": 80,
+            "claude_weekly_reset": "2026-12-18T12:00:00Z",
+            "claude_5h_pct": 100,
+            "claude_5h_reset": "",
+        }
+        executed_types: list[tuple[str, str]] = []
+        fail_once = {"flag": True}
+
+        def note_handler(ctx: ProviderContext) -> ProviderResult:
+            jtype = ctx.job["job_type"]
+            executed_types.append((jtype, ctx.job["subject"]))
+            if jtype == "qa_calc" and fail_once["flag"]:
+                fail_once["flag"] = False
+                raise QuotaOrAuthError("5h limit exhausted")
+            if jtype == "auto_inbox":
+                (ctx.wt_path / "05_Priklady" / "POVa - Epipolarni zapis.md").write_text(
+                    "---\ntyp: priklad\npredmet: [POVa]\nstatus: rozpracovano\ntags: [priklad]\n---\n\n"
+                    "# Epipolarni zapis\nNavazuje na [[RANSAC]].\n",
+                    encoding="utf-8",
+                )
+                (ctx.wt_path / "00_Inbox" / "POVa_poznamka.md").unlink()
+                return ProviderResult(summary="Triaged inbox", auditor_notes="clean")
+            # For auto_note_audit, leave clean note untouched (zero noise).
+            return ProviderResult(summary="Note verified clean", auditor_notes="no issues")
+
+        ctx = create_context(
+            vault_dir=self.vault_dir,
+            data_dir=self.data_dir,
+            work_dir=self.work_dir,
+            providers_override={"agy": _MockProvider(handler=note_handler)},
+            usage_fetcher=lambda: dict(live_usage),
+        )
+        # Restrict active subjects strictly to POVa (PSO must NOT be auto-audited) and disable sandbox for this cascade part.
+        ctx.db.set_settings_bulk({"active_subjects": "POVa", "sandbox_enabled": "0"})
+
+        # 1. User job pauses on quota, stays paused before reset/cooldown, then auto-revives once 5h reset passes!
+        user_job = ctx.db.create_job(
+            job_type="qa_calc",
+            subject="POVa",
+            title="User task",
+            prompt="Compute",
+            provider="agy",
+            schedule_mode="drain",
+        )
+        ctx.worker.process_once(now=datetime(2026, 12, 13, 22, 30))
+        paused = ctx.db.get_job(user_job["id"])
+        assert paused is not None
+        self.assertEqual(paused["status"], "paused_quota")
+
+        # 2 minutes later (before 23:00Z reset and <15m cooldown) -> not revived yet; idle work runs 00_Inbox first!
+        ctx.db.update_job(
+            user_job["id"],
+            quota_snapshot={
+                "paused_at": "2026-12-13T21:30:00Z",
+                "gemini_5h_reset": "2026-12-13T23:00:00Z",
+            },
+        )
+        ctx.worker.process_once(now=datetime(2026, 12, 13, 22, 32))
+        self.assertEqual(ctx.db.get_job(user_job["id"])["status"], "paused_quota")  # type: ignore[index]
+        self.assertIn(("auto_inbox", "POVa"), executed_types)
+        self.assertTrue((self.vault_dir / "05_Priklady" / "POVa - Epipolarni zapis.md").is_file())
+
+        # Inbox file removal is staged safely in pending_diffs (still on disk until approved!).
+        self.assertTrue(inbox_md.is_file())
+        inbox_diffs = [d for d in ctx.db.list_diffs(status="pending") if d["file_path"] == "00_Inbox/POVa_poznamka.md"]
+        self.assertEqual(len(inbox_diffs), 1)
+        ctx.vault.approve_diff(inbox_diffs[0]["id"])
+        self.assertFalse(inbox_md.is_file())
+
+        # Advance past 23:00Z reset (00:10 local = 23:10Z) -> paused user job auto-revives and completes!
+        live_usage["gemini_5h_reset"] = "2026-12-14T04:10:00Z"
+        ctx.worker.process_once(now=datetime(2026, 12, 14, 0, 10))
+        self.assertEqual(ctx.db.get_job(user_job["id"])["status"], "completed")  # type: ignore[index]
+
+        # Next idle drain cycles audit untouched POVa notes ONLY (RANSAC.md and Epipolarni zapis.md), never PSO!
+        ctx.worker.process_once(now=datetime(2026, 12, 14, 0, 20))
+        ctx.worker.process_once(now=datetime(2026, 12, 14, 0, 30))
+        audit_runs = [item for item in executed_types if item[0] == "auto_note_audit"]
+        self.assertEqual(len(audit_runs), 2)
+        self.assertTrue(all(subj == "POVa" for _, subj in audit_runs))
+
+        # Both POVa notes are now recorded clean at their current SHA-256 -> next cycle spawns 0 jobs (no endless re-audit!).
+        self.assertEqual(ctx.worker.process_once(now=datetime(2026, 12, 14, 0, 40)), 0)
+
+        avail = discover_vault_subjects(self.vault_dir)
+        self.assertEqual(resolve_active_subjects("pova", avail), ["POVa"])
+        self.assertEqual(resolve_active_subjects("none", avail), [])
+
+    @unittest.skipIf(os.environ.get("STUDY_HUB_IN_SANDBOX_GATE") == "1", "Skip nested sandbox recursion")
+    def test_sandbox_five_gates_one_click_lifecycle_and_supervisor_watchdog(self) -> None:
+        # Build a compact isolated golden_root fixture with real app/ + fast smoke test suite.
+        golden_dir = Path(self._tmp.name) / "golden-study-hub"
+        shutil.copytree(
+            STACK_DIR / "app",
+            golden_dir / "app",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        (golden_dir / "tests").mkdir(parents=True, exist_ok=True)
+        (golden_dir / "tests" / "test_fast_gate.py").write_text(
+            "import unittest\n"
+            "from app.quota import compute_remaining_5h_windows\n"
+            "class FastGateTest(unittest.TestCase):\n"
+            "    def test_quota_helper(self):\n"
+            "        self.assertGreater(compute_remaining_5h_windows("
+            "hours_to_weekly_reset=5.0, is_5h_active=False, hours_to_5h_reset=0.0, five_hour_pct=100), 0.5)\n"
+            "if __name__ == '__main__':\n"
+            "    unittest.main()\n",
+            encoding="utf-8",
+        )
+        (self.vault_dir / "98_Sablony").mkdir(parents=True, exist_ok=True)
+        (self.vault_dir / "98_Sablony" / "Koncept.md").write_text("# Sablona konceptu\n", encoding="utf-8")
+
+        mode = {"step": "forbidden_supervisor"}
+
+        def sb_handler(sb_ctx: SandboxContext) -> dict[str, str]:
+            step = mode["step"]
+            if step == "forbidden_supervisor":
+                (sb_ctx.hub_sandbox_dir / "app" / "supervisor.py").write_text("# hacked\n", encoding="utf-8")
+                return {"title": "Bad supervisor edit", "rationale": "Should fail Gate 1"}
+            if step == "failing_unit_test":
+                (sb_ctx.hub_sandbox_dir / "tests" / "test_fast_gate.py").write_text(
+                    "import unittest\nclass BrokenTest(unittest.TestCase):\n"
+                    "    def test_fail(self):\n        self.assertEqual(1, 2)\n",
+                    encoding="utf-8",
+                )
+                return {"title": "Broken test", "rationale": "Should fail Gate 3"}
+            if step == "valid_upgrade":
+                tpl = sb_ctx.vault_sandbox_dir / "98_Sablony" / "Koncept.md"
+                tpl.write_text("# Sablona konceptu\n\n## 1. Jadro\n", encoding="utf-8")
+                readme = sb_ctx.hub_sandbox_dir / "README.md"
+                readme.write_text("# Study Hub Upgraded\n", encoding="utf-8")
+                (sb_ctx.sandbox_dir / "PROPOSAL.json").write_text(
+                    '{"title": "Doplneni sablony a dokumentace", "rationale": "Sjednoceni struktury sablony."}',
+                    encoding="utf-8",
+                )
+                return {}
+            if step == "rework_upgrade":
+                tpl = sb_ctx.vault_sandbox_dir / "98_Sablony" / "Koncept.md"
+                tpl.write_text("# Sablona konceptu\n\n## 1. Jadro\n## 2. Chytaky\n", encoding="utf-8")
+                return {"title": "Doplneni sablony v2", "rationale": "Doplneno dle pripominky."}
+            return {}
+
+        ctx = create_context(
+            vault_dir=self.vault_dir,
+            data_dir=self.data_dir,
+            work_dir=self.work_dir,
+            golden_root=golden_dir,
+            providers_override={"agy": _MockProvider(sandbox_handler=sb_handler)},
+        )
+
+        # 1. Gate 1 blocks edits to immutable app/supervisor.py!
+        j_bad1 = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
+        res_bad1 = ctx.worker.run_job(j_bad1["id"])
+        assert res_bad1 is not None
+        self.assertEqual(res_bad1["status"], "failed")
+        self.assertIn("Gate 1 FAILED", res_bad1["error_message"])
+        self.assertEqual(ctx.db.list_proposals(), [])
+
+        # 2. Gate 3 blocks proposals with failing unit tests!
+        mode["step"] = "failing_unit_test"
+        j_bad3 = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
+        res_bad3 = ctx.worker.run_job(j_bad3["id"])
+        assert res_bad3 is not None
+        self.assertEqual(res_bad3["status"], "failed")
+        self.assertIn("Gate 3 FAILED", res_bad3["error_message"])
+        self.assertEqual(ctx.db.list_proposals(), [])
+
+        # 3. Valid proposal passes all 5 gates without touching live /vault or golden_dir!
+        mode["step"] = "valid_upgrade"
+        j_ok = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
+        res_ok = ctx.worker.run_job(j_ok["id"])
+        assert res_ok is not None
+        self.assertEqual(res_ok["status"], "completed")
+        self.assertNotIn("## 1. Jadro", (self.vault_dir / "98_Sablony" / "Koncept.md").read_text(encoding="utf-8"))
+
+        props = ctx.db.list_proposals(status="pending")
+        self.assertEqual(len(props), 1)
+        prop_id = props[0]["id"]
+        self.assertEqual(props[0]["scope"], "both")
+        self.assertIn("[Gate 1 OK]", props[0]["test_output"])
+        self.assertIn("[Gate 3 OK]", props[0]["test_output"])
+        self.assertIn("[Gate 4 OK]", props[0]["test_output"])
+
+        # 4. Rework with agent updates the proposal cleanly in sandbox.
+        mode["step"] = "rework_upgrade"
+        rw = ctx.sandbox.rework_proposal(prop_id, "Pridej i sekci Chytaky")
+        self.assertEqual(rw["proposal"]["status"], "reworking")
+        ctx.worker.run_job(rw["job"]["id"])
+        refreshed = ctx.db.get_proposal(prop_id)
+        assert refreshed is not None
+        self.assertEqual(refreshed["status"], "pending")
+        self.assertIn("## 2. Chytaky", refreshed["unified_diff"])
+
+        # 5. 1-Click Approve deploys vault commit + Dual-Bank overlay release + .patch export!
+        self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[2], "golden")
+        approved = ctx.sandbox.approve_proposal(prop_id)
+        self.assertEqual(approved["status"], "approved")
+        self.assertIn("## 2. Chytaky", (self.vault_dir / "98_Sablony" / "Koncept.md").read_text(encoding="utf-8"))
+        self.assertTrue(Path(approved["patch_path"]).is_file())
+
+        boot_root, active_pid, boot_mode = resolve_boot_target(golden_dir, self.data_dir)
+        self.assertEqual(boot_mode, "overlay")
+        self.assertEqual(active_pid, prop_id)
+        self.assertEqual((boot_root / "README.md").read_text(encoding="utf-8"), "# Study Hub Upgraded\n")
+
+        # 6. 1-Click Revert rolls back both the vault Git commit and the active overlay!
+        reverted = ctx.sandbox.revert_proposal(prop_id)
+        self.assertEqual(reverted["status"], "reverted")
+        self.assertNotIn("## 2. Chytaky", (self.vault_dir / "98_Sablony" / "Koncept.md").read_text(encoding="utf-8"))
+        self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[2], "golden")
+
+        # 7. Dual-Bank Watchdog Rollback & GitOps Image Upgrade Protection.
+        prop2 = ctx.db.create_proposal(
+            job_id=None,
+            scope="study-hub",
+            title="Test overlay watchdog",
+            rationale="Verify rollback",
+            files=[
+                {
+                    "repo": "hub",
+                    "path": "README.md",
+                    "original_sha256": "",
+                    "original_content": "",
+                    "proposed_content": "# Watchdog Overlay\n",
+                }
+            ],
+            unified_diff="--- /dev/null\n+++ b/stacks/study-hub/README.md\n+# Watchdog Overlay\n",
+        )
+        ctx.sandbox.approve_proposal(prop2["id"])
+        self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[1], prop2["id"])
+
+        # Simulate watchdog startup failure -> detaches active overlay and marks proposal rolled_back.
+        detach_active_overlay(self.data_dir)
+        mark_proposal_rolled_back(self.data_dir / "study_hub.db", prop2["id"], "Watchdog rollback: /api/health timeout")
+        self.assertEqual(ctx.db.get_proposal(prop2["id"])["status"], "rolled_back")  # type: ignore[index]
+        self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[2], "golden")
+
+        # Simulate stale fingerprint after a newer GitOps Docker image build -> auto-detaches stale overlay!
+        prop3 = ctx.db.create_proposal(
+            job_id=None,
+            scope="study-hub",
+            title="Stale overlay check",
+            rationale="GitOps supersede",
+            files=[
+                {
+                    "repo": "hub",
+                    "path": "README.md",
+                    "original_sha256": "",
+                    "original_content": "",
+                    "proposed_content": "# Old Overlay\n",
+                }
+            ],
+            unified_diff="--- /dev/null\n+++ b/stacks/study-hub/README.md\n+# Old Overlay\n",
+        )
+        ctx.sandbox.approve_proposal(prop3["id"])
+        fp_before = compute_app_fingerprint(golden_dir / "app")
+        (golden_dir / "app" / "__init__.py").write_text('"""Updated via GitOps."""\n', encoding="utf-8")
+        self.assertNotEqual(compute_app_fingerprint(golden_dir / "app"), fp_before)
+        self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[2], "detached_stale_fingerprint")
+
 
 try:
     from fastapi.testclient import TestClient  # type: ignore
@@ -1010,6 +1485,70 @@ class StudyHubApiTests(unittest.TestCase):
             self.assertEqual(r_ui.status_code, 200)
             self.assertIn("Aktivní zkouškové taháky", r_ui.text)
             self.assertIn("04_Zkouska/PSO - Tahák.md", r_ui.text)
+
+    def test_quota_subjects_and_proposals_http(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            v_dir = base / "vault"
+            _init_test_vault(v_dir)
+            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
+            prop = ctx.db.create_proposal(
+                job_id=None,
+                scope="study-vault",
+                title="API Proposal Test",
+                rationale="Check REST API",
+                files=[
+                    {
+                        "repo": "vault",
+                        "path": "98_Sablony/Test.md",
+                        "original_sha256": "",
+                        "original_content": "",
+                        "proposed_content": "# Test\n",
+                    }
+                ],
+                unified_diff="--- /dev/null\n+++ b/study-vault/98_Sablony/Test.md\n+# Test\n",
+            )
+            app = create_app(ctx)
+            client = TestClient(app)
+
+            r_quota = client.get("/api/quota/status")
+            self.assertEqual(r_quota.status_code, 200)
+            self.assertIn("schedule", r_quota.json())
+
+            r_sub = client.get("/api/subjects")
+            self.assertEqual(r_sub.status_code, 200)
+            self.assertIn("POVa", r_sub.json()["subjects"])
+
+            r_set = client.post(
+                "/api/settings",
+                json={
+                    "agy_active_window": "08:30-21:30",
+                    "agy_5h_reset_anchor": "09:00",
+                    "agy_5h_anchor_idle_action": "review",
+                    "agy_weekly_extra_buffer_days": 1.5,
+                    "active_subjects": ["POVa"],
+                    "sandbox_window": "20:00-05:00",
+                },
+            )
+            self.assertEqual(r_set.status_code, 200)
+            saved = r_set.json()["settings"]
+            self.assertEqual(saved["agy_active_window"], "08:30-21:30")
+            self.assertEqual(saved["agy_drain_window"], "21:30-08:30")
+            self.assertEqual(saved["agy_weekly_extra_buffer_days"], "1.5")
+            self.assertEqual(saved["active_subjects"], "POVa")
+
+            r_props = client.get("/api/proposals")
+            self.assertEqual(r_props.status_code, 200)
+            self.assertEqual(len(r_props.json()["proposals"]), 1)
+
+            r_patch = client.get(f"/api/proposals/{prop['id']}/patch")
+            self.assertEqual(r_patch.status_code, 200)
+            self.assertIn("98_Sablony/Test.md", r_patch.text)
+
+            r_rej = client.post(f"/api/proposals/{prop['id']}/reject", json={"feedback": "Not needed"})
+            self.assertEqual(r_rej.status_code, 200)
+            self.assertEqual(r_rej.json()["status"], "rejected")
+            self.assertEqual(r_rej.json()["feedback"], "Not needed")
 
 
 if __name__ == "__main__":

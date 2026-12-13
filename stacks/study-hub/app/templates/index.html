@@ -48,6 +48,7 @@
     }
     .pill.ok { border-color: var(--green); color: #86efac; }
     .pill.warn { border-color: var(--amber); color: #fcd34d; }
+    .pill.info { border-color: var(--accent); color: #bae6fd; }
     nav.tabs {
       display: flex;
       overflow-x: auto;
@@ -72,7 +73,7 @@
       color: #020617;
       border-color: var(--accent);
     }
-    main { max-width: 1120px; margin: 0 auto; padding: 16px; }
+    main { max-width: 1160px; margin: 0 auto; padding: 16px; }
     .tab-panel { display: none; }
     .tab-panel.active { display: block; }
     .card {
@@ -82,19 +83,29 @@
       padding: 16px;
       margin-bottom: 16px;
     }
-    h2, h3 { margin-top: 0; }
-    label { display: block; font-size: 0.88rem; color: var(--muted); margin: 10px 0 4px; }
-    input[type="text"], select, textarea {
+    h2, h3, h4 { margin-top: 0; }
+    label { display: block; font-size: 0.86rem; color: var(--muted); margin: 10px 0 4px; }
+    input[type="text"], input[type="number"], select, textarea {
       width: 100%;
       padding: 10px;
       border-radius: 8px;
       border: 1px solid var(--border);
       background: #0f172a;
       color: var(--text);
-      font-size: 0.95rem;
+      font-size: 0.94rem;
     }
     textarea { min-height: 110px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+    .subcard {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .kv-list { font-size: 0.86rem; margin: 6px 0 0; padding: 0; list-style: none; }
+    .kv-list li { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; border-bottom: 1px dashed rgba(51, 65, 85, 0.5); }
+    .kv-list li:last-child { border-bottom: none; }
     .btn {
       display: inline-flex;
       align-items: center;
@@ -146,53 +157,66 @@
     .status-running { background: #0369a1; color: #e0f2fe; }
     .status-completed, .status-approved { background: #166534; color: #dcfce7; }
     .status-paused_quota, .status-reworking { background: #92400e; color: #fef3c7; }
-    .status-failed, .status-rejected { background: #991b1b; color: #fee2e2; }
+    .status-failed, .status-rejected, .status-rolled_back { background: #991b1b; color: #fee2e2; }
+    .status-reverted { background: #475569; color: #f1f5f9; }
     .status-pending { background: #3730a3; color: #e0e7ff; }
     .muted { color: var(--muted); font-size: 0.88rem; }
     .hidden { display: none; }
     .flash { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; background: #1e3a8a; color: #dbeafe; }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .batch-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-    .check-label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; margin: 0; color: var(--text); font-size: 0.95rem; }
+    .check-label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; margin: 0; color: var(--text); font-size: 0.93rem; }
     .check-label input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; margin: 0; flex-shrink: 0; }
     .diff-card.selected { border-color: var(--accent); }
-    .file-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .file-chips, .subject-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
     .file-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: #0f172a; border: 1px solid var(--border); font-size: 0.85rem; }
     .file-chip button { background: transparent; border: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 1rem; line-height: 1; }
     .file-chip button:hover { color: var(--red); }
+    .subject-chip { padding: 6px 12px; border-radius: 10px; background: #0f172a; border: 1px solid var(--border); }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">Study Hub</div>
     <div class="meta-pills">
-      <span class="pill">Poznámek ve vaultu: <strong>{{ notes_count }}</strong></span>
+      <span class="pill">Poznámek: <strong>{{ notes_count }}</strong></span>
       <span class="pill {% if pending_count > 0 %}warn{% else %}ok{% endif %}">
-        Ke schválení: <strong id="hdr-pending">{{ pending_count }}</strong>
+        Diffy poznámek: <strong id="hdr-pending">{{ pending_count }}</strong>
       </span>
+      <span class="pill {% if pending_proposals_count > 0 %}warn{% else %}ok{% endif %}">
+        Systémové návrhy: <strong>{{ pending_proposals_count }}</strong>
+      </span>
+      {% if active_overlay_proposal %}
+      <span class="pill info">Live overlay: <strong>#{{ active_overlay_proposal }}</strong></span>
+      {% endif %}
       <span class="pill {% if agy.installed and agy.has_auth_state %}ok{% else %}warn{% endif %}">
         agy CLI:
         {% if agy.installed and agy.has_auth_state %}Přihlášeno
-        {% elif agy.installed %}Nainstalováno (nutné SSH OAuth přihlášení)
-        {% else %}Není v PATH (použijte API nebo nainstalujte agy)
+        {% elif agy.installed %}Nutné SSH OAuth přihlášení
+        {% else %}Není v PATH
         {% endif %}
       </span>
       {% if agy.usage and (agy.usage.gemini_5h_pct is not none or agy.usage.claude_5h_pct is not none) %}
       <span class="pill">
-        Kvóta Gemini: <strong>{{ agy.usage.gemini_5h_pct if agy.usage.gemini_5h_pct is not none else '?' }}%</strong> (5h) / <strong>{{ agy.usage.gemini_weekly_pct if agy.usage.gemini_weekly_pct is not none else '?' }}%</strong> (týd.)
+        Gemini: <strong>{{ agy.usage.gemini_5h_pct if agy.usage.gemini_5h_pct is not none else '?' }}%</strong> (5h) /
+        <strong>{{ agy.usage.gemini_weekly_pct if agy.usage.gemini_weekly_pct is not none else '?' }}%</strong> (týd.)
       </span>
       <span class="pill">
-        Kvóta Claude: <strong>{{ agy.usage.claude_5h_pct if agy.usage.claude_5h_pct is not none else '?' }}%</strong> (5h) / <strong>{{ agy.usage.claude_weekly_pct if agy.usage.claude_weekly_pct is not none else '?' }}%</strong> (týd.)
+        Claude: <strong>{{ agy.usage.claude_5h_pct if agy.usage.claude_5h_pct is not none else '?' }}%</strong> (5h) /
+        <strong>{{ agy.usage.claude_weekly_pct if agy.usage.claude_weekly_pct is not none else '?' }}%</strong> (týd.)
       </span>
       {% endif %}
-      <span class="pill">Drain okno: <strong>{{ settings.agy_drain_window }}</strong></span>
+      <span class="pill {% if quota.can_drain %}info{% endif %}">
+        Plánovač: <strong>{% if quota.can_drain %}Drain ({{ quota.recommended_drain_pool }}: {{ quota.reason }}){% else %}Rezerva ({{ settings.agy_active_window }}){% endif %}</strong>
+      </span>
     </div>
   </header>
 
   <nav class="tabs">
     <button class="active" data-tab="upload">Nahrát / Zadání</button>
-    <button data-tab="review">Ke schválení ({{ pending_count }})</button>
-    <button data-tab="queue">Fronta &amp; agy Kvóta</button>
+    <button data-tab="review">Diffy poznámek ({{ pending_count }})</button>
+    <button data-tab="proposals">Systémové návrhy ({{ pending_proposals_count }})</button>
+    <button data-tab="queue">Fronta, Kvóta &amp; Nastavení</button>
     <button data-tab="anki">Anki &amp; Výpočty</button>
   </nav>
 
@@ -234,7 +258,7 @@
             <div>
               <label for="provider">Provider (AI Model)</label>
               <select id="provider" name="provider">
-                <option value="agy" {% if settings.default_provider == 'agy' %}selected{% endif %}>Antigravity CLI (agy — 5denní kvóta)</option>
+                <option value="agy" {% if settings.default_provider == 'agy' %}selected{% endif %}>Antigravity CLI (agy — 5h + týdenní kvóta)</option>
                 <option value="gemini-api" {% if settings.default_provider == 'gemini-api' %}selected{% endif %}>Google Gemini API</option>
                 <option value="claude-api" {% if settings.default_provider == 'claude-api' %}selected{% endif %}>Anthropic Claude API</option>
               </select>
@@ -243,7 +267,7 @@
               <label for="schedule_mode">Plánování spuštění</label>
               <select id="schedule_mode" name="schedule_mode">
                 <option value="immediate">Okamžitě</option>
-                <option value="drain">Drain okno (dočerpat zbytek 5denní kvóty)</option>
+                <option value="drain">Chytrý Drain (noční přebytek / hodinu před resetem)</option>
               </select>
             </div>
           </div>
@@ -334,35 +358,211 @@
         {% endif %}
       </div>
       {% else %}
-      <div class="card"><p class="muted">Žádné čekající ani archivované diffy k revizi.</p></div>
+      <div class="card"><p class="muted">Žádné čekající ani archivované diffy poznámek k revizi.</p></div>
       {% endfor %}
     </section>
 
-    <!-- TAB 3: QUEUE & AGY QUOTA -->
+    <!-- TAB 3: SANDBOXED SYSTEM PROPOSALS -->
+    <section id="tab-proposals" class="tab-panel">
+      <div class="card">
+        <h2>Izolovaný Sandbox: Revize a vylepšení poznámkového systému</h2>
+        <p class="muted">
+          Vývoj i automatické testy běží mimo produkci v <code>/work/dev-sandboxes/</code> (5stupňová brána: whitelist cest, <code>py_compile</code>, <code>pytest/unittest</code>, validace všech poznámek vaultu a HTTP smoke test).
+          Úpravy Study Hubu nasazuje Dual-Bank bootloader (<code>app/supervisor.py</code>) s automatickým watchdog rollbackem na zlatý obraz <code>/app</code>, takže produkci nelze shodit.
+        </p>
+        <label for="sandbox-hint">Volitelný tip / směr pro příští sandbox revizi (nepovinné):</label>
+        <input id="sandbox-hint" type="text" placeholder="Např. Přidej filtrování diffů podle předmětu nebo vylepši kontrolu LaTeX závorek ve validátoru..." />
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" onclick="triggerSandbox('drain')">Naplánovat sandbox na večer (Drain)</button>
+          <button type="button" class="btn btn-amber" onclick="triggerSandbox('immediate')">Spustit sandbox revizi hned</button>
+        </div>
+      </div>
+
+      {% for prop in proposals %}
+      <div class="card" id="proposal-card-{{ prop.id }}">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <div>
+            <strong>#{{ prop.id }} [{{ prop.scope }}] — {{ prop.title }}</strong>
+            <div class="muted">{{ prop.created_at }} {% if prop.overlay_release_id %}| release: {{ prop.overlay_release_id }}{% endif %} {% if prop.applied_commit %}| commit: {{ prop.applied_commit[:8] }}{% endif %}</div>
+          </div>
+          <span class="status-badge status-{{ prop.status }}">{{ prop.status }}</span>
+        </div>
+
+        {% if prop.rationale %}
+        <p style="margin:10px 0;">{{ prop.rationale }}</p>
+        {% endif %}
+
+        {% if prop.feedback %}
+        <p class="muted">Zpětná vazba / poznámka: <em>{{ prop.feedback }}</em></p>
+        {% endif %}
+
+        {% if prop.test_output %}
+        <details style="margin-bottom:10px;">
+          <summary class="muted" style="cursor:pointer;">Výsledek 5stupňové testovací brány v sandboxu</summary>
+          <pre class="diff-box">{{ prop.test_output }}</pre>
+        </details>
+        {% endif %}
+
+        <pre id="diff-view-prop-{{ prop.id }}" class="diff-box">{{ prop.unified_diff }}</pre>
+
+        <div class="btn-row">
+          {% if prop.status in ['pending', 'reworking'] %}
+          <button type="button" class="btn btn-green" onclick="approveProposal({{ prop.id }})">Schválit a nasadit (1 klik)</button>
+          <button type="button" class="btn btn-amber" onclick="toggleBox('prop-rework-box-{{ prop.id }}')">Přepracovat agentem</button>
+          <button type="button" class="btn btn-purple" onclick="toggleBox('prop-edit-box-{{ prop.id }}')">Upravit ručně</button>
+          <button type="button" class="btn btn-red" onclick="toggleBox('prop-reject-box-{{ prop.id }}')">Zamítnout</button>
+          {% endif %}
+          <a class="btn btn-ghost" href="/api/proposals/{{ prop.id }}/patch">Stáhnout Git .patch</a>
+          {% if prop.status == 'approved' %}
+          <button type="button" class="btn btn-red" onclick="revertProposal({{ prop.id }})">Vrátit zpět (Revert)</button>
+          {% endif %}
+        </div>
+
+        {% if prop.status in ['pending', 'reworking'] %}
+        <div id="prop-rework-box-{{ prop.id }}" class="hidden" style="margin-top:10px;">
+          <label for="prop-rework-input-{{ prop.id }}">Pokyn pro přepracování v sandboxu:</label>
+          <input id="prop-rework-input-{{ prop.id }}" type="text" placeholder="Např. Zachovej zpětnou kompatibilitu API a přidej test pro prázdný vstup" />
+          <div class="btn-row">
+            <button type="button" class="btn btn-amber" onclick="submitProposalRework({{ prop.id }})">Odeslat do sandboxu</button>
+          </div>
+        </div>
+
+        <div id="prop-reject-box-{{ prop.id }}" class="hidden" style="margin-top:10px;">
+          <label for="prop-reject-input-{{ prop.id }}">Volitelný důvod zamítnutí (agent už stejný nápad nebude opakovat):</label>
+          <input id="prop-reject-input-{{ prop.id }}" type="text" placeholder="Např. Tuto funkci v UI nepotřebuji" />
+          <div class="btn-row">
+            <button type="button" class="btn btn-red" onclick="rejectProposal({{ prop.id }})">Potvrdit zamítnutí</button>
+          </div>
+        </div>
+
+        <div id="prop-edit-box-{{ prop.id }}" class="hidden" style="margin-top:10px;">
+          {% for f in prop.files %}
+          <label>[{{ f.repo }}] <code>{{ f.path }}</code></label>
+          <textarea class="prop-file-editor-{{ prop.id }}" data-repo="{{ f.repo }}" data-path="{{ f.path }}" style="min-height:200px;">{{ f.proposed_content }}</textarea>
+          {% endfor %}
+          <div class="btn-row">
+            <button type="button" class="btn btn-purple" onclick="submitProposalManualEdit({{ prop.id }})">Otestovat v sandboxu a nasadit</button>
+          </div>
+        </div>
+        {% endif %}
+      </div>
+      {% else %}
+      <div class="card"><p class="muted">Zatím zde nejsou žádné systémové návrhy ze sandboxu.</p></div>
+      {% endfor %}
+    </section>
+
+    <!-- TAB 4: QUEUE, QUOTA REGULATOR & SETTINGS -->
     <section id="tab-queue" class="tab-panel">
       <div class="card">
-        <h2>Plánovač agy kvóty &amp; Nastavení</h2>
+        <h2>Dvouvrstvý regulátor agy kvóty (5h + Týdenní limit)</h2>
         <p class="muted">
-          Osobní kvóta Antigravity běží přímo na serveru přes <code>agy -p ... --dangerously-skip-permissions --output-format stream-json</code>.
+          Regulátor chrání tvou denní dostupnost v okně <strong>{{ settings.agy_active_window }}</strong>, lineární týdenní rezervu s konstantou <strong>+{{ settings.agy_weekly_extra_buffer_days }} dne navíc</strong>,
+          plánovaně kotví ranní reset <code>5h</code> okna na <strong>{{ settings.agy_5h_reset_anchor or 'vypnuto' }}</strong> (s rezervou {{ settings.agy_daytime_5h_reserve_pct }} %) a přepočítává zbývající počet <code>5h</code> oken do týdenního resetu.
           {% if not agy.has_auth_state %}
           <br />Pro první přihlášení spusť přes SSH: <code>docker exec -it study-hub agy</code> a dokonči OAuth v prohlížeči.
           {% endif %}
         </p>
-        {% if agy.usage and (agy.usage.gemini_5h_pct is not none or agy.usage.claude_5h_pct is not none) %}
-        <div class="meta-pills" style="margin:10px 0;">
-          <span class="pill">Gemini: 5h={{ agy.usage.gemini_5h_pct }}% | týden={{ agy.usage.gemini_weekly_pct }}%</span>
-          <span class="pill">Claude/GPT: 5h={{ agy.usage.claude_5h_pct }}% | týden={{ agy.usage.claude_weekly_pct }}%</span>
-        </div>
-        {% endif %}
-        <div class="btn-row">
-          <button type="button" class="btn btn-primary" onclick="triggerDrain()">Spustit drain frontu teď</button>
+
+        <div class="grid-2" style="margin:12px 0;">
+          {% for pool_key, p in quota.pools.items() %}
+          <div class="subcard">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <strong>{{ pool_key | upper }} ({{ p.model }})</strong>
+              <span class="status-badge {% if p.can_drain %}status-completed{% else %}status-queued{% endif %}">
+                {% if p.can_drain %}DRAIN POVOLEN{% else %}CHRÁNĚNO{% endif %}
+              </span>
+            </div>
+            <ul class="kv-list">
+              <li><span>5h limit (podlaha {{ p.min_5h_floor_pct }} %):</span><strong>{{ p.five_hour_pct if p.five_hour_pct is not none else '?' }} % {% if p.is_5h_active %}(reset za {{ p.hours_to_5h_reset }} h){% else %}(neaktivní){% endif %}</strong></li>
+              <li><span>Týdenní limit:</span><strong>{{ p.weekly_pct if p.weekly_pct is not none else '?' }} % (za {{ p.hours_to_weekly_reset }} h)</strong></li>
+              <li><span>Zbývá 5h oken do týd. resetu:</span><strong>{{ p.remaining_5h_windows }}</strong></li>
+              <li><span>Týdenní rezerva (uživatel / efektivní):</span><strong>{{ p.user_linear_reserve_pct }} % / {{ p.effective_weekly_reserve_pct }} %</strong></li>
+              <li><span>Přebytek nad rezervou:</span><strong>{{ p.weekly_surplus_pct }} %</strong></li>
+              <li><span>Potřebné tempo pálení:</span><strong>{{ p.required_burn_per_5h_pct }} % týd. / 5h okno</strong></li>
+              <li><span>Stav:</span><code>{{ p.reason }}</code></li>
+            </ul>
+          </div>
+          {% endfor %}
         </div>
 
-        <form id="settings-form" style="margin-top:14px;">
-          <div class="grid-2">
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" onclick="triggerDrain()">Spustit drain frontu teď</button>
+          <button type="button" class="btn btn-ghost" onclick="triggerNoteReview('immediate')">Zkontrolovat náhodnou poznámku teď</button>
+          <button type="button" class="btn btn-ghost" onclick="triggerSandbox('drain')">Zařadit večerní Sandbox revizi</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Nastavení konstant, časování a aktuálních předmětů</h2>
+        <form id="settings-form">
+          <h3>1. Aktuální předměty (pro automatickou kontrolu nedotčených sekcí poznámek)</h3>
+          <p class="muted">
+            Zkontrolováno v aktuální verzi: <strong>{{ audit_progress.audited_targets }}</strong> / <strong>{{ audit_progress.total_targets }}</strong> sekcí
+            (nedotčených zbývá: <strong>{{ audit_progress.untouched_targets }}</strong>).
+          </p>
+          {% if vault_subjects %}
+          <div class="subject-chips">
+            {% for subj, cnt in vault_subjects.items() %}
+            {% set prog = audit_progress.per_subject.get(subj, {}) %}
+            <label class="check-label subject-chip">
+              <input type="checkbox" class="active-subject-cb" value="{{ subj }}" {% if subj.lower() in active_subjects_lower %}checked{% endif %} />
+              <span><strong>{{ subj }}</strong> ({{ cnt }} pozn.{% if prog %} · {{ prog.get('untouched', 0) }} nedotč.{% endif %})</span>
+            </label>
+            {% endfor %}
+          </div>
+          {% else %}
+          <p class="muted">Ve vaultu zatím nebyly detekovány žádné předměty.</p>
+          {% endif %}
+
+          <h3 style="margin-top:18px;">2. Denní dostupnost &amp; Plánované kotvení 5h limitu</h3>
+          <div class="grid-3">
             <div>
-              <label for="agy_drain_window">Drain okno (HH:MM-HH:MM)</label>
-              <input id="agy_drain_window" name="agy_drain_window" type="text" value="{{ settings.agy_drain_window }}" />
+              <label for="agy_active_window">Aktivní den uživatele (HH:MM-HH:MM)</label>
+              <input id="agy_active_window" name="agy_active_window" type="text" value="{{ settings.agy_active_window }}" />
+            </div>
+            <div>
+              <label for="agy_5h_reset_anchor">Cílový ranní reset 5h okna (např. 09:00)</label>
+              <input id="agy_5h_reset_anchor" name="agy_5h_reset_anchor" type="text" placeholder="09:00 (prázdné = vypnuto)" value="{{ settings.agy_5h_reset_anchor }}" />
+            </div>
+            <div>
+              <label for="agy_5h_anchor_idle_action">Akce pro 5h kotvení při prázdné frontě</label>
+              <select id="agy_5h_anchor_idle_action" name="agy_5h_anchor_idle_action">
+                <option value="review" {% if settings.agy_5h_anchor_idle_action == 'review' %}selected{% endif %}>Kontrola náhodné poznámky (review)</option>
+                <option value="sandbox" {% if settings.agy_5h_anchor_idle_action == 'sandbox' %}selected{% endif %}>Sandbox revize systému (sandbox)</option>
+                <option value="none" {% if settings.agy_5h_anchor_idle_action == 'none' %}selected{% endif %}>Nespouštět nic (pouze fronta/Inbox)</option>
+              </select>
+            </div>
+            <div>
+              <label for="agy_daytime_5h_reserve_pct">Denní a ranní 5h rezerva (%)</label>
+              <input id="agy_daytime_5h_reserve_pct" name="agy_daytime_5h_reserve_pct" type="number" min="0" max="95" value="{{ settings.agy_daytime_5h_reserve_pct }}" />
+            </div>
+            <div>
+              <label for="agy_pre_reset_5h_minutes">Denní sprint před 5h resetem (min)</label>
+              <input id="agy_pre_reset_5h_minutes" name="agy_pre_reset_5h_minutes" type="number" min="0" max="290" value="{{ settings.agy_pre_reset_5h_minutes }}" />
+            </div>
+            <div>
+              <label for="agy_pre_reset_5h_floor_pct">Polštář při denním 5h sprintu (%)</label>
+              <input id="agy_pre_reset_5h_floor_pct" name="agy_pre_reset_5h_floor_pct" type="number" min="0" max="95" value="{{ settings.agy_pre_reset_5h_floor_pct }}" />
+            </div>
+          </div>
+
+          <h3 style="margin-top:18px;">3. Týdenní křivka rezervy (+dny navíc) &amp; Přepočet 5h oken</h3>
+          <div class="grid-3">
+            <div>
+              <label for="agy_weekly_daily_reserve_pct">Lineární rezerva uživatele (% týdne / den)</label>
+              <input id="agy_weekly_daily_reserve_pct" name="agy_weekly_daily_reserve_pct" type="number" step="0.5" min="0" max="30" value="{{ settings.agy_weekly_daily_reserve_pct }}" />
+            </div>
+            <div>
+              <label for="agy_weekly_extra_buffer_days">Konstanta rezervy navíc (dny pro uživatele)</label>
+              <input id="agy_weekly_extra_buffer_days" name="agy_weekly_extra_buffer_days" type="number" step="0.25" min="0" max="5" value="{{ settings.agy_weekly_extra_buffer_days }}" />
+            </div>
+            <div>
+              <label for="agy_weekly_burn_per_5h_pct">Kapacita jednoho 100% 5h okna (% týdne)</label>
+              <input id="agy_weekly_burn_per_5h_pct" name="agy_weekly_burn_per_5h_pct" type="number" step="1" min="2" max="100" value="{{ settings.agy_weekly_burn_per_5h_pct }}" />
+            </div>
+            <div>
+              <label for="agy_pre_reset_weekly_minutes">Finální sprint před týd. resetem (min)</label>
+              <input id="agy_pre_reset_weekly_minutes" name="agy_pre_reset_weekly_minutes" type="number" min="0" max="1440" value="{{ settings.agy_pre_reset_weekly_minutes }}" />
             </div>
             <div>
               <label for="default_provider">Výchozí provider</label>
@@ -375,7 +575,7 @@
             <div>
               <label for="agy_model">Model pro agy CLI</label>
               <select id="agy_model" name="agy_model">
-                <option value="auto" {% if settings.agy_model == 'auto' %}selected{% endif %}>auto (Gemini -> přepne na Claude při &lt;5 %)</option>
+                <option value="auto" {% if settings.agy_model == 'auto' %}selected{% endif %}>auto (podle urgence expirace Gemini / Claude)</option>
                 <option value="gemini-4-neon-high" {% if settings.agy_model == 'gemini-4-neon-high' %}selected{% endif %}>gemini-4-neon-high</option>
                 <option value="gemini-4-hydrogen-high" {% if settings.agy_model == 'gemini-4-hydrogen-high' %}selected{% endif %}>gemini-4-hydrogen-high</option>
                 <option value="claude-sonnet-5-5-high" {% if settings.agy_model == 'claude-sonnet-5-5-high' %}selected{% endif %}>claude-sonnet-5-5-high</option>
@@ -383,8 +583,41 @@
               </select>
             </div>
           </div>
+
+          <h3 style="margin-top:18px;">4. Plánování večerního Sandboxu &amp; Autonomie</h3>
+          <div class="grid-3">
+            <div>
+              <label for="sandbox_window">Okno pro Sandbox revize (HH:MM-HH:MM)</label>
+              <input id="sandbox_window" name="sandbox_window" type="text" value="{{ settings.sandbox_window }}" />
+            </div>
+            <div>
+              <label for="sandbox_cooldown_hours">Min. rozestup Sandbox návrhů (h)</label>
+              <input id="sandbox_cooldown_hours" name="sandbox_cooldown_hours" type="number" step="1" min="0" max="168" value="{{ settings.sandbox_cooldown_hours }}" />
+            </div>
+            <div>
+              <label for="sandbox_max_pending">Max. čekajících Sandbox návrhů</label>
+              <input id="sandbox_max_pending" name="sandbox_max_pending" type="number" min="1" max="10" value="{{ settings.sandbox_max_pending }}" />
+            </div>
+          </div>
+
+          <div style="display:flex; flex-direction:column; gap:10px; margin-top:14px;">
+            <label class="check-label">
+              <input type="checkbox" id="auto_idle_enabled" {% if settings.auto_idle_enabled == '1' %}checked{% endif %} />
+              <span>Povolit autonomní práci při volné kvótě (<code>00_Inbox/</code> &rarr; náhodná nedotčená sekce aktivních předmětů &rarr; večerní Sandbox)</span>
+            </label>
+            <label class="check-label">
+              <input type="checkbox" id="sandbox_enabled" {% if settings.sandbox_enabled == '1' %}checked{% endif %} />
+              <span>Povolit autonomní Sandbox revize poznámkového systému</span>
+            </label>
+            <label class="check-label">
+              <input type="checkbox" id="agy_conserve_claude" {% if settings.agy_conserve_claude == '1' %}checked{% endif %} />
+              <span>Šetřit Claude pool primárně na ruční práci (dočerpávat Claude až v posledních 24 h před jeho týdenním resetem)</span>
+            </label>
+          </div>
+
+          <input type="hidden" id="agy_drain_window" value="{{ settings.agy_drain_window }}" />
           <div class="btn-row">
-            <button type="submit" class="btn btn-ghost">Uložit nastavení</button>
+            <button type="submit" class="btn btn-primary">Uložit nastavení</button>
           </div>
         </form>
       </div>
@@ -394,7 +627,7 @@
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
           <div>
             <strong>#{{ job.id }} [{{ job.subject }}] {{ job.title }}</strong>
-            <div class="muted">{{ job.provider }} | {{ job.schedule_mode }} | {{ job.created_at }}</div>
+            <div class="muted">{{ job.job_type }} | {{ job.provider }} | {{ job.schedule_mode }} | {{ job.created_at }}</div>
             {% if job.attachment_names %}
             <div class="muted">Přílohy ({{ job.attachment_names | length }}): {{ job.attachment_names | join(', ') }}</div>
             {% endif %}
@@ -418,7 +651,7 @@
       {% endfor %}
     </section>
 
-    <!-- TAB 4: ANKI & CALC SCRIPTS -->
+    <!-- TAB 5: ANKI & CALC SCRIPTS -->
     <section id="tab-anki" class="tab-panel">
       <div class="card">
         <h2>Export Anki balíčků (.apkg)</h2>
@@ -471,7 +704,8 @@
     }
 
     function toggleBox(id) {
-      document.getElementById(id).classList.toggle("hidden");
+      const el = document.getElementById(id);
+      if (el) el.classList.toggle("hidden");
     }
 
     function toggleDiffView(diffId, mode) {
@@ -596,17 +830,45 @@
 
     document.getElementById("settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      const subjectCbs = Array.from(document.querySelectorAll(".active-subject-cb"));
+      let activeSubjectsVal = undefined;
+      if (subjectCbs.length > 0) {
+        activeSubjectsVal = subjectCbs.filter((cb) => cb.checked).map((cb) => cb.value);
+      }
       const payload = {
-        agy_drain_window: document.getElementById("agy_drain_window").value,
+        agy_active_window: document.getElementById("agy_active_window").value,
+        agy_5h_reset_anchor: document.getElementById("agy_5h_reset_anchor").value,
+        agy_5h_anchor_idle_action: document.getElementById("agy_5h_anchor_idle_action").value,
+        agy_daytime_5h_reserve_pct: document.getElementById("agy_daytime_5h_reserve_pct").value,
+        agy_pre_reset_5h_minutes: document.getElementById("agy_pre_reset_5h_minutes").value,
+        agy_pre_reset_5h_floor_pct: document.getElementById("agy_pre_reset_5h_floor_pct").value,
+        agy_weekly_daily_reserve_pct: document.getElementById("agy_weekly_daily_reserve_pct").value,
+        agy_weekly_extra_buffer_days: document.getElementById("agy_weekly_extra_buffer_days").value,
+        agy_weekly_burn_per_5h_pct: document.getElementById("agy_weekly_burn_per_5h_pct").value,
+        agy_pre_reset_weekly_minutes: document.getElementById("agy_pre_reset_weekly_minutes").value,
+        sandbox_window: document.getElementById("sandbox_window").value,
+        sandbox_cooldown_hours: document.getElementById("sandbox_cooldown_hours").value,
+        sandbox_max_pending: document.getElementById("sandbox_max_pending").value,
+        auto_idle_enabled: document.getElementById("auto_idle_enabled").checked,
+        sandbox_enabled: document.getElementById("sandbox_enabled").checked,
+        agy_conserve_claude: document.getElementById("agy_conserve_claude").checked,
         default_provider: document.getElementById("default_provider").value,
         agy_model: document.getElementById("agy_model").value
       };
+      if (activeSubjectsVal !== undefined) {
+        payload.active_subjects = activeSubjectsVal;
+      }
       const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       });
-      if (res.ok) showFlash("Nastavení uloženo.");
+      if (res.ok) {
+        showFlash("Nastavení uloženo.");
+        setTimeout(() => location.reload(), 600);
+      } else {
+        showFlash("Uložení nastavení selhalo.");
+      }
     });
 
     async function approveDiff(id) {
@@ -713,6 +975,92 @@
     async function rejectDiff(id) {
       const res = await fetch("/api/diffs/" + id + "/reject", { method: "POST" });
       if (res.ok) location.reload();
+    }
+
+    async function approveProposal(id) {
+      showFlash("Ověřuji 5stupňovou bránu a nasazuji návrh #" + id + "...");
+      const res = await fetch("/api/proposals/" + id + "/approve", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return showFlash("Nasazení návrhu selhalo: " + (data.detail || res.statusText));
+      showFlash("Návrh #" + id + " schválen a nasazen.");
+      setTimeout(() => location.reload(), 1100);
+    }
+
+    async function submitProposalRework(id) {
+      const feedback = document.getElementById("prop-rework-input-" + id).value;
+      const res = await fetch("/api/proposals/" + id + "/rework", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ feedback })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return showFlash("Chyba: " + (data.detail || res.statusText));
+      showFlash("Návrh #" + id + " zařazen k přepracování v sandboxu.");
+      setTimeout(() => location.reload(), 700);
+    }
+
+    async function submitProposalManualEdit(id) {
+      const editors = Array.from(document.querySelectorAll(".prop-file-editor-" + id));
+      const files = editors.map((ta) => ({
+        repo: ta.dataset.repo,
+        path: ta.dataset.path,
+        proposed_content: ta.value
+      }));
+      showFlash("Spouštím testy v sandboxu pro ruční úpravu návrhu #" + id + "...");
+      const res = await fetch("/api/proposals/" + id + "/manual-edit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files, approve_immediately: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return showFlash("Sandbox testy selhaly: " + (data.detail || res.statusText));
+      showFlash("Upravený návrh #" + id + " prošel testy a byl nasazen.");
+      setTimeout(() => location.reload(), 1100);
+    }
+
+    async function rejectProposal(id) {
+      const inp = document.getElementById("prop-reject-input-" + id);
+      const feedback = inp ? inp.value : "";
+      const res = await fetch("/api/proposals/" + id + "/reject", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ feedback })
+      });
+      if (res.ok) location.reload();
+    }
+
+    async function revertProposal(id) {
+      const res = await fetch("/api/proposals/" + id + "/revert", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return showFlash("Revert selhal: " + (data.detail || res.statusText));
+      showFlash("Návrh #" + id + " byl vrácen zpět.");
+      setTimeout(() => location.reload(), 1100);
+    }
+
+    async function triggerSandbox(mode) {
+      const hintEl = document.getElementById("sandbox-hint");
+      const hint = hintEl ? hintEl.value : "";
+      const res = await fetch("/api/sandbox/trigger", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ schedule_mode: mode, hint })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return showFlash("Chyba: " + (data.detail || res.statusText));
+      showFlash("Sandbox revize #" + data.id + " zařazena (" + mode + ").");
+      setTimeout(() => location.reload(), 700);
+    }
+
+    async function triggerNoteReview(mode) {
+      const res = await fetch("/api/review/trigger", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ schedule_mode: mode })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return showFlash("Nelze spustit kontrolu: " + (data.detail || res.statusText));
+      showFlash("Kontrola poznámky #" + data.id + " zařazena: " + data.title);
+      setTimeout(() => location.reload(), 700);
     }
 
     async function retryJob(id) {

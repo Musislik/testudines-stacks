@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import random
 import re
 import shutil
 import subprocess
@@ -27,6 +28,8 @@ ALLOWED_NOTE_PREFIXES = (
     "05_Priklady/",
 )
 ALLOWED_ATTACHMENT_RE = re.compile(r"^99_Prilohy/[A-Za-z0-9_.-]+_(Imgs|Calc)/.+$")
+INBOX_SUPPORTED_SUFFIXES = {".md", ".txt", ".pdf", ".png", ".jpg", ".jpeg", ".webp"}
+_H2_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
 
 
 def is_allowed_auto_new_path(rel_path: str) -> bool:
@@ -77,7 +80,7 @@ def compute_unified_diff(rel_path: str, original: str, proposed: str) -> str:
         original.splitlines(keepends=True),
         proposed.splitlines(keepends=True),
         fromfile=f"a/{rel_path}",
-        tofile=f"b/{rel_path}",
+        tofile="/dev/null" if (original and proposed == "") else f"b/{rel_path}",
     )
     return "".join(diff_lines)
 
@@ -137,6 +140,64 @@ def _parse_frontmatter_mapping(text: str) -> dict[str, Any]:
     return parsed
 
 
+def _extract_note_subjects(fm: dict[str, Any], rel_path: str) -> list[str]:
+    raw_predmet = fm.get("predmet")
+    subjects: list[str] = []
+    if isinstance(raw_predmet, list):
+        subjects = [str(s).strip() for s in raw_predmet if str(s).strip()]
+    elif isinstance(raw_predmet, str) and raw_predmet.strip():
+        subjects = [s.strip() for s in raw_predmet.split(",") if s.strip()]
+    if not subjects and rel_path.startswith("01_Zdroje/"):
+        parts = rel_path.split("/")
+        if len(parts) >= 3 and parts[1].strip():
+            subjects = [parts[1].strip()]
+    return subjects
+
+
+def discover_vault_subjects(vault_dir: Path) -> dict[str, int]:
+    """Discover all subjects in the vault with their total Markdown note counts."""
+    counts: dict[str, int] = {}
+    canonical: dict[str, str] = {}
+    if not vault_dir.is_dir():
+        return {}
+
+    for folder in ("01_Zdroje", "02_Koncepty", "03_MOC", "04_Zkouska", "05_Priklady"):
+        d = vault_dir / folder
+        if not d.is_dir():
+            continue
+        for md in sorted(d.rglob("*.md")):
+            rel = md.relative_to(vault_dir).as_posix()
+            try:
+                fm = _parse_frontmatter_mapping(md.read_text(encoding="utf-8"))
+            except OSError:
+                continue
+            for subj in _extract_note_subjects(fm, rel):
+                low = subj.lower()
+                canon = canonical.setdefault(low, subj)
+                counts[canon] = counts.get(canon, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: kv[0].lower()))
+
+
+def resolve_active_subjects(raw_setting: str, available_subjects: dict[str, int]) -> list[str]:
+    """Resolve active subject codes from user setting ('*', 'none', or comma-separated list)."""
+    val = (raw_setting or "").strip()
+    if val == "*":
+        return list(available_subjects.keys())
+    if not val or val.lower() == "none":
+        return []
+
+    canon_map = {k.lower(): k for k in available_subjects}
+    resolved: list[str] = []
+    for item in val.split(","):
+        s = item.strip()
+        if not s:
+            continue
+        mapped = canon_map.get(s.lower(), s)
+        if mapped not in resolved:
+            resolved.append(mapped)
+    return resolved
+
+
 def discover_cheat_sheets(vault_dir: Path) -> dict[str, dict[str, str]]:
     """Discover optional typ: tahak files in 04_Zkouska/, keyed by subject code."""
     exam_dir = vault_dir / "04_Zkouska"
@@ -153,13 +214,7 @@ def discover_cheat_sheets(vault_dir: Path) -> dict[str, dict[str, str]]:
         if str(fm.get("typ", "")).strip().lower() != "tahak":
             continue
 
-        raw_predmet = fm.get("predmet")
-        subjects: list[str] = []
-        if isinstance(raw_predmet, list):
-            subjects = [str(s).strip() for s in raw_predmet if str(s).strip()]
-        elif isinstance(raw_predmet, str) and raw_predmet.strip():
-            subjects = [raw_predmet.strip()]
-
+        subjects = _extract_note_subjects(fm, md_path.relative_to(vault_dir).as_posix())
         for subj in subjects:
             if subj in found:
                 continue
@@ -256,7 +311,7 @@ class VaultManager:
         return hashes
 
     @contextmanager
-    def isolated_worktree(self, job_id: int) -> Iterator[Path]:
+    def isolated_worktree(self, job_id: int | str) -> Iterator[Path]:
         """Create a detached Git worktree inside /work/worktrees/job-<id> (on data-nosync)."""
         self.ensure_git_ready()
         wt_path = self.work_dir / "worktrees" / f"job-{job_id}"
@@ -266,7 +321,6 @@ class VaultManager:
         self._run_git(["worktree", "prune"], check=False)
         self._run_git(["worktree", "add", "--detach", str(wt_path), "HEAD"])
 
-        # Ensure standard vault directories and existing empty subdirs (e.g., 05_Priklady, 99_Prilohy/*_Calc) exist in worktree.
         for std_dir in ("00_Inbox", "01_Zdroje", "02_Koncepty", "03_MOC", "04_Zkouska", "05_Priklady", "99_Prilohy"):
             (wt_path / std_dir).mkdir(parents=True, exist_ok=True)
         att_root = self.vault_dir / "99_Prilohy"
@@ -310,7 +364,7 @@ class VaultManager:
         """
         Enforce the Anti-Balast Split Rule:
         - New allowed files -> written directly to /vault (with status: rozpracovano), validated, committed.
-        - Modified existing .md files -> NOT written to /vault; staged in pending_diffs for user review.
+        - Modified existing .md files (or deleted 00_Inbox/*.md files) -> staged in pending_diffs for user review.
         """
         after_snapshot = self.snapshot_files(wt_path)
         changed_paths = [
@@ -318,12 +372,18 @@ class VaultManager:
             for rel, digest in sorted(after_snapshot.items())
             if before_snapshot.get(rel) != digest
         ]
+        deleted_inbox_md = [
+            rel
+            for rel in sorted(before_snapshot.keys())
+            if rel not in after_snapshot
+            and rel.startswith("00_Inbox/")
+            and rel.lower().endswith(".md")
+            and (self.vault_dir / rel).is_file()
+        ]
 
-        if not changed_paths:
+        if not changed_paths and not deleted_inbox_md:
             return {"committed_files": [], "staged_diffs": [], "ignored_files": []}
 
-        # Validate full candidate state inside worktree first (including --verify-calc).
-        # Enforce status: rozpracovano on new .md files inside worktree before validation.
         new_files: list[str] = []
         modified_md_files: list[str] = []
         ignored_files: list[str] = []
@@ -404,11 +464,242 @@ class VaultManager:
             )
             staged_diffs.append(created)
 
+        for rel in deleted_inbox_md:
+            orig_text = (self.vault_dir / rel).read_text(encoding="utf-8")
+            unified = compute_unified_diff(rel, orig_text, "")
+            created = self.db.create_diff(
+                job_id=job_id,
+                file_path=rel,
+                original_content=orig_text,
+                proposed_content="",
+                unified_diff=unified,
+                auditor_notes=f"[Inbox cleanup] {auditor_notes}".strip(),
+                status="pending",
+            )
+            staged_diffs.append(created)
+
         return {
             "committed_files": committed_files,
             "staged_diffs": staged_diffs,
             "ignored_files": ignored_files,
         }
+
+    # ------------------------------------------------------------------
+    # Autonomous Inbox & Untouched Active-Subject Note Selection
+    # ------------------------------------------------------------------
+    def discover_unprocessed_inbox_item(self) -> dict[str, Any] | None:
+        """Return the oldest unprocessed file in /vault/00_Inbox/, or None."""
+        inbox_dir = self.vault_dir / "00_Inbox"
+        if not inbox_dir.is_dir():
+            return None
+
+        triaged_map = self.db.get_inbox_triages()
+        busy_targets = {
+            str(d["file_path"])
+            for d in self.db.list_diffs(limit=200)
+            if d["status"] in {"pending", "reworking"}
+        }
+        for job in self.db.list_active_jobs():
+            if job.get("target_path"):
+                busy_targets.add(str(job["target_path"]))
+
+        candidates: list[tuple[float, Path, str, str]] = []
+        for path in sorted(inbox_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(self.vault_dir).as_posix()
+            if any(part.startswith(".") for part in path.relative_to(inbox_dir).parts):
+                continue
+            if path.name.lower() in {"readme.md", ".gitkeep"}:
+                continue
+            if path.suffix.lower() not in INBOX_SUPPORTED_SUFFIXES:
+                continue
+            if rel in busy_targets:
+                continue
+            try:
+                raw_bytes = path.read_bytes()
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            if triaged_map.get(rel) == sha:
+                continue
+            candidates.append((mtime, path, rel, sha))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda item: (item[0], item[2]))
+        _, chosen_path, chosen_rel, chosen_sha = candidates[0]
+
+        subject = "Inbox"
+        avail = discover_vault_subjects(self.vault_dir)
+        if chosen_path.suffix.lower() == ".md":
+            try:
+                fm = _parse_frontmatter_mapping(chosen_path.read_text(encoding="utf-8", errors="replace"))
+                subjs = _extract_note_subjects(fm, chosen_rel)
+                if subjs:
+                    subject = subjs[0]
+            except OSError:
+                pass
+        if subject == "Inbox":
+            stem_low = chosen_path.stem.lower()
+            for known in avail:
+                if known.lower() in stem_low:
+                    subject = known
+                    break
+
+        return {
+            "rel_path": chosen_rel,
+            "abs_path": chosen_path,
+            "sha256": chosen_sha,
+            "subject": subject,
+        }
+
+    def summarize_note_audit_progress(self, active_subjects: list[str]) -> dict[str, Any]:
+        """Compute total vs. audited notes/sections for currently active subjects."""
+        targets = self._collect_audit_candidates(active_subjects)
+        reviews = self.db.list_note_reviews()
+        untouched = 0
+        audited = 0
+        per_subject: dict[str, dict[str, int]] = {}
+        for t in targets:
+            subj = t["subject"]
+            entry = per_subject.setdefault(subj, {"total": 0, "audited": 0, "untouched": 0})
+            entry["total"] += 1
+            rev = reviews.get((t["file_path"], t["section_heading"]))
+            if rev and rev.get("file_sha256") == t["file_sha256"]:
+                audited += 1
+                entry["audited"] += 1
+            else:
+                untouched += 1
+                entry["untouched"] += 1
+        return {
+            "total_targets": len(targets),
+            "audited_targets": audited,
+            "untouched_targets": untouched,
+            "per_subject": per_subject,
+        }
+
+    def _collect_audit_candidates(self, active_subjects: list[str]) -> list[dict[str, Any]]:
+        if not active_subjects or not self.vault_dir.is_dir():
+            return []
+
+        active_map = {s.lower(): s for s in active_subjects}
+        busy_files = {
+            str(d["file_path"])
+            for d in self.db.list_diffs(limit=200)
+            if d["status"] in {"pending", "reworking"}
+        }
+        for job in self.db.list_active_jobs():
+            t_path = str(job.get("target_path") or "")
+            if t_path:
+                busy_files.add(t_path.split("#", 1)[0])
+
+        candidates: list[dict[str, Any]] = []
+        for folder in ("01_Zdroje", "02_Koncepty", "04_Zkouska", "05_Priklady"):
+            d = self.vault_dir / folder
+            if not d.is_dir():
+                continue
+            for md in sorted(d.rglob("*.md")):
+                rel = md.relative_to(self.vault_dir).as_posix()
+                if rel in busy_files:
+                    continue
+                try:
+                    raw = md.read_bytes()
+                    text = raw.decode("utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                fm = _parse_frontmatter_mapping(text)
+                note_type = str(fm.get("typ") or "").strip().lower()
+                if note_type in {"moc", "tahak"}:
+                    continue
+                note_subjs = _extract_note_subjects(fm, rel)
+                matched_subj = next((active_map[s.lower()] for s in note_subjs if s.lower() in active_map), None)
+                if not matched_subj:
+                    continue
+
+                sha = hashlib.sha256(raw).hexdigest()
+                last_rev = str(fm.get("posledni_revize") or "0000-00-00").strip()
+                status_val = str(fm.get("status") or "rozpracovano").strip().lower()
+
+                headings = [
+                    m.group(1).strip()
+                    for m in _H2_HEADING_RE.finditer(text)
+                    if not m.group(1).strip().lower().startswith(("kartičky", "karticky"))
+                ]
+                if len(text) >= 3500 and len(headings) >= 2:
+                    for h in headings:
+                        candidates.append(
+                            {
+                                "file_path": rel,
+                                "section_heading": h,
+                                "file_sha256": sha,
+                                "subject": matched_subj,
+                                "posledni_revize": last_rev,
+                                "status": status_val,
+                            }
+                        )
+                else:
+                    candidates.append(
+                        {
+                            "file_path": rel,
+                            "section_heading": "",
+                            "file_sha256": sha,
+                            "subject": matched_subj,
+                            "posledni_revize": last_rev,
+                            "status": status_val,
+                        }
+                    )
+        return candidates
+
+    def select_untouched_note_target(
+        self,
+        active_subjects: list[str],
+        *,
+        allow_stale_recheck: bool = False,
+        rng: random.Random | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Pick a random note/section from active subjects, prioritizing notes untouched by audit
+        at their current SHA-256 and favoring older `posledni_revize` / `rozpracovano` notes.
+        """
+        candidates = self._collect_audit_candidates(active_subjects)
+        if not candidates:
+            return None
+
+        reviews = self.db.list_note_reviews()
+        untouched = [
+            c
+            for c in candidates
+            if (rev := reviews.get((c["file_path"], c["section_heading"]))) is None
+            or rev.get("file_sha256") != c["file_sha256"]
+        ]
+
+        chooser = rng or random
+        if untouched:
+            # Prioritize `rozpracovano` and oldest `posledni_revize`, keeping a pool of >=5 items for random sampling.
+            untouched.sort(
+                key=lambda c: (
+                    0 if c["status"] == "rozpracovano" else 1,
+                    c["posledni_revize"],
+                    c["file_path"],
+                )
+            )
+            pool_size = max(min(len(untouched), 8), len(untouched) // 2)
+            return chooser.choice(untouched[:pool_size])
+
+        if not allow_stale_recheck:
+            return None
+
+        # Fallback when explicitly requested and all notes were already audited once: pick from oldest-audited.
+        candidates.sort(
+            key=lambda c: str(
+                (reviews.get((c["file_path"], c["section_heading"])) or {}).get("reviewed_at", "")
+            )
+        )
+        pool_size = max(1, min(len(candidates), 6))
+        return chooser.choice(candidates[:pool_size])
 
     def apply_distill_submission(
         self,
@@ -506,18 +797,25 @@ class VaultManager:
         target = self.vault_dir / rel
         existed = target.exists()
         prev_content = target.read_text(encoding="utf-8") if existed else None
+        is_inbox_delete = rel.startswith("00_Inbox/") and new_content == ""
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(new_content, encoding="utf-8")
+        if is_inbox_delete:
+            if target.exists():
+                target.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(new_content, encoding="utf-8")
+
         val_ok, val_output = self.run_validator(root=self.vault_dir, verify_calc=True)
         if not val_ok:
             if existed and prev_content is not None:
+                target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(prev_content, encoding="utf-8")
             elif target.exists():
                 target.unlink()
             raise ValueError(f"Validation failed:\n{val_output}")
 
-        self._run_git(["add", rel])
+        self._run_git(["add", "-A", "--", rel])
         staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
         if staged:
             self._run_git(["commit", "-m", commit_msg])
@@ -574,16 +872,21 @@ class VaultManager:
         git_staged = False
         try:
             for diff in diffs:
-                target = self.vault_dir / diff["file_path"]
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(diff["proposed_content"], encoding="utf-8")
+                rel = diff["file_path"]
+                target = self.vault_dir / rel
+                if rel.startswith("00_Inbox/") and diff["proposed_content"] == "":
+                    if target.exists():
+                        target.unlink()
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(diff["proposed_content"], encoding="utf-8")
 
             val_ok, val_output = self.run_validator(root=self.vault_dir, verify_calc=True)
             if not val_ok:
                 raise ValueError(f"Validation failed:\n{val_output}")
 
             git_staged = True
-            self._run_git(["add", *rel_paths])
+            self._run_git(["add", "-A", "--", *rel_paths])
             staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
             if staged:
                 if len(unique_ids) == 1:
@@ -601,6 +904,7 @@ class VaultManager:
             for rel, existed, prev_content in snapshots:
                 target = self.vault_dir / rel
                 if existed and prev_content is not None:
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(prev_content, encoding="utf-8")
                 elif target.exists():
                     target.unlink()

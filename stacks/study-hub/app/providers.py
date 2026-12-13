@@ -1,4 +1,4 @@
-"""Pluggable LLM providers (agy CLI, Gemini API, Claude API) with 2-pass Anti-Balast workflow."""
+"""Pluggable LLM providers (agy CLI, Gemini API, Claude API) with 2-pass Anti-Balast & Sandbox support."""
 
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import httpx
+
+if TYPE_CHECKING:
+    from app.sandbox import SandboxContext
 
 
 class QuotaOrAuthError(RuntimeError):
@@ -52,6 +55,7 @@ CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 def sanitize_cli_text(text: str) -> str:
     """Strip NUL bytes and non-whitespace ASCII control chars before CLI/API calls."""
     return CONTROL_CHARS_RE.sub("", text or "")
+
 
 QUOTA_OR_AUTH_RE = re.compile(
     r"(quota|rate[ _-]?limit|resource[ _-]?exhausted|429|authentication required|"
@@ -123,8 +127,12 @@ def parse_agy_usage(raw_text: str | None = None) -> dict[str, Any]:
     return result
 
 
-def select_agy_model(requested_model: str, usage: dict[str, Any]) -> str:
-    """Resolve agy model automatically from quota pools unless explicitly pinned."""
+def select_agy_model(
+    requested_model: str,
+    usage: dict[str, Any],
+    preferred_pool: str | None = None,
+) -> str:
+    """Resolve agy model automatically from quota pools (or scheduler's preferred drain pool)."""
     req = (requested_model or "").strip()
     if req and req.lower() != "auto":
         return req
@@ -133,6 +141,15 @@ def select_agy_model(requested_model: str, usage: dict[str, Any]) -> str:
     g_wk = usage.get("gemini_weekly_pct")
     c_5h = usage.get("claude_5h_pct")
     c_wk = usage.get("claude_weekly_pct")
+
+    if preferred_pool == "claude":
+        c_viable = (c_5h is None or c_5h >= 2) and (c_wk is None or c_wk >= 2)
+        if c_viable:
+            return "claude-sonnet-5-5-high"
+    elif preferred_pool == "gemini":
+        g_viable = (g_5h is None or g_5h >= 2) and (g_wk is None or g_wk >= 2)
+        if g_viable:
+            return "gemini-4-neon-high"
 
     gemini_low = (g_5h is not None and g_5h < 5) or (g_wk is not None and g_wk < 5)
     claude_ok = (c_5h is None or c_5h >= 5) and (c_wk is None or c_wk >= 5)
@@ -209,13 +226,31 @@ def _pass1_instructions(ctx: ProviderContext, *, max_extracted_chars: int = 4500
         "5. Persist every non-trivial math/numeric Python verification script in `99_Prilohy/<Subject>_Calc/<snake_case>.py` with `assert` checks and `print(...)`, and link it from the note (`> Ověřeno skriptem: ...`).",
         "6. For exam-subject concepts (`02_Koncepty/`), add `## Kartičky (Anki)` with 2-4 cards using `<!-- anki-id: <predmet>-<slug>-01 | tags: <Predmet>, <tag> -->` and `**Q:**` / `**A:**` (or `| type: cloze` with `**C:**` and `{{c1::...}}`).",
         "7. Run `python3 scripts/validate_notes.py --verify-calc` if working directly in the workspace, and ensure 0 ERRORs.",
-        "",
-        f"Job type: {jtype}",
-        f"Subject: {subject}",
-        f"Task title: {job['title']}",
-        f"Target path hint: {target_path or '(auto)'}",
-        f"User instruction:\n{prompt}",
     ]
+    if jtype == "auto_note_audit":
+        base.append(
+            "8. AUTONOMOUS NOTE/SECTION AUDIT MODE: Critically verify formulas, boundary conditions, Python calc "
+            "scripts, wikilinks/MOC links, and Anki flashcards on the target note/section. If the note/section is "
+            "ALREADY accurate, complete, and clean, DO NOT make cosmetic or stylistic edits — leave the file untouched!"
+        )
+    elif jtype == "auto_inbox":
+        base.append(
+            "8. AUTONOMOUS 00_Inbox TRIAGE MODE: Convert the incoming `00_Inbox/` item into structured notes in "
+            "`01_Zdroje/`, `02_Koncepty/`, or `05_Priklady/` (linking from `03_MOC/`). If the inbox source is a `.md` "
+            "file inside `00_Inbox/`, delete that raw `00_Inbox/*.md` file in the worktree once its content is "
+            "integrated (Study Hub will stage the deletion safely in Diff Review for user confirmation)."
+        )
+
+    base.extend(
+        [
+            "",
+            f"Job type: {jtype}",
+            f"Subject: {subject}",
+            f"Task title: {job['title']}",
+            f"Target path hint: {target_path or '(auto)'}",
+            f"User instruction:\n{prompt}",
+        ]
+    )
     if ctx.target_existing_content:
         base.append(f"\nExisting target file content:\n```markdown\n{ctx.target_existing_content}\n```")
     if ctx.extracted_text:
@@ -266,6 +301,12 @@ def _pass2_auditor_instructions(ctx: ProviderContext, draft_summary: str = "") -
             f"`{cs_path}`; rewrite any such card to test calculation procedures, model/test selection, "
             f"assumptions, or traps (or add `| skip-for: {subj}` ONLY if the note is shared with another closed-book subject).\n"
         )
+    audit_noop_rule = ""
+    if ctx.job.get("job_type") == "auto_note_audit":
+        audit_noop_rule = (
+            "8. ZERO-NOISE RULE: If Pass 1 left the audited note untouched because it was already accurate and clean, "
+            "confirm `python3 scripts/validate_notes.py --verify-calc` passes and keep 0 file modifications.\n"
+        )
     return (
         "PASS 2 — ANTI-BALAST AUDITOR.\n"
         "Inspect all newly created or modified Markdown notes and Python calculation scripts in the worktree.\n"
@@ -277,8 +318,65 @@ def _pass2_auditor_instructions(ctx: ProviderContext, draft_summary: str = "") -
         "5. Verify `status: rozpracovano` on brand-new notes and valid YAML frontmatter.\n"
         "6. Fix any issues found by `python3 scripts/validate_notes.py --verify-calc`.\n"
         f"{cheat_sheet_rule}"
+        f"{audit_noop_rule}"
         f"Pass 1 context: {draft_summary}\n"
     )
+
+
+def build_sandbox_instructions(sb_ctx: "SandboxContext") -> str:
+    """Build prompt instructions for isolated note-system improvement or rework inside `/work/dev-sandboxes/`."""
+    history_lines: list[str] = []
+    for p in sb_ctx.proposal_history[:20]:
+        fb = f" | user_feedback: {p['feedback']}" if p.get("feedback") else ""
+        history_lines.append(f"- #{p['id']} [{p['status']}] ({p['scope']}): {p['title']}{fb}")
+
+    lines = [
+        "You are an autonomous Staff Engineer improving the Study Hub & Study Vault note-taking system.",
+        "You are running inside a 100% ISOLATED DEVELOPMENT SANDBOX directory containing two trees:",
+        "- `vault/` — disposable worktree copy of study-vault (`scripts/*.py`, `.agents/skills/**`, `98_Sablony/*.md`, `AGENTS.md`, `LaTeX Makra.md`).",
+        "- `study-hub/` — disposable copy of Study Hub (`app/*.py`, `app/templates/index.html`, `tests/test_study_hub.py`).",
+        "",
+        "STRICT PRODUCTION-SAFETY & SCOPE RULES:",
+        "1. NEVER modify files outside the current sandbox directory.",
+        "2. NEVER modify `study-hub/app/supervisor.py`, `Dockerfile`, `compose.yaml`, or `requirements.txt` (forbidden by Gate 1).",
+        "3. NEVER edit user study notes (`00_Inbox/`..`05_Priklady/`, `99_Prilohy/`) in this sandbox — only system tooling, validators, templates, skills, Study Hub backend/UI, and tests!",
+        "4. Write all Python code, docstrings, and comments in ASCII-safe technical English (Czech only in Czech HTML UI labels).",
+        "5. Keep FastAPI Pydantic `BaseModel` request classes at module scope in `study-hub/app/main.py` (never inside `create_app()`).",
+        "6. Every feature or bugfix MUST include automated unit tests in `study-hub/tests/test_study_hub.py` (or `vault/scripts/`).",
+        "7. Run and pass BOTH test commands before finishing:",
+        "   - `PYTHONPATH=study-hub STUDY_VAULT_DIR=$PWD/vault pytest study-hub/tests -q` (or `python3 -m unittest discover -s study-hub/tests`)",
+        "   - `python3 vault/scripts/validate_notes.py --root vault --verify-calc`",
+        "8. Write `PROPOSAL.json` in the sandbox root (`./PROPOSAL.json`) with UTF-8 JSON:",
+        '   `{"title": "Strucny cesky nazev vylepseni", "rationale": "2-4 vety cesky: jaky konkretni problem to resi, co se zmenilo a jak to bylo otestovano."}`',
+    ]
+
+    if history_lines:
+        lines.append("\nPrevious proposals (DO NOT duplicate existing or rejected ideas):")
+        lines.extend(history_lines)
+
+    if sb_ctx.rework_proposal is not None:
+        rp = sb_ctx.rework_proposal
+        lines.extend(
+            [
+                f"\nREWORK MODE FOR PROPOSAL #{rp['id']}: {rp['title']}",
+                f"Previous rationale: {rp.get('rationale', '')}",
+                f"User rework instructions (MUST address strictly):\n{sb_ctx.job['prompt']}",
+                "The sandbox is already pre-seeded with the previous proposed files. Refine them, run all tests, and update `./PROPOSAL.json`.",
+            ]
+        )
+    else:
+        user_hint = (sb_ctx.job.get("prompt") or "").strip()
+        lines.extend(
+            [
+                "\nTASK: Inspect `vault/scripts/`, `vault/98_Sablony/`, `vault/.agents/skills/`, and `study-hub/app/` + `study-hub/tests/`.",
+                "Identify ONE high-leverage, self-contained bugfix, UX improvement, validator rule, Anki export enhancement, or study workflow feature.",
+                "Implement it cleanly, add thorough tests, verify 0 failures, and write `./PROPOSAL.json`.",
+            ]
+        )
+        if user_hint and not user_hint.startswith("Autonomous "):
+            lines.append(f"\nUser focus hint:\n{user_hint}")
+
+    return "\n".join(lines)
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -316,12 +414,13 @@ def _apply_structured_json(wt_path: Path, payload: dict[str, Any], on_log: LogCa
 
 
 class AgyCliProvider:
-    """Runs headless `agy -p ... --dangerously-skip-permissions --output-format stream-json` inside an isolated worktree."""
+    """Runs headless `agy -p ... --dangerously-skip-permissions --output-format stream-json` inside an isolated workspace."""
 
     name = "agy"
 
-    def __init__(self, model: str = "auto"):
+    def __init__(self, model: str = "auto", preferred_pool: str | None = None):
         self.model = (model or "auto").strip()
+        self.preferred_pool = preferred_pool
 
     def run(self, ctx: ProviderContext, on_log: LogCallback) -> ProviderResult:
         agy_bin = shutil.which("agy")
@@ -331,10 +430,10 @@ class AgyCliProvider:
             )
 
         usage = parse_agy_usage()
-        chosen_model = select_agy_model(self.model, usage)
+        chosen_model = select_agy_model(self.model, usage, preferred_pool=self.preferred_pool)
         on_log(
-            f"[agy] Selected model: {chosen_model} "
-            f"(gemini 5h={usage.get('gemini_5h_pct')}%/wk={usage.get('gemini_weekly_pct')}%, "
+            f"[agy] Selected model: {chosen_model} (preferred_pool={self.preferred_pool or 'auto'}, "
+            f"gemini 5h={usage.get('gemini_5h_pct')}%/wk={usage.get('gemini_weekly_pct')}%, "
             f"claude 5h={usage.get('claude_5h_pct')}%/wk={usage.get('claude_weekly_pct')}%)"
         )
 
@@ -370,6 +469,29 @@ class AgyCliProvider:
             auditor_notes=summary2 or "Audited via agy CLI Pass 2",
         )
 
+    def run_sandbox(self, sb_ctx: "SandboxContext", on_log: LogCallback) -> dict[str, str]:
+        agy_bin = shutil.which("agy")
+        if not agy_bin:
+            raise QuotaOrAuthError(
+                "Antigravity CLI ('agy') is not installed or not in PATH inside Study Hub container."
+            )
+        usage = parse_agy_usage()
+        chosen_model = select_agy_model(self.model, usage, preferred_pool=self.preferred_pool)
+        on_log(f"[agy:sandbox] Selected model: {chosen_model} (preferred_pool={self.preferred_pool or 'auto'})")
+        prompt = build_sandbox_instructions(sb_ctx)
+        tmp_dir = sb_ctx.sandbox_dir / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        summary = self._exec_agy(
+            agy_bin,
+            prompt,
+            sb_ctx.sandbox_dir,
+            chosen_model,
+            on_log,
+            extra_dirs=[tmp_dir],
+            env_overrides={"TMPDIR": str(tmp_dir)},
+        )
+        return {"summary": summary}
+
     def _exec_agy(
         self,
         agy_bin: str,
@@ -378,6 +500,7 @@ class AgyCliProvider:
         chosen_model: str,
         on_log: LogCallback,
         extra_dirs: list[Path] | None = None,
+        env_overrides: dict[str, str] | None = None,
     ) -> str:
         clean_prompt = sanitize_cli_text(prompt)
         if len(clean_prompt.encode("utf-8")) > 90_000:
@@ -405,14 +528,19 @@ class AgyCliProvider:
         if chosen_model:
             cmd.extend(["--model", chosen_model])
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(cwd),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+        }
+        if env_overrides:
+            env = os.environ.copy()
+            env.update(env_overrides)
+            popen_kwargs["env"] = env
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         collected_text: list[str] = []
         raw_lines: list[str] = []
         step_buffers: dict[int, str] = {}
@@ -530,7 +658,6 @@ class _JsonApiProviderBase:
 
         summary1, _ = _apply_structured_json(ctx.wt_path, data1, on_log)
 
-        # Execute generated calc scripts locally inside worktree before Pass 2 audit.
         calc_logs: list[str] = []
         for entry in data1.get("calc_scripts") or []:
             rel = str(entry.get("path", "")).strip().lstrip("/")
@@ -568,6 +695,42 @@ class _JsonApiProviderBase:
             summary=summary2 or summary1,
             auditor_notes=auditor_notes or "Verified by Anti-Balast Auditor.",
         )
+
+    def run_sandbox(self, sb_ctx: "SandboxContext", on_log: LogCallback) -> dict[str, str]:
+        schema = (
+            "Respond ONLY with valid JSON matching:\n"
+            '{"title": "Czech title", "rationale": "Czech rationale", '
+            '"vault_files": [{"path": "98_Sablony/...", "content": "full file"}], '
+            '"hub_files": [{"path": "app/...", "content": "full file"}]}'
+        )
+        raw = self._call_model(
+            "You improve Study Vault & Study Hub tooling cleanly and return strict JSON.",
+            sanitize_cli_text(build_sandbox_instructions(sb_ctx) + "\n\n" + schema),
+            [],
+        )
+        try:
+            payload = json.loads(_strip_json_fences(raw))
+        except json.JSONDecodeError as exc:
+            raise ProviderError(f"{self.name} sandbox returned invalid JSON: {exc}") from exc
+
+        for entry in payload.get("vault_files") or []:
+            rel = str(entry.get("path") or "").strip().lstrip("/")
+            if rel:
+                dst = sb_ctx.vault_sandbox_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(str(entry.get("content") or ""), encoding="utf-8")
+                on_log(f"[{self.name}:sandbox] wrote vault/{rel}")
+        for entry in payload.get("hub_files") or []:
+            rel = str(entry.get("path") or "").strip().lstrip("/")
+            if rel:
+                dst = sb_ctx.hub_sandbox_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(str(entry.get("content") or ""), encoding="utf-8")
+                on_log(f"[{self.name}:sandbox] wrote study-hub/{rel}")
+        return {
+            "title": str(payload.get("title") or "").strip(),
+            "rationale": str(payload.get("rationale") or "").strip(),
+        }
 
 
 class GeminiApiProvider(_JsonApiProviderBase):
