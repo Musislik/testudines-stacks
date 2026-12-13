@@ -33,6 +33,8 @@ class ProviderContext:
     vault_catalog: str = ""
     latex_macros: str = ""
     target_existing_content: str = ""
+    attachment_files: list[Path] = field(default_factory=list)
+    tmp_job_dir: Path | None = None
 
 
 @dataclass
@@ -42,6 +44,12 @@ class ProviderResult:
 
 
 LogCallback = Callable[[str], None]
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def sanitize_cli_text(text: str) -> str:
+    """Strip NUL bytes and non-whitespace ASCII control chars before CLI/API calls."""
+    return CONTROL_CHARS_RE.sub("", text or "")
 
 QUOTA_OR_AUTH_RE = re.compile(
     r"(quota|rate[ _-]?limit|resource[ _-]?exhausted|429|authentication required|"
@@ -181,7 +189,7 @@ def build_vault_catalog(wt_path: Path) -> str:
     return "\n".join(lines)
 
 
-def _pass1_instructions(ctx: ProviderContext) -> str:
+def _pass1_instructions(ctx: ProviderContext, *, max_extracted_chars: int = 45000) -> str:
     job = ctx.job
     jtype = job["job_type"]
     subject = job["subject"]
@@ -209,7 +217,17 @@ def _pass1_instructions(ctx: ProviderContext) -> str:
     if ctx.target_existing_content:
         base.append(f"\nExisting target file content:\n```markdown\n{ctx.target_existing_content}\n```")
     if ctx.extracted_text:
-        base.append(f"\nExtracted input material (PDF/text):\n{ctx.extracted_text[:45000]}")
+        clean_extracted = sanitize_cli_text(ctx.extracted_text)
+        base.append(f"\nExtracted input material (PDF/text):\n{clean_extracted[:max_extracted_chars]}")
+        if (
+            len(clean_extracted) > max_extracted_chars
+            and ctx.tmp_job_dir is not None
+            and (ctx.tmp_job_dir / "extracted_input.txt").is_file()
+        ):
+            base.append(
+                f"(Truncated inline at {max_extracted_chars} chars; read full extracted input via "
+                f"read_file at `{ctx.tmp_job_dir / 'extracted_input.txt'}`.)"
+            )
     if ctx.vault_catalog:
         base.append(f"\nVault Catalog (prevent duplicates):\n{ctx.vault_catalog}")
     if ctx.latex_macros:
@@ -289,17 +307,32 @@ class AgyCliProvider:
             f"claude 5h={usage.get('claude_5h_pct')}%/wk={usage.get('claude_weekly_pct')}%)"
         )
 
-        pass1_prompt = _pass1_instructions(ctx)
+        pass1_prompt = _pass1_instructions(ctx, max_extracted_chars=24000)
+        pdf_files = [p for p in ctx.attachment_files if p.suffix.lower() == ".pdf"]
+        if pdf_files:
+            pdf_list = ", ".join(str(p) for p in pdf_files)
+            pass1_prompt += (
+                f"\nAttached original PDF files (inspect visually via read_file if extracted text has "
+                f"missing math symbols/fractions/diagrams): {pdf_list}\n"
+            )
         if ctx.image_paths:
             img_list = ", ".join(str(p) for p in ctx.image_paths)
             pass1_prompt += f"\nAttached input images (inspect via read_file): {img_list}\n"
+        other_files = [
+            p for p in ctx.attachment_files if p.suffix.lower() != ".pdf" and p not in ctx.image_paths
+        ]
+        if other_files:
+            other_list = ", ".join(str(p) for p in other_files)
+            pass1_prompt += f"\nAttached additional input files (inspect via read_file): {other_list}\n"
+
+        extra_dirs = [ctx.tmp_job_dir] if (ctx.tmp_job_dir and ctx.tmp_job_dir.is_dir()) else []
 
         on_log("[agy] Starting Pass 1 (Generator)...")
-        summary1 = self._exec_agy(agy_bin, pass1_prompt, ctx.wt_path, chosen_model, on_log)
+        summary1 = self._exec_agy(agy_bin, pass1_prompt, ctx.wt_path, chosen_model, on_log, extra_dirs=extra_dirs)
 
         on_log("[agy] Starting Pass 2 (Anti-Balast Auditor)...")
         pass2_prompt = _pass2_auditor_instructions(ctx, summary1)
-        summary2 = self._exec_agy(agy_bin, pass2_prompt, ctx.wt_path, chosen_model, on_log)
+        summary2 = self._exec_agy(agy_bin, pass2_prompt, ctx.wt_path, chosen_model, on_log, extra_dirs=extra_dirs)
 
         return ProviderResult(
             summary=summary1 or "Completed via agy CLI",
@@ -313,15 +346,31 @@ class AgyCliProvider:
         cwd: Path,
         chosen_model: str,
         on_log: LogCallback,
+        extra_dirs: list[Path] | None = None,
     ) -> str:
+        clean_prompt = sanitize_cli_text(prompt)
+        if len(clean_prompt.encode("utf-8")) > 90_000:
+            if extra_dirs:
+                overflow_path = extra_dirs[0] / "prompt_overflow.txt"
+                overflow_path.write_text(clean_prompt, encoding="utf-8")
+                on_log(f"[agy] Prompt exceeded CLI arg budget; staged to {overflow_path}")
+                clean_prompt = (
+                    f"Read the complete study task instructions and extracted material from "
+                    f"`{overflow_path}` via `read_file`, then execute all requirements strictly."
+                )
+            else:
+                clean_prompt = clean_prompt[:60000]
+
         cmd = [
             agy_bin,
             "-p",
-            prompt,
+            clean_prompt,
             "--dangerously-skip-permissions",
             "--output-format",
             "stream-json",
         ]
+        for extra_dir in extra_dirs or []:
+            cmd.extend(["--add-dir", str(extra_dir)])
         if chosen_model:
             cmd.extend(["--model", chosen_model])
 
@@ -439,7 +488,7 @@ class _JsonApiProviderBase:
             "You generate concise, rigorous Czech VUT FEKT study notes in Obsidian Markdown format. "
             "Always obey the requested JSON output schema."
         )
-        user_p1 = _pass1_instructions(ctx) + "\n\n" + json_schema_hint
+        user_p1 = sanitize_cli_text(_pass1_instructions(ctx) + "\n\n" + json_schema_hint)
 
         on_log(f"[{self.name}] Running Pass 1 (Generator)...")
         raw1 = self._call_model(system_p1, user_p1, ctx.image_paths)
@@ -509,7 +558,7 @@ class GeminiApiProvider(_JsonApiProviderBase):
             raise QuotaOrAuthError("GEMINI_API_KEY is not configured.")
 
         parts: list[dict[str, Any]] = [{"text": user_prompt}]
-        for img in image_paths[:8]:
+        for img in image_paths[:16]:
             if not img.is_file():
                 continue
             mime, _ = mimetypes.guess_type(str(img))
@@ -561,7 +610,7 @@ class ClaudeApiProvider(_JsonApiProviderBase):
             raise QuotaOrAuthError("ANTHROPIC_API_KEY is not configured.")
 
         content: list[dict[str, Any]] = []
-        for img in image_paths[:8]:
+        for img in image_paths[:16]:
             if not img.is_file():
                 continue
             mime, _ = mimetypes.guess_type(str(img))

@@ -36,6 +36,7 @@ if str(STACK_DIR) not in sys.path:
 from unittest import mock
 
 from app.anki import export_subject_apkg, parse_vault_anki_cards, summarize_anki_subjects  # noqa: E402
+from app.db import StudyDatabase  # noqa: E402
 from app.main import AGY_RUNTIME_SUBDIRS, create_context, ensure_agy_nosync_links  # noqa: E402
 from app.providers import (  # noqa: E402
     AgyCliProvider,
@@ -534,6 +535,165 @@ class StudyHubTests(unittest.TestCase):
         self.assertTrue(any("[agy:result] status=SUCCESS" in line for line in logs))
         self.assertTrue(any("[agy:tokens] in=10 out=5 total=15" in line for line in logs))
 
+    def test_null_byte_sanitization_and_multi_attachments(self) -> None:
+        # 1. Legacy SQLite migration compatibility (DB without attachment_paths_json).
+        legacy_db = self.data_dir / "legacy_study_hub.db"
+        legacy_db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(legacy_db))
+        conn.executescript(
+            """
+            CREATE TABLE jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                job_type TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                schedule_mode TEXT NOT NULL DEFAULT 'immediate',
+                allow_api_fallback INTEGER NOT NULL DEFAULT 0,
+                attachment_path TEXT NOT NULL DEFAULT '',
+                target_path TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                logs TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                result_summary TEXT NOT NULL DEFAULT '',
+                created_files_json TEXT NOT NULL DEFAULT '[]'
+            );
+            INSERT INTO jobs(created_at, updated_at, job_type, subject, title, prompt, provider, attachment_path)
+            VALUES ('2026-12-13T00:00:00Z', '2026-12-13T00:00:00Z', 'ingest_pdf', 'PSO', 'Old', 'Prompt', 'agy', '/work/uploads/0123456789_old.pdf');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        migrated_db = StudyDatabase(legacy_db)
+        old_job = migrated_db.get_job(1)
+        assert old_job is not None
+        self.assertEqual(old_job["attachment_paths"], ["/work/uploads/0123456789_old.pdf"])
+        self.assertEqual(old_job["attachment_names"], ["old.pdf"])
+
+        # 2. Multi-file staging + PDF NUL/\x01 byte sanitization inside StudyWorker.
+        uploads_dir = self.work_dir / "uploads"
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        pdf_up = uploads_dir / "aaaaaaaaaa_cv3.pdf"
+        png_up = uploads_dir / "bbbbbbbbbb_board.png"
+        txt_up = uploads_dir / "cccccccccc_notes.txt"
+        pdf_up.write_bytes(b"%PDF-1.4\n%stub\n")
+        png_up.write_bytes(b"\x89PNG\r\n\x1a\n")
+        txt_up.write_text("Poznamka\x00 s kontrolnim \x01znakem.\n", encoding="utf-8")
+
+        captured: dict[str, object] = {}
+
+        class _FakePage:
+            def __init__(self, content: str):
+                self._content = content
+
+            def get_text(self, mode: str = "text") -> str:
+                return self._content
+
+        class _FakeDoc:
+            def __init__(self, pages: list[_FakePage]):
+                self._pages = pages
+                self.closed = False
+
+            def __len__(self) -> int:
+                return len(self._pages)
+
+            def __iter__(self):
+                return iter(self._pages)
+
+            def close(self) -> None:
+                self.closed = True
+
+        fake_fitz = mock.Mock()
+        fake_fitz.open.return_value = _FakeDoc(
+            [_FakePage("Vysledky:\n5. p(A) =\n\x00 1\n6\n\x012\n")]
+        )
+
+        def capture_handler(ctx: ProviderContext) -> ProviderResult:
+            captured["extracted_text"] = ctx.extracted_text
+            captured["attachment_files"] = [Path(p) for p in ctx.attachment_files]
+            captured["image_paths"] = [Path(p) for p in ctx.image_paths]
+            captured["tmp_job_dir"] = ctx.tmp_job_dir
+            captured["has_extracted_file"] = bool(
+                ctx.tmp_job_dir and (ctx.tmp_job_dir / "extracted_input.txt").is_file()
+            )
+            return ProviderResult(summary="Captured multi-attachments", auditor_notes="ok")
+
+        ctx = create_context(
+            vault_dir=self.vault_dir,
+            data_dir=self.data_dir,
+            work_dir=self.work_dir,
+            providers_override={"agy": _MockProvider(capture_handler)},
+        )
+        job = ctx.db.create_job(
+            job_type="ingest_pdf",
+            subject="PSO",
+            title="PSO cv3 multi",
+            prompt="Sjednot cviceni\x00",
+            provider="agy",
+            attachment_paths=[str(pdf_up), str(png_up), str(txt_up)],
+        )
+        with mock.patch("app.worker.fitz", fake_fitz):
+            res_job = ctx.worker.run_job(job["id"])
+
+        assert res_job is not None
+        self.assertEqual(res_job["status"], "completed")
+        ext_text = str(captured["extracted_text"])
+        self.assertNotIn("\x00", ext_text)
+        self.assertNotIn("\x01", ext_text)
+        self.assertIn("cv3.pdf", ext_text)
+        self.assertIn("Poznamka s kontrolnim znakem.", ext_text)
+        self.assertEqual(len(captured["attachment_files"]), 3)  # type: ignore[arg-type]
+        self.assertEqual(len(captured["image_paths"]), 1)  # type: ignore[arg-type]
+        self.assertTrue(captured["has_extracted_file"])
+
+        # 3. AgyCliProvider strips NUL bytes, passes --add-dir, and overflows >90 KiB prompts to file.
+        with tempfile.TemporaryDirectory() as tmpdir_raw:
+            tmp_job = Path(tmpdir_raw)
+            att_dir = tmp_job / "attachments"
+            att_dir.mkdir(parents=True, exist_ok=True)
+            staged_pdf = att_dir / "01_cv3.pdf"
+            staged_pdf.write_bytes(b"%PDF-1.4\n")
+
+            recorded_cmds: list[list[str]] = []
+
+            class _FakePopen:
+                def __init__(self, cmd, **_kwargs):
+                    recorded_cmds.append(cmd)
+                    self.stdout = iter(['{"event":"result","result":{"status":"SUCCESS","response":"OK"}}\n'])
+
+                def wait(self) -> int:
+                    return 0
+
+            big_text = "A" * 95_000 + "\x00\x01"
+            cli_ctx = ProviderContext(
+                job={"job_type": "ingest_pdf", "subject": "PSO", "title": "CLI\x00", "prompt": "P" * 95_000 + "\x00\x01"},
+                wt_path=self.vault_dir,
+                extracted_text=big_text,
+                attachment_files=[staged_pdf],
+                tmp_job_dir=tmp_job,
+            )
+            cli_logs: list[str] = []
+            with (
+                mock.patch("app.providers.shutil.which", return_value="/usr/local/bin/agy"),
+                mock.patch("app.providers.parse_agy_usage", return_value={"gemini_5h_pct": 90, "gemini_weekly_pct": 50}),
+                mock.patch("app.providers.subprocess.Popen", side_effect=_FakePopen),
+            ):
+                AgyCliProvider(model="auto").run(cli_ctx, cli_logs.append)
+
+            self.assertEqual(len(recorded_cmds), 2)
+            for cmd in recorded_cmds:
+                self.assertTrue(all("\x00" not in part and "\x01" not in part for part in cmd))
+                idx_dir = cmd.index("--add-dir")
+                self.assertEqual(cmd[idx_dir + 1], str(tmp_job))
+            p_arg = recorded_cmds[0][recorded_cmds[0].index("-p") + 1]
+            self.assertLess(len(p_arg.encode("utf-8")), 90_000)
+            self.assertTrue((tmp_job / "prompt_overflow.txt").is_file())
+            self.assertNotIn("\x00", (tmp_job / "prompt_overflow.txt").read_text(encoding="utf-8"))
+
 
 try:
     from fastapi.testclient import TestClient  # type: ignore
@@ -623,6 +783,51 @@ class StudyHubApiTests(unittest.TestCase):
 
             r_repeat = client.post("/api/diffs/approve-batch", json={"diff_ids": [d1["id"]]})
             self.assertEqual(r_repeat.status_code, 400)
+
+    def test_multi_file_upload_http_and_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            v_dir = base / "vault"
+            _init_test_vault(v_dir)
+            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
+            app = create_app(ctx)
+            client = TestClient(app)
+
+            r_ui = client.get("/")
+            self.assertEqual(r_ui.status_code, 200)
+            self.assertIn('id="files"', r_ui.text)
+            self.assertIn("multiple", r_ui.text)
+            self.assertIn("selected-files-list", r_ui.text)
+
+            r_multi = client.post(
+                "/api/jobs",
+                data={"subject": "PSO", "title": "Multi upload", "prompt": ""},
+                files=[
+                    ("files", ("lec1.txt", b"Hello\x00World", "text/plain")),
+                    ("files", ("board.png", b"\x89PNG\r\n\x1a\n", "image/png")),
+                ],
+            )
+            self.assertEqual(r_multi.status_code, 201)
+            body_multi = r_multi.json()
+            self.assertEqual(len(body_multi["attachment_paths"]), 2)
+            self.assertEqual(body_multi["attachment_names"], ["lec1.txt", "board.png"])
+            for p in body_multi["attachment_paths"]:
+                self.assertTrue(Path(p).is_file())
+
+            r_legacy = client.post(
+                "/api/jobs",
+                data={"subject": "PSO", "title": "Single legacy", "prompt": ""},
+                files={"file": ("single.txt", b"ok", "text/plain")},
+            )
+            self.assertEqual(r_legacy.status_code, 201)
+            self.assertEqual(len(r_legacy.json()["attachment_paths"]), 1)
+            self.assertEqual(r_legacy.json()["attachment_names"], ["single.txt"])
+
+            r_empty = client.post(
+                "/api/jobs",
+                data={"subject": "PSO", "title": "Empty", "prompt": "   "},
+            )
+            self.assertEqual(r_empty.status_code, 400)
 
 
 if __name__ == "__main__":

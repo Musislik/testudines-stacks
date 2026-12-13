@@ -252,29 +252,45 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         schedule_mode: str = Form("immediate"),
         allow_api_fallback: bool = Form(False),
         target_path: str = Form(""),
+        files: list[UploadFile] | None = File(None),
         file: UploadFile | None = File(None),
     ):
-        attachment_path = ""
-        if file is not None and file.filename:
-            safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(file.filename).name) or "upload.bin"
-            uploads_dir = hub.work_dir / "uploads"
+        incoming_files = [*(files or []), *([file] if file is not None else [])]
+        attachment_paths: list[str] = []
+        uploads_dir = hub.work_dir / "uploads"
+        for up in incoming_files:
+            if up is None or not up.filename:
+                continue
+            safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(up.filename).name) or "upload.bin"
             uploads_dir.mkdir(parents=True, exist_ok=True)
             dst = uploads_dir / f"{uuid.uuid4().hex[:10]}_{safe_name}"
-            dst.write_bytes(await file.read())
-            attachment_path = str(dst)
+            dst.write_bytes(await up.read())
+            attachment_paths.append(str(dst))
 
-        if not prompt.strip() and not attachment_path:
-            raise HTTPException(status_code=400, detail="Provide either prompt instructions or an uploaded file.")
+        if not prompt.strip() and not attachment_paths:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either prompt instructions or at least one uploaded file.",
+            )
+
+        if prompt.strip():
+            effective_prompt = prompt.strip()
+        elif len(attachment_paths) == 1:
+            effective_prompt = f"Process uploaded file: {Path(attachment_paths[0]).name}"
+        else:
+            effective_prompt = f"Process {len(attachment_paths)} uploaded files: " + ", ".join(
+                Path(p).name for p in attachment_paths
+            )
 
         job = hub.db.create_job(
             job_type=job_type,
             subject=subject,
             title=title,
-            prompt=prompt.strip() or f"Process uploaded file: {Path(attachment_path).name}",
+            prompt=effective_prompt,
             provider=provider,
             schedule_mode=schedule_mode,
             allow_api_fallback=allow_api_fallback,
-            attachment_path=attachment_path,
+            attachment_paths=attachment_paths,
             target_path=target_path.strip(),
         )
         hub.worker.wake()

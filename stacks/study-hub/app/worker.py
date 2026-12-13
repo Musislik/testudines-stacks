@@ -32,6 +32,13 @@ from app.providers import (
 from app.vault import VaultManager
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{10}_")
+
+
+def sanitize_extracted_text(text: str) -> str:
+    """Strip NUL bytes and non-whitespace ASCII control chars (e.g. TeX cmex glyphs)."""
+    return _CONTROL_CHARS_RE.sub("", text or "")
 
 
 def is_within_drain_window(window_str: str, now: datetime | None = None) -> bool:
@@ -100,46 +107,97 @@ class StudyWorker:
             return "claude-api"
         return None
 
-    def _prepare_attachment(self, job: dict[str, Any], tmp_job_dir: Path) -> tuple[str, list[Path]]:
-        att_raw = (job.get("attachment_path") or "").strip()
-        if not att_raw:
-            return "", []
-        att_path = Path(att_raw)
-        if not att_path.is_file():
-            self.db.append_job_log(job["id"], f"[warn] Attachment not found: {att_raw}")
-            return "", []
+    def _prepare_attachments(self, job: dict[str, Any], tmp_job_dir: Path) -> tuple[str, list[Path], list[Path]]:
+        """Extract text from uploaded PDFs/text files and stage original attachments under /work/tmp/job-<id>."""
+        raw_paths = [
+            str(p).strip()
+            for p in (job.get("attachment_paths") or [])
+            if str(p).strip()
+        ]
+        if not raw_paths:
+            single = (job.get("attachment_path") or "").strip()
+            if single:
+                raw_paths = [single]
+        if not raw_paths:
+            return "", [], []
 
         tmp_job_dir.mkdir(parents=True, exist_ok=True)
-        suffix = att_path.suffix.lower()
-        if suffix == ".pdf":
-            if fitz is None:
-                self.db.append_job_log(job["id"], "[warn] pymupdf unavailable; passing PDF path only")
-                return f"PDF file uploaded at: {att_path}", []
-            doc = fitz.open(str(att_path))
-            pages_text: list[str] = []
-            slides_meta: list[dict[str, Any]] = []
-            for idx, page in enumerate(doc):
-                txt = page.get_text("text").strip()
-                pages_text.append(f"--- Page {idx + 1} ---\n{txt}")
-                slides_meta.append({"page": idx + 1, "text": txt})
-            (tmp_job_dir / "slides.json").write_text(
-                json.dumps(slides_meta, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            self.db.append_job_log(
-                job["id"], f"[prep] Extracted {len(doc)} PDF page(s) to {tmp_job_dir / 'slides.json'}"
-            )
-            return "\n\n".join(pages_text), []
+        attachments_dir = tmp_job_dir / "attachments"
+        attachments_dir.mkdir(parents=True, exist_ok=True)
 
-        if suffix in IMAGE_SUFFIXES:
-            dst_img = tmp_job_dir / att_path.name
-            shutil.copy2(att_path, dst_img)
-            self.db.append_job_log(job["id"], f"[prep] Staged image {dst_img.name}")
-            return f"Uploaded photo/image: {dst_img.name}", [dst_img]
+        sections: list[str] = []
+        image_paths: list[Path] = []
+        staged_files: list[Path] = []
+        first_pdf_written = False
 
-        try:
-            return att_path.read_text(encoding="utf-8", errors="replace"), []
-        except OSError:
-            return "", []
+        for idx, raw_path in enumerate(raw_paths, start=1):
+            att_path = Path(raw_path)
+            if not att_path.is_file():
+                self.db.append_job_log(job["id"], f"[warn] Attachment not found: {raw_path}")
+                continue
+
+            display_name = sanitize_extracted_text(_UPLOAD_PREFIX_RE.sub("", att_path.name) or att_path.name)
+            staged_path = attachments_dir / f"{idx:02d}_{display_name}"
+            shutil.copy2(att_path, staged_path)
+            staged_files.append(staged_path)
+
+            suffix = att_path.suffix.lower()
+            if suffix == ".pdf":
+                if fitz is None:
+                    self.db.append_job_log(job["id"], f"[warn] pymupdf unavailable; staged PDF {display_name}")
+                    sections.append(
+                        f"=== File {idx}: {display_name} (PDF) ===\nPDF file staged at: {staged_path}"
+                    )
+                    continue
+
+                pages_text: list[str] = []
+                slides_meta: list[dict[str, Any]] = []
+                doc = fitz.open(str(att_path))
+                try:
+                    page_count = len(doc)
+                    for page_idx, page in enumerate(doc):
+                        txt = sanitize_extracted_text(page.get_text("text")).strip()
+                        pages_text.append(f"--- Page {page_idx + 1} ---\n{txt}")
+                        slides_meta.append({"page": page_idx + 1, "text": txt})
+                finally:
+                    doc.close()
+
+                slides_json = json.dumps(slides_meta, ensure_ascii=False, indent=2)
+                slides_file = tmp_job_dir / f"slides_{idx:02d}.json"
+                slides_file.write_text(slides_json, encoding="utf-8")
+                if not first_pdf_written:
+                    (tmp_job_dir / "slides.json").write_text(slides_json, encoding="utf-8")
+                    first_pdf_written = True
+
+                self.db.append_job_log(
+                    job["id"],
+                    f"[prep] Extracted {page_count} PDF page(s) from {display_name} to {slides_file}",
+                )
+                sections.append(
+                    f"=== File {idx}: {display_name} ({page_count} pages) ===\n"
+                    + "\n\n".join(pages_text)
+                )
+            elif suffix in IMAGE_SUFFIXES:
+                image_paths.append(staged_path)
+                self.db.append_job_log(job["id"], f"[prep] Staged image {staged_path.name}")
+                sections.append(
+                    f"=== File {idx}: {display_name} (Image) ===\n"
+                    f"Uploaded photo/image staged at: {staged_path}"
+                )
+            else:
+                try:
+                    txt = sanitize_extracted_text(att_path.read_text(encoding="utf-8", errors="replace")).strip()
+                except OSError:
+                    txt = ""
+                self.db.append_job_log(
+                    job["id"], f"[prep] Loaded text attachment {display_name} ({len(txt)} chars)"
+                )
+                sections.append(f"=== File {idx}: {display_name} ===\n{txt}")
+
+        combined_text = sanitize_extracted_text("\n\n".join(sections))
+        if combined_text:
+            (tmp_job_dir / "extracted_input.txt").write_text(combined_text, encoding="utf-8")
+        return combined_text, image_paths, staged_files
 
     def is_job_eligible(self, job: dict[str, Any], now: datetime | None = None) -> bool:
         if job["status"] != "queued":
@@ -169,7 +227,7 @@ class StudyWorker:
                 rework_diff_id = int(prefix_id)
 
         try:
-            extracted_text, image_paths = self._prepare_attachment(job, tmp_job_dir)
+            extracted_text, image_paths, attachment_files = self._prepare_attachments(job, tmp_job_dir)
             before_snap = self.vault.snapshot_files(self.vault.vault_dir)
 
             with self.vault.isolated_worktree(job_id) as wt_path:
@@ -189,6 +247,8 @@ class StudyWorker:
                     vault_catalog=build_vault_catalog(wt_path),
                     latex_macros=macros,
                     target_existing_content=existing_content,
+                    attachment_files=attachment_files,
+                    tmp_job_dir=tmp_job_dir if tmp_job_dir.exists() else None,
                 )
 
                 active_provider_name = job["provider"]

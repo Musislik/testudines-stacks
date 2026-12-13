@@ -156,6 +156,10 @@
     .check-label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; margin: 0; color: var(--text); font-size: 0.95rem; }
     .check-label input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; margin: 0; flex-shrink: 0; }
     .diff-card.selected { border-color: var(--accent); }
+    .file-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .file-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: #0f172a; border: 1px solid var(--border); font-size: 0.85rem; }
+    .file-chip button { background: transparent; border: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 1rem; line-height: 1; }
+    .file-chip button:hover { color: var(--red); }
   </style>
 </head>
 <body>
@@ -244,8 +248,9 @@
             </div>
           </div>
 
-          <label for="file">Příloha (PDF slidy, fotka tabule nebo textový soubor)</label>
-          <input id="file" name="file" type="file" />
+          <label for="files">Přílohy (jeden nebo více souborů — PDF slidy, fotky tabule nebo textové soubory)</label>
+          <input id="files" name="files" type="file" multiple />
+          <div id="selected-files-list" class="file-chips"></div>
 
           <label for="prompt">Instrukce / zadání</label>
           <textarea id="prompt" name="prompt" placeholder="Co má agent zpracovat, spočítat nebo vysvětlit..."></textarea>
@@ -390,6 +395,9 @@
           <div>
             <strong>#{{ job.id }} [{{ job.subject }}] {{ job.title }}</strong>
             <div class="muted">{{ job.provider }} | {{ job.schedule_mode }} | {{ job.created_at }}</div>
+            {% if job.attachment_names %}
+            <div class="muted">Přílohy ({{ job.attachment_names | length }}): {{ job.attachment_names | join(', ') }}</div>
+            {% endif %}
           </div>
           <span class="status-badge status-{{ job.status }}">{{ job.status }}</span>
         </div>
@@ -519,12 +527,61 @@
       activateTab(initialTab, false);
     }
 
+    let selectedFiles = [];
+    const filesInput = document.getElementById("files");
+    const selectedFilesList = document.getElementById("selected-files-list");
+
+    function renderSelectedFiles() {
+      if (!selectedFilesList) return;
+      selectedFilesList.textContent = "";
+      selectedFiles.forEach((file, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "file-chip";
+        const sizeLabel = file.size >= 1048576
+          ? (file.size / 1048576).toFixed(1) + " MB"
+          : Math.max(1, Math.round(file.size / 1024)) + " KB";
+        const label = document.createElement("span");
+        label.textContent = `${file.name} (${sizeLabel})`;
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.setAttribute("aria-label", `Odebrat ${file.name}`);
+        rm.textContent = "×";
+        rm.addEventListener("click", () => {
+          selectedFiles.splice(idx, 1);
+          renderSelectedFiles();
+        });
+        chip.appendChild(label);
+        chip.appendChild(rm);
+        selectedFilesList.appendChild(chip);
+      });
+    }
+
+    if (filesInput) {
+      filesInput.addEventListener("change", () => {
+        for (const f of Array.from(filesInput.files || [])) {
+          const exists = selectedFiles.some(
+            (existing) => existing.name === f.name && existing.size === f.size && existing.lastModified === f.lastModified
+          );
+          if (!exists) selectedFiles.push(f);
+        }
+        filesInput.value = "";
+        renderSelectedFiles();
+      });
+    }
+
     document.getElementById("job-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
+      fd.delete("files");
+      const filesToSend = selectedFiles.length
+        ? selectedFiles
+        : (filesInput && filesInput.files ? Array.from(filesInput.files) : []);
+      filesToSend.forEach((f) => fd.append("files", f));
       const res = await fetch("/api/jobs", { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) return showFlash("Chyba: " + (data.detail || res.statusText));
+      selectedFiles = [];
+      renderSelectedFiles();
       showFlash("Úkol #" + data.id + " zařazen do fronty.");
       setTimeout(() => location.reload(), 700);
     });

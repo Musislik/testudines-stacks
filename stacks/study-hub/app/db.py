@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+_UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{10}_")
 
 
 def utc_now_iso() -> str:
@@ -56,6 +59,7 @@ class StudyDatabase:
                     schedule_mode TEXT NOT NULL DEFAULT 'immediate',
                     allow_api_fallback INTEGER NOT NULL DEFAULT 0,
                     attachment_path TEXT NOT NULL DEFAULT '',
+                    attachment_paths_json TEXT NOT NULL DEFAULT '[]',
                     target_path TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'queued',
                     logs TEXT NOT NULL DEFAULT '',
@@ -91,6 +95,9 @@ class StudyDatabase:
                 );
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "attachment_paths_json" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN attachment_paths_json TEXT NOT NULL DEFAULT '[]'")
             defaults = {
                 "default_provider": self.default_provider,
                 "agy_model": "auto",
@@ -115,6 +122,21 @@ class StudyDatabase:
                 d["created_files"] = json.loads(d["created_files_json"])
             except json.JSONDecodeError:
                 d["created_files"] = []
+        if "attachment_paths_json" in d or "attachment_path" in d:
+            att_list: list[str] = []
+            raw_json = d.get("attachment_paths_json", "[]")
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, list):
+                    att_list = [str(p).strip() for p in parsed if str(p).strip()]
+            except json.JSONDecodeError:
+                att_list = []
+            if not att_list and str(d.get("attachment_path") or "").strip():
+                att_list = [str(d["attachment_path"]).strip()]
+            d["attachment_paths"] = att_list
+            d["attachment_names"] = [
+                _UPLOAD_PREFIX_RE.sub("", Path(p).name) for p in att_list
+            ]
         return d
 
     # ------------------------------------------------------------------
@@ -155,19 +177,30 @@ class StudyDatabase:
         schedule_mode: str = "immediate",
         allow_api_fallback: bool = False,
         attachment_path: str = "",
+        attachment_paths: list[str] | None = None,
         target_path: str = "",
         status: str = "queued",
     ) -> dict[str, Any]:
         now = utc_now_iso()
+        raw_list: list[str] = []
+        if attachment_path and attachment_path.strip():
+            raw_list.append(attachment_path.strip())
+        for item in attachment_paths or []:
+            if str(item).strip():
+                raw_list.append(str(item).strip())
+        norm_paths = list(dict.fromkeys(raw_list))
+        primary_attachment = norm_paths[0] if norm_paths else ""
+        attachments_json = json.dumps(norm_paths)
+
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO jobs(
                     created_at, updated_at, job_type, subject, title, prompt,
                     provider, schedule_mode, allow_api_fallback,
-                    attachment_path, target_path, status
+                    attachment_path, attachment_paths_json, target_path, status
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     now,
@@ -179,7 +212,8 @@ class StudyDatabase:
                     provider.strip(),
                     schedule_mode.strip(),
                     1 if allow_api_fallback else 0,
-                    attachment_path,
+                    primary_attachment,
+                    attachments_json,
                     target_path,
                     status,
                 ),
