@@ -50,8 +50,89 @@ QUOTA_OR_AUTH_RE = re.compile(
 )
 
 
-def check_agy_status(home_dir: Path | str | None = None) -> dict[str, Any]:
-    """Check whether the agy binary is installed and inspect cached credential presence."""
+def parse_agy_usage(raw_text: str | None = None) -> dict[str, Any]:
+    """Parse `agy usage` TSV output into structured Gemini and Claude quota pools."""
+    result: dict[str, Any] = {
+        "gemini_weekly_pct": None,
+        "gemini_weekly_reset": "",
+        "gemini_5h_pct": None,
+        "gemini_5h_reset": "",
+        "claude_weekly_pct": None,
+        "claude_weekly_reset": "",
+        "claude_5h_pct": None,
+        "claude_5h_reset": "",
+        "raw_rows": [],
+    }
+    text = raw_text
+    if text is None:
+        agy_bin = shutil.which("agy")
+        if not agy_bin:
+            return result
+        try:
+            proc = subprocess.run(
+                [agy_bin, "usage"], capture_output=True, text=True, timeout=10, check=False
+            )
+            if proc.returncode != 0:
+                return result
+            text = proc.stdout or ""
+        except Exception:
+            return result
+
+    for line in text.splitlines():
+        if not line.strip() or "\t" not in line:
+            continue
+        parts = line.rstrip("\r\n").split("\t")
+        if len(parts) < 3:
+            continue
+        pool = parts[0].strip()
+        metric = parts[1].strip()
+        pct_match = re.search(r"(\d+)", parts[2])
+        pct = int(pct_match.group(1)) if pct_match else None
+        reset = parts[3].strip() if len(parts) > 3 else ""
+        result["raw_rows"].append(
+            {"pool": pool, "metric": metric, "pct": pct, "reset": reset}
+        )
+
+        p_low = pool.lower()
+        m_low = metric.lower()
+        if "gemini" in p_low:
+            if "weekly" in m_low:
+                result["gemini_weekly_pct"] = pct
+                result["gemini_weekly_reset"] = reset
+            elif "five" in m_low or "5" in m_low:
+                result["gemini_5h_pct"] = pct
+                result["gemini_5h_reset"] = reset
+        elif "claude" in p_low:
+            if "weekly" in m_low:
+                result["claude_weekly_pct"] = pct
+                result["claude_weekly_reset"] = reset
+            elif "five" in m_low or "5" in m_low:
+                result["claude_5h_pct"] = pct
+                result["claude_5h_reset"] = reset
+
+    return result
+
+
+def select_agy_model(requested_model: str, usage: dict[str, Any]) -> str:
+    """Resolve agy model automatically from quota pools unless explicitly pinned."""
+    req = (requested_model or "").strip()
+    if req and req.lower() != "auto":
+        return req
+
+    g_5h = usage.get("gemini_5h_pct")
+    g_wk = usage.get("gemini_weekly_pct")
+    c_5h = usage.get("claude_5h_pct")
+    c_wk = usage.get("claude_weekly_pct")
+
+    gemini_low = (g_5h is not None and g_5h < 5) or (g_wk is not None and g_wk < 5)
+    claude_ok = (c_5h is None or c_5h >= 5) and (c_wk is None or c_wk >= 5)
+    if gemini_low and claude_ok:
+        return "claude-sonnet-5-5-high"
+    return "gemini-4-neon-high"
+
+
+def check_agy_status(home_dir: Path | str | None = None, include_usage: bool = True) -> dict[str, Any]:
+    """Check whether the agy binary is installed, inspect credentials, and optionally query usage."""
     agy_bin = shutil.which("agy")
     version = ""
     if agy_bin:
@@ -70,12 +151,14 @@ def check_agy_status(home_dir: Path | str | None = None) -> dict[str, Any]:
         home / ".config" / "Antigravity",
     ]
     has_auth_state = any(p.exists() and any(p.iterdir()) for p in auth_dirs if p.is_dir())
+    usage = parse_agy_usage() if (include_usage and agy_bin and has_auth_state) else parse_agy_usage("")
     return {
         "installed": bool(agy_bin),
         "binary_path": agy_bin or "",
         "version": version,
         "home_dir": str(home),
         "has_auth_state": has_auth_state,
+        "usage": usage,
     }
 
 
@@ -184,9 +267,12 @@ def _apply_structured_json(wt_path: Path, payload: dict[str, Any], on_log: LogCa
 
 
 class AgyCliProvider:
-    """Runs headless `agy -p ... --output-format stream-json` inside an isolated worktree."""
+    """Runs headless `agy -p ... --dangerously-skip-permissions --output-format stream-json` inside an isolated worktree."""
 
     name = "agy"
+
+    def __init__(self, model: str = "auto"):
+        self.model = (model or "auto").strip()
 
     def run(self, ctx: ProviderContext, on_log: LogCallback) -> ProviderResult:
         agy_bin = shutil.which("agy")
@@ -195,17 +281,25 @@ class AgyCliProvider:
                 "Antigravity CLI ('agy') is not installed or not in PATH inside Study Hub container."
             )
 
+        usage = parse_agy_usage()
+        chosen_model = select_agy_model(self.model, usage)
+        on_log(
+            f"[agy] Selected model: {chosen_model} "
+            f"(gemini 5h={usage.get('gemini_5h_pct')}%/wk={usage.get('gemini_weekly_pct')}%, "
+            f"claude 5h={usage.get('claude_5h_pct')}%/wk={usage.get('claude_weekly_pct')}%)"
+        )
+
         pass1_prompt = _pass1_instructions(ctx)
         if ctx.image_paths:
             img_list = ", ".join(str(p) for p in ctx.image_paths)
             pass1_prompt += f"\nAttached input images (inspect via read_file): {img_list}\n"
 
         on_log("[agy] Starting Pass 1 (Generator)...")
-        summary1 = self._exec_agy(agy_bin, pass1_prompt, ctx.wt_path, on_log)
+        summary1 = self._exec_agy(agy_bin, pass1_prompt, ctx.wt_path, chosen_model, on_log)
 
         on_log("[agy] Starting Pass 2 (Anti-Balast Auditor)...")
         pass2_prompt = _pass2_auditor_instructions(ctx, summary1)
-        summary2 = self._exec_agy(agy_bin, pass2_prompt, ctx.wt_path, on_log)
+        summary2 = self._exec_agy(agy_bin, pass2_prompt, ctx.wt_path, chosen_model, on_log)
 
         return ProviderResult(
             summary=summary1 or "Completed via agy CLI",
@@ -217,9 +311,20 @@ class AgyCliProvider:
         agy_bin: str,
         prompt: str,
         cwd: Path,
+        chosen_model: str,
         on_log: LogCallback,
     ) -> str:
-        cmd = [agy_bin, "-p", prompt, "--output-format", "stream-json"]
+        cmd = [
+            agy_bin,
+            "-p",
+            prompt,
+            "--dangerously-skip-permissions",
+            "--output-format",
+            "stream-json",
+        ]
+        if chosen_model:
+            cmd.extend(["--model", chosen_model])
+
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
@@ -230,6 +335,10 @@ class AgyCliProvider:
         )
         collected_text: list[str] = []
         raw_lines: list[str] = []
+        step_buffers: dict[int, str] = {}
+        final_response = ""
+        result_failed = False
+
         assert proc.stdout is not None
         for line in proc.stdout:
             clean = line.rstrip("\n")
@@ -238,27 +347,72 @@ class AgyCliProvider:
             raw_lines.append(clean)
             try:
                 evt = json.loads(clean)
-                etype = evt.get("type") or evt.get("event") or "event"
-                msg = evt.get("text") or evt.get("delta") or evt.get("message") or ""
-                if isinstance(msg, str) and msg:
-                    collected_text.append(msg)
-                    on_log(f"[agy:{etype}] {msg[:240]}")
-                elif evt.get("tool"):
-                    on_log(f"[agy:tool] {evt.get('tool')}")
-                else:
-                    on_log(f"[agy:{etype}] {clean[:200]}")
             except json.JSONDecodeError:
                 collected_text.append(clean)
                 on_log(f"[agy:out] {clean[:240]}")
+                continue
+
+            event_name = evt.get("event") or evt.get("type") or ""
+            if event_name == "init":
+                init_info = evt.get("init") or {}
+                on_log(
+                    f"[agy:init] cwd={init_info.get('cwd', '')} "
+                    f"mode={init_info.get('permission_mode', '')}"
+                )
+            elif event_name == "step_update":
+                su = evt.get("step_update") or {}
+                idx = int(su.get("step_index", -1))
+                stype = str(su.get("step_type", "step"))
+                state = str(su.get("state", ""))
+                delta = su.get("text_delta")
+                if isinstance(delta, str) and delta:
+                    step_buffers[idx] = step_buffers.get(idx, "") + delta
+                    collected_text.append(delta)
+                if state == "DONE":
+                    buffered = step_buffers.pop(idx, "").strip()
+                    if buffered:
+                        on_log(f"[agy:{stype}] {buffered[:400]}")
+                    elif stype != "user_input":
+                        on_log(f"[agy:{stype}] state=DONE")
+                    usage_info = su.get("usage")
+                    if isinstance(usage_info, dict):
+                        on_log(
+                            f"[agy:tokens] in={usage_info.get('input_tokens', 0)} "
+                            f"out={usage_info.get('output_tokens', 0)} "
+                            f"total={usage_info.get('total_tokens', 0)}"
+                        )
+                elif stype not in ("user_input", "agent_response"):
+                    on_log(f"[agy:{stype}] state={state}")
+            elif event_name == "result":
+                res_obj = evt.get("result") or {}
+                status = str(res_obj.get("status", ""))
+                dur = res_obj.get("duration_seconds")
+                turns = res_obj.get("num_turns")
+                resp_text = res_obj.get("response")
+                if isinstance(resp_text, str) and resp_text.strip():
+                    final_response = resp_text.strip()
+                on_log(f"[agy:result] status={status} turns={turns} duration={dur}s")
+                if status and status.upper() != "SUCCESS":
+                    result_failed = True
+            else:
+                msg = evt.get("text") or evt.get("delta") or evt.get("message") or ""
+                if isinstance(msg, str) and msg:
+                    collected_text.append(msg)
+                    on_log(f"[agy:{event_name or 'event'}] {msg[:240]}")
+                elif evt.get("tool"):
+                    on_log(f"[agy:tool] {evt.get('tool')}")
+                else:
+                    on_log(f"[agy:{event_name or 'event'}] {clean[:200]}")
 
         rc = proc.wait()
         combined = "\n".join(raw_lines)
-        if QUOTA_OR_AUTH_RE.search(combined) and rc != 0:
+        if QUOTA_OR_AUTH_RE.search(combined) and (rc != 0 or result_failed):
             raise QuotaOrAuthError(f"agy CLI reported quota/auth failure (rc={rc}): {combined[-400:]}")
-        if rc != 0:
-            raise ProviderError(f"agy CLI failed with exit code {rc}: {combined[-400:]}")
+        if rc != 0 or result_failed:
+            raise ProviderError(f"agy CLI failed (rc={rc}): {combined[-400:]}")
 
-        return "\n".join(collected_text).strip()[-1500:]
+        text_out = final_response or "".join(collected_text).strip()
+        return text_out[-1500:]
 
 
 class _JsonApiProviderBase:

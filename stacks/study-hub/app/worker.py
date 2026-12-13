@@ -13,9 +13,12 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 try:
-    import fitz  # PyMuPDF
+    import pymupdf as fitz
 except ImportError:
-    fitz = None
+    try:
+        import fitz  # type: ignore
+    except ImportError:
+        fitz = None
 
 from app.db import StudyDatabase
 from app.providers import (
@@ -77,7 +80,7 @@ class StudyWorker:
         if provider_name in self.providers_override:
             return self.providers_override[provider_name]
         if provider_name == "agy":
-            return AgyCliProvider()
+            return AgyCliProvider(model=self.db.get_setting("agy_model", "auto"))
         if provider_name == "gemini-api":
             return GeminiApiProvider(
                 self.gemini_api_key or os.environ.get("GEMINI_API_KEY", ""),

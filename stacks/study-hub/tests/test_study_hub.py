@@ -33,9 +33,18 @@ VALIDATOR_SRC = _resolve_validator_src()
 if str(STACK_DIR) not in sys.path:
     sys.path.insert(0, str(STACK_DIR))
 
+from unittest import mock
+
 from app.anki import export_subject_apkg, parse_vault_anki_cards, summarize_anki_subjects  # noqa: E402
-from app.main import create_context  # noqa: E402
-from app.providers import ProviderContext, ProviderResult, QuotaOrAuthError  # noqa: E402
+from app.main import AGY_RUNTIME_SUBDIRS, create_context, ensure_agy_nosync_links  # noqa: E402
+from app.providers import (  # noqa: E402
+    AgyCliProvider,
+    ProviderContext,
+    ProviderResult,
+    QuotaOrAuthError,
+    parse_agy_usage,
+    select_agy_model,
+)
 from app.worker import is_within_drain_window  # noqa: E402
 
 
@@ -342,6 +351,81 @@ class StudyHubTests(unittest.TestCase):
         self.assertNotEqual(proc2.returncode, 0)
         self.assertIn("missing linked Python calc script", proc2.stdout)
         self.assertIn("duplicate anki-id 'pova-ransac-01'", proc2.stdout)
+
+    def test_agy_usage_model_selection_and_nosync_symlinks(self) -> None:
+        tsv_low_gemini = (
+            "Gemini Models\tWeekly Limit Remaining\t56%\t2026-12-14T15:41:11Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t3%\t2026-12-09T20:28:33Z\n"
+            "Claude and GPT models\tWeekly Limit Remaining\t100%\t\n"
+            "Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n"
+        )
+        u_low = parse_agy_usage(tsv_low_gemini)
+        self.assertEqual(u_low["gemini_5h_pct"], 3)
+        self.assertEqual(u_low["gemini_weekly_pct"], 56)
+        self.assertEqual(u_low["claude_5h_pct"], 100)
+        self.assertEqual(u_low["claude_weekly_pct"], 100)
+        self.assertEqual(select_agy_model("auto", u_low), "claude-sonnet-5-5-high")
+        self.assertEqual(select_agy_model("gemini-4-hydrogen-high", u_low), "gemini-4-hydrogen-high")
+
+        u_ok = parse_agy_usage(tsv_low_gemini.replace("\t3%\t", "\t95%\t"))
+        self.assertEqual(select_agy_model("auto", u_ok), "gemini-4-neon-high")
+
+        home_dir = self.data_dir / "home"
+        cli_dir = home_dir / ".gemini" / "antigravity-cli"
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        (cli_dir / "antigravity-oauth-token").write_text("secret-placeholder", encoding="utf-8")
+        (cli_dir / "log").mkdir(parents=True, exist_ok=True)
+        (cli_dir / "log" / "cli.log").write_text("old-log", encoding="utf-8")
+
+        ensure_agy_nosync_links(home_dir, self.work_dir)
+        self.assertTrue((cli_dir / "antigravity-oauth-token").is_file())
+        self.assertFalse((cli_dir / "antigravity-oauth-token").is_symlink())
+        for sub in AGY_RUNTIME_SUBDIRS:
+            link_path = cli_dir / sub
+            self.assertTrue(link_path.is_symlink(), f"{sub} must be a symlink")
+            self.assertEqual(os.readlink(link_path), str(self.work_dir / "agy-runtime" / sub))
+        self.assertEqual((self.work_dir / "agy-runtime" / "log" / "cli.log").read_text(encoding="utf-8"), "old-log")
+
+    def test_agy_cli_provider_flags_and_stream_json_parsing(self) -> None:
+        recorded_cmds: list[list[str]] = []
+        ndjson_lines = [
+            '{"event":"init","conversation_id":"c1","init":{"cwd":"/work","permission_mode":"bypass-permissions"}}\n',
+            '{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}\n',
+            '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Updated "}}\n',
+            '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"note.","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}\n',
+            '{"event":"result","result":{"status":"SUCCESS","response":"Updated note.","duration_seconds":1.2,"num_turns":1}}\n',
+        ]
+
+        class _FakePopen:
+            def __init__(self, cmd, **_kwargs):
+                recorded_cmds.append(cmd)
+                self.stdout = iter(ndjson_lines)
+
+            def wait(self) -> int:
+                return 0
+
+        logs: list[str] = []
+        ctx_obj = ProviderContext(
+            job={"job_type": "qa_calc", "subject": "POVa", "title": "Test", "prompt": "Check"},
+            wt_path=self.vault_dir,
+        )
+        with (
+            mock.patch("app.providers.shutil.which", return_value="/usr/local/bin/agy"),
+            mock.patch("app.providers.parse_agy_usage", return_value={"gemini_5h_pct": 95, "gemini_weekly_pct": 51, "claude_5h_pct": 100, "claude_weekly_pct": 50}),
+            mock.patch("app.providers.subprocess.Popen", side_effect=_FakePopen),
+        ):
+            res = AgyCliProvider(model="auto").run(ctx_obj, logs.append)
+
+        self.assertEqual(len(recorded_cmds), 2)
+        for cmd in recorded_cmds:
+            self.assertIn("--dangerously-skip-permissions", cmd)
+            self.assertIn("--output-format", cmd)
+            self.assertIn("stream-json", cmd)
+            self.assertIn("--model", cmd)
+            self.assertIn("gemini-4-neon-high", cmd)
+        self.assertEqual(res.summary, "Updated note.")
+        self.assertTrue(any("[agy:result] status=SUCCESS" in line for line in logs))
+        self.assertTrue(any("[agy:tokens] in=10 out=5 total=15" in line for line in logs))
 
 
 try:

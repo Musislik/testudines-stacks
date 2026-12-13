@@ -8,7 +8,7 @@ Server-side study assistant, Syncthing vault synchronization, Diff Review queue,
   - `/mnt/data-sync/study-hub` (`/data`) — SQLite queue/diff DB (`study_hub.db`) and persistent `agy` CLI OAuth home (`/data/home`).
   - `/mnt/data-sync/study-syncthing` — Syncthing config & certificates.
 - **Excluded from backups (`/mnt/data-nosync`):**
-  - `/mnt/data-nosync/study-hub-work` (`/work`) — ephemeral Git worktrees (`/work/worktrees`), queued uploads (`/work/uploads`), slide dumps/logs (`/work/tmp`), and generated `.apkg` packages (`/work/exports`).
+  - `/mnt/data-nosync/study-hub-work` (`/work`) — ephemeral Git worktrees (`/work/worktrees`), queued uploads (`/work/uploads`), slide dumps/logs (`/work/tmp`), generated `.apkg` packages (`/work/exports`), and `agy` runtime logs/caches/conversations (`/work/agy-runtime/{brain,cache,conversations,crashes,log}`, symlinked from `/data/home/.gemini/antigravity-cli/`).
 
 ## Ports & Access (Tailscale + Localhost Only)
 - Study Hub Web UI & API: `127.0.0.1:3040` and `${TAILSCALE_IP}:3040`

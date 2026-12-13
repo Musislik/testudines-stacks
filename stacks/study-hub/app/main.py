@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -32,9 +33,48 @@ class StudyHubContext:
     vault_dir: Path
     data_dir: Path
     work_dir: Path
+    home_dir: Path
     db: StudyDatabase
     vault: VaultManager
     worker: StudyWorker
+
+
+AGY_RUNTIME_SUBDIRS = ("brain", "cache", "conversations", "crashes", "log")
+
+
+def ensure_agy_nosync_links(home_dir: Path, work_dir: Path) -> list[str]:
+    """Ensure heavy agy runtime dirs live on data-nosync (/work/agy-runtime) via symlinks."""
+    cli_dir = home_dir / ".gemini" / "antigravity-cli"
+    runtime_dir = work_dir / "agy-runtime"
+    cli_dir.mkdir(parents=True, exist_ok=True)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+
+    linked: list[str] = []
+    for name in AGY_RUNTIME_SUBDIRS:
+        dst = runtime_dir / name
+        dst.mkdir(parents=True, exist_ok=True)
+        src = cli_dir / name
+        if src.is_symlink():
+            if os.readlink(src) == str(dst):
+                continue
+            src.unlink()
+        elif src.is_dir():
+            for item in src.iterdir():
+                target = dst / item.name
+                if target.exists():
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.copytree(item, target, dirs_exist_ok=True)
+                        shutil.rmtree(item, ignore_errors=True)
+                    else:
+                        shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
+                else:
+                    shutil.move(str(item), str(target))
+            shutil.rmtree(src, ignore_errors=True)
+        elif src.exists():
+            src.unlink()
+        src.symlink_to(dst)
+        linked.append(name)
+    return linked
 
 
 def extract_katex_macros(vault_dir: Path) -> dict[str, str]:
@@ -56,16 +96,18 @@ def create_context(
     vault_dir: Path | str | None = None,
     data_dir: Path | str | None = None,
     work_dir: Path | str | None = None,
+    home_dir: Path | str | None = None,
     providers_override: dict[str, Any] | None = None,
 ) -> StudyHubContext:
     v_dir = Path(vault_dir or os.environ.get("STUDY_VAULT_DIR", "/vault"))
     d_dir = Path(data_dir or os.environ.get("STUDY_HUB_DATA_DIR", "/data"))
     w_dir = Path(work_dir or os.environ.get("STUDY_HUB_WORK_DIR", "/work"))
+    h_dir = Path(home_dir or os.environ.get("STUDY_HUB_HOME_DIR") or str(d_dir / "home"))
 
     d_dir.mkdir(parents=True, exist_ok=True)
     w_dir.mkdir(parents=True, exist_ok=True)
-    home_dir = Path(os.environ.get("HOME", str(d_dir / "home")))
-    home_dir.mkdir(parents=True, exist_ok=True)
+    h_dir.mkdir(parents=True, exist_ok=True)
+    ensure_agy_nosync_links(h_dir, w_dir)
 
     default_provider = os.environ.get("DEFAULT_PROVIDER", "agy")
     drain_window = os.environ.get("AGY_DRAIN_WINDOW", "22:00-07:00")
@@ -87,6 +129,7 @@ def create_context(
         vault_dir=v_dir,
         data_dir=d_dir,
         work_dir=w_dir,
+        home_dir=h_dir,
         db=db,
         vault=vault,
         worker=worker,
@@ -110,6 +153,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     class SettingsBody(BaseModel):
         agy_drain_window: str | None = None
         default_provider: str | None = None
+        agy_model: str | None = None
         gemini_model: str | None = None
         claude_model: str | None = None
 
@@ -144,7 +188,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request):
-        agy_info = check_agy_status()
+        agy_info = check_agy_status(home_dir=hub.home_dir)
         settings = hub.db.get_all_settings()
         try:
             anki_subjects = summarize_anki_subjects(hub.vault_dir) if hub.vault_dir.is_dir() else {}
@@ -171,7 +215,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     @app.get("/api/health")
     async def health():
         settings = hub.db.get_all_settings()
-        agy_info = check_agy_status()
+        agy_info = check_agy_status(home_dir=hub.home_dir)
         vault_ok = hub.vault_dir.is_dir()
         return {
             "status": "ok",
@@ -181,6 +225,8 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             "queued_jobs": len(hub.db.list_queued_jobs()),
             "agy_installed": agy_info["installed"],
             "agy_has_auth_state": agy_info["has_auth_state"],
+            "agy_usage": agy_info.get("usage", {}),
+            "agy_model": settings.get("agy_model", "auto"),
             "agy_drain_window": settings.get("agy_drain_window", "22:00-07:00"),
             "in_drain_window": is_within_drain_window(settings.get("agy_drain_window", "22:00-07:00")),
         }
@@ -342,7 +388,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
 
     @app.get("/api/settings")
     async def get_settings():
-        return {"settings": hub.db.get_all_settings(), "agy": check_agy_status()}
+        return {"settings": hub.db.get_all_settings(), "agy": check_agy_status(home_dir=hub.home_dir)}
 
     @app.post("/api/settings")
     async def update_settings(body: SettingsBody):
@@ -350,6 +396,8 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             hub.db.set_setting("agy_drain_window", body.agy_drain_window.strip())
         if body.default_provider is not None:
             hub.db.set_setting("default_provider", body.default_provider.strip())
+        if body.agy_model is not None:
+            hub.db.set_setting("agy_model", body.agy_model.strip())
         if body.gemini_model is not None:
             hub.db.set_setting("gemini_model", body.gemini_model.strip())
         if body.claude_model is not None:

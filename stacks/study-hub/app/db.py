@@ -93,6 +93,7 @@ class StudyDatabase:
             )
             defaults = {
                 "default_provider": self.default_provider,
+                "agy_model": "auto",
                 "agy_drain_window": self.default_drain_window,
                 "gemini_model": "gemini-2.5-pro",
                 "claude_model": "claude-3-7-sonnet-latest",
