@@ -561,6 +561,10 @@ class StudyHubApiTests(unittest.TestCase):
             self.assertEqual(r_anki.status_code, 200)
             self.assertEqual(r_anki.headers.get("X-Anki-Card-Count"), "2")
 
+            r_settings = client.post("/api/settings", json={"agy_model": "auto"})
+            self.assertEqual(r_settings.status_code, 200)
+            self.assertEqual(r_settings.json()["settings"]["agy_model"], "auto")
+
     def test_batch_approve_http_and_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

@@ -28,6 +28,42 @@ except ImportError:
     BaseModel = object  # type: ignore[assignment,misc]
 
 
+class ReworkBody(BaseModel):
+    feedback: str
+    provider: str | None = None
+
+
+class ManualEditBody(BaseModel):
+    content: str
+
+
+class BatchApproveBody(BaseModel):
+    diff_ids: list[int]
+
+
+class SettingsBody(BaseModel):
+    agy_drain_window: str | None = None
+    default_provider: str | None = None
+    agy_model: str | None = None
+    gemini_model: str | None = None
+    claude_model: str | None = None
+
+
+class CalcScriptPayload(BaseModel):
+    path: str
+    content: str
+
+
+class DistillBody(BaseModel):
+    subject: str
+    title: str
+    target_path: str = ""
+    content: str
+    auditor_notes: str = ""
+    calc_scripts: list[CalcScriptPayload] = []
+    force_diff: bool = False
+
+
 @dataclass
 class StudyHubContext:
     vault_dir: Path
@@ -142,36 +178,6 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
 
     hub = ctx or create_context()
     templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
-
-    class ReworkBody(BaseModel):
-        feedback: str
-        provider: str | None = None
-
-    class ManualEditBody(BaseModel):
-        content: str
-
-    class BatchApproveBody(BaseModel):
-        diff_ids: list[int]
-
-    class SettingsBody(BaseModel):
-        agy_drain_window: str | None = None
-        default_provider: str | None = None
-        agy_model: str | None = None
-        gemini_model: str | None = None
-        claude_model: str | None = None
-
-    class CalcScriptPayload(BaseModel):
-        path: str
-        content: str
-
-    class DistillBody(BaseModel):
-        subject: str
-        title: str
-        target_path: str = ""
-        content: str
-        auditor_notes: str = ""
-        calc_scripts: list[CalcScriptPayload] = []
-        force_diff: bool = False
 
     @asynccontextmanager
     async def lifespan(_app: Any):
