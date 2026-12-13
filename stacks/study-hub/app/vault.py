@@ -437,6 +437,88 @@ class VaultManager:
         assert updated is not None
         return updated
 
+    def approve_diffs_batch(self, diff_ids: list[int]) -> dict[str, Any]:
+        """Validate, apply, and commit multiple pending or reworking diffs in one batch."""
+        unique_ids = list(dict.fromkeys(diff_ids))
+        if not unique_ids:
+            raise ValueError("No diff IDs provided")
+
+        diffs: list[dict[str, Any]] = []
+        seen_paths: dict[str, int] = {}
+        for diff_id in unique_ids:
+            diff = self.db.get_diff(diff_id)
+            if not diff:
+                raise KeyError(f"Diff #{diff_id} not found")
+            if diff["status"] not in {"pending", "reworking"}:
+                raise ValueError(f"Diff #{diff_id} is already '{diff['status']}'")
+            rel = diff["file_path"]
+            if rel in seen_paths:
+                raise ValueError(
+                    f"Multiple selected diffs target the same file '{rel}' "
+                    f"(#{seen_paths[rel]}, #{diff_id}); approve them individually."
+                )
+            seen_paths[rel] = diff_id
+            diffs.append(diff)
+
+        self.ensure_git_ready()
+
+        rel_paths = [d["file_path"] for d in diffs]
+        snapshots: list[tuple[str, bool, str | None]] = []
+        for rel in rel_paths:
+            target = self.vault_dir / rel
+            existed = target.exists()
+            prev_content = target.read_text(encoding="utf-8") if existed else None
+            snapshots.append((rel, existed, prev_content))
+
+        git_staged = False
+        try:
+            for diff in diffs:
+                target = self.vault_dir / diff["file_path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(diff["proposed_content"], encoding="utf-8")
+
+            val_ok, val_output = self.run_validator(root=self.vault_dir, verify_calc=True)
+            if not val_ok:
+                raise ValueError(f"Validation failed:\n{val_output}")
+
+            git_staged = True
+            self._run_git(["add", *rel_paths])
+            staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
+            if staged:
+                if len(unique_ids) == 1:
+                    commit_msg = f"docs(notes): approve study hub diff #{unique_ids[0]}"
+                elif len(unique_ids) <= 5:
+                    ids_str = ", ".join(f"#{i}" for i in unique_ids)
+                    commit_msg = f"docs(notes): approve {len(unique_ids)} study hub diffs ({ids_str})"
+                else:
+                    commit_msg = (
+                        f"docs(notes): approve {len(unique_ids)} study hub diffs "
+                        f"(#{unique_ids[0]}..#{unique_ids[-1]})"
+                    )
+                self._run_git(["commit", "-m", commit_msg])
+        except Exception:
+            for rel, existed, prev_content in snapshots:
+                target = self.vault_dir / rel
+                if existed and prev_content is not None:
+                    target.write_text(prev_content, encoding="utf-8")
+                elif target.exists():
+                    target.unlink()
+            if git_staged:
+                self._run_git(["reset", "HEAD", "--", *rel_paths], check=False)
+            raise
+
+        updated_diffs: list[dict[str, Any]] = []
+        for diff_id in unique_ids:
+            updated = self.db.update_diff(diff_id, status="approved")
+            assert updated is not None
+            updated_diffs.append(updated)
+
+        return {
+            "approved": updated_diffs,
+            "count": len(updated_diffs),
+            "ids": [d["id"] for d in updated_diffs],
+        }
+
     def manual_edit_diff(self, diff_id: int, edited_content: str) -> dict[str, Any]:
         diff = self.db.get_diff(diff_id)
         if not diff:

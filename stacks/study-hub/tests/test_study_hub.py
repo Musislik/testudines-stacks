@@ -45,6 +45,7 @@ from app.providers import (  # noqa: E402
     parse_agy_usage,
     select_agy_model,
 )
+from app.vault import compute_unified_diff  # noqa: E402
 from app.worker import is_within_drain_window  # noqa: E402
 
 
@@ -95,6 +96,23 @@ def _init_test_vault(root: Path) -> None:
         "**A:** Ano.\n",
         encoding="utf-8",
     )
+
+
+def _add_homografie_note(vault_dir: Path) -> Path:
+    hom_path = vault_dir / "02_Koncepty" / "Homografie.md"
+    hom_path.write_text(
+        "---\n"
+        "typ: koncept\n"
+        "predmet: [POVa]\n"
+        "status: prostudovano\n"
+        "tags: [koncept]\n"
+        "posledni_revize: 2026-12-01\n"
+        "---\n\n"
+        "# Homografie\n\n"
+        "Projektivni transformace roviny odhadovana napr. pomoci [[RANSAC]].\n",
+        encoding="utf-8",
+    )
+    return hom_path
 
 
 class StudyHubTests(unittest.TestCase):
@@ -223,6 +241,95 @@ class StudyHubTests(unittest.TestCase):
         rejected = ctx.vault.reject_diff(diff3["id"])
         self.assertEqual(rejected["status"], "rejected")
         self.assertNotIn("Puvodni navrh", (self.vault_dir / "02_Koncepty" / "RANSAC.md").read_text(encoding="utf-8"))
+
+    def test_batch_approve_diffs(self) -> None:
+        hom_path = _add_homografie_note(self.vault_dir)
+        ransac_path = self.vault_dir / "02_Koncepty" / "RANSAC.md"
+        ctx = create_context(vault_dir=self.vault_dir, data_dir=self.data_dir, work_dir=self.work_dir)
+        ctx.vault.ensure_git_ready()
+
+        ransac_orig = ransac_path.read_text(encoding="utf-8")
+        hom_orig = hom_path.read_text(encoding="utf-8")
+
+        def _stage(rel: str, orig: str, prop: str) -> dict:
+            return ctx.db.create_diff(
+                job_id=None,
+                file_path=rel,
+                original_content=orig,
+                proposed_content=prop,
+                unified_diff=compute_unified_diff(rel, orig, prop),
+            )
+
+        diff_a = _stage("02_Koncepty/RANSAC.md", ransac_orig, ransac_orig + "\n### Batch A\nValidni doplneni RANSAC.\n")
+        diff_b = _stage("02_Koncepty/Homografie.md", hom_orig, hom_orig + "\n### Batch B\nValidni doplneni Homografie.\n")
+        diff_c = _stage("02_Koncepty/RANSAC.md", ransac_orig, ransac_orig + "\n### Batch C\nKonfliktni navrh RANSAC.\n")
+        diff_d = _stage("02_Koncepty/Homografie.md", hom_orig, "# Broken Homografie without YAML frontmatter\n")
+
+        with self.assertRaises(ValueError):
+            ctx.vault.approve_diffs_batch([])
+
+        with self.assertRaises(KeyError):
+            ctx.vault.approve_diffs_batch([99999])
+
+        with self.assertRaises(ValueError):
+            ctx.vault.approve_diffs_batch([diff_a["id"], diff_c["id"]])
+        self.assertEqual(ctx.db.get_diff(diff_a["id"])["status"], "pending")  # type: ignore[index]
+        self.assertEqual(ctx.db.get_diff(diff_c["id"])["status"], "pending")  # type: ignore[index]
+        self.assertEqual(ransac_path.read_text(encoding="utf-8"), ransac_orig)
+        self.assertEqual(hom_path.read_text(encoding="utf-8"), hom_orig)
+
+        with self.assertRaises(ValueError):
+            ctx.vault.approve_diffs_batch([diff_a["id"], diff_d["id"]])
+        self.assertEqual(ransac_path.read_text(encoding="utf-8"), ransac_orig)
+        self.assertEqual(hom_path.read_text(encoding="utf-8"), hom_orig)
+        self.assertEqual(ctx.db.get_diff(diff_a["id"])["status"], "pending")  # type: ignore[index]
+        self.assertEqual(ctx.db.get_diff(diff_d["id"])["status"], "pending")  # type: ignore[index]
+
+        before_count = int(
+            subprocess.run(
+                ["git", "-C", str(self.vault_dir), "rev-list", "--count", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        )
+
+        res = ctx.vault.approve_diffs_batch([diff_a["id"], diff_b["id"], diff_a["id"]])
+        self.assertEqual(res["count"], 2)
+        self.assertEqual(res["ids"], [diff_a["id"], diff_b["id"]])
+        self.assertEqual(ctx.db.get_diff(diff_a["id"])["status"], "approved")  # type: ignore[index]
+        self.assertEqual(ctx.db.get_diff(diff_b["id"])["status"], "approved")  # type: ignore[index]
+        self.assertIn("Validni doplneni RANSAC.", ransac_path.read_text(encoding="utf-8"))
+        self.assertIn("Validni doplneni Homografie.", hom_path.read_text(encoding="utf-8"))
+
+        after_count = int(
+            subprocess.run(
+                ["git", "-C", str(self.vault_dir), "rev-list", "--count", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        )
+        self.assertEqual(after_count, before_count + 1)
+
+        last_subject = subprocess.run(
+            ["git", "-C", str(self.vault_dir), "log", "-1", "--pretty=%s"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertIn("approve 2 study hub diffs", last_subject)
+
+        git_status = subprocess.run(
+            ["git", "-C", str(self.vault_dir), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(git_status, "")
+
+        with self.assertRaises(ValueError):
+            ctx.vault.approve_diffs_batch([diff_a["id"]])
 
     def test_chat_distill_submission(self) -> None:
         ctx = create_context(vault_dir=self.vault_dir, data_dir=self.data_dir, work_dir=self.work_dir)
@@ -453,6 +560,65 @@ class StudyHubApiTests(unittest.TestCase):
             r_anki = client.get("/api/anki/export/POVa")
             self.assertEqual(r_anki.status_code, 200)
             self.assertEqual(r_anki.headers.get("X-Anki-Card-Count"), "2")
+
+    def test_batch_approve_http_and_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            v_dir = base / "vault"
+            _init_test_vault(v_dir)
+            hom_path = _add_homografie_note(v_dir)
+            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
+            ctx.vault.ensure_git_ready()
+
+            ransac_path = v_dir / "02_Koncepty" / "RANSAC.md"
+            ransac_orig = ransac_path.read_text(encoding="utf-8")
+            hom_orig = hom_path.read_text(encoding="utf-8")
+            ransac_prop = ransac_orig + "\n### API Batch 1\nDoplneni RANSAC.\n"
+            hom_prop = hom_orig + "\n### API Batch 2\nDoplneni Homografie.\n"
+
+            d1 = ctx.db.create_diff(
+                job_id=None,
+                file_path="02_Koncepty/RANSAC.md",
+                original_content=ransac_orig,
+                proposed_content=ransac_prop,
+                unified_diff=compute_unified_diff("02_Koncepty/RANSAC.md", ransac_orig, ransac_prop),
+            )
+            d2 = ctx.db.create_diff(
+                job_id=None,
+                file_path="02_Koncepty/Homografie.md",
+                original_content=hom_orig,
+                proposed_content=hom_prop,
+                unified_diff=compute_unified_diff("02_Koncepty/Homografie.md", hom_orig, hom_prop),
+            )
+
+            app = create_app(ctx)
+            client = TestClient(app)
+
+            r_ui = client.get("/")
+            self.assertEqual(r_ui.status_code, 200)
+            self.assertIn('id="select-all-diffs"', r_ui.text)
+            self.assertIn('id="batch-approve-btn"', r_ui.text)
+            self.assertIn('class="diff-select-cb"', r_ui.text)
+            self.assertIn("approveSelectedDiffs", r_ui.text)
+
+            r_empty = client.post("/api/diffs/approve-batch", json={"diff_ids": []})
+            self.assertEqual(r_empty.status_code, 400)
+
+            r_missing = client.post("/api/diffs/approve-batch", json={"diff_ids": [99999]})
+            self.assertEqual(r_missing.status_code, 404)
+
+            r_ok = client.post("/api/diffs/approve-batch", json={"diff_ids": [d1["id"], d2["id"]]})
+            self.assertEqual(r_ok.status_code, 200)
+            body = r_ok.json()
+            self.assertEqual(body["count"], 2)
+            self.assertEqual(body["ids"], [d1["id"], d2["id"]])
+
+            r_health = client.get("/api/health")
+            self.assertEqual(r_health.status_code, 200)
+            self.assertEqual(r_health.json()["pending_diffs"], 0)
+
+            r_repeat = client.post("/api/diffs/approve-batch", json={"diff_ids": [d1["id"]]})
+            self.assertEqual(r_repeat.status_code, 400)
 
 
 if __name__ == "__main__":

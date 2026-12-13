@@ -150,6 +150,9 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     class ManualEditBody(BaseModel):
         content: str
 
+    class BatchApproveBody(BaseModel):
+        diff_ids: list[int]
+
     class SettingsBody(BaseModel):
         agy_drain_window: str | None = None
         default_provider: str | None = None
@@ -195,6 +198,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         except Exception:
             anki_subjects = {}
         calc_scripts = hub.vault.list_calc_scripts() if hub.vault_dir.is_dir() else []
+        diffs = hub.db.list_diffs(status=None, limit=50)
         return templates.TemplateResponse(
             request,
             "index.html",
@@ -203,7 +207,8 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
                 "settings": settings,
                 "in_drain_window": is_within_drain_window(settings.get("agy_drain_window", "22:00-07:00")),
                 "jobs": hub.db.list_jobs(limit=50),
-                "diffs": hub.db.list_diffs(status=None, limit=50),
+                "diffs": diffs,
+                "approvable_count": sum(1 for d in diffs if d["status"] in {"pending", "reworking"}),
                 "pending_count": len(hub.db.list_diffs(status="pending")),
                 "anki_subjects": anki_subjects,
                 "calc_scripts": calc_scripts,
@@ -298,6 +303,15 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     @app.get("/api/diffs")
     async def list_diffs(status: str | None = None, limit: int = 50):
         return {"diffs": hub.db.list_diffs(status=status, limit=limit)}
+
+    @app.post("/api/diffs/approve-batch")
+    async def approve_diffs_batch(body: BatchApproveBody):
+        try:
+            return hub.vault.approve_diffs_batch(body.diff_ids)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/diffs/{diff_id}")
     async def get_diff(diff_id: int):
