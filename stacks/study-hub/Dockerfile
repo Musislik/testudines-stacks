@@ -32,7 +32,8 @@ COPY app /app/app
 COPY tests /app/tests
 COPY README.md /app/README.md
 
-RUN mkdir -p /vault /data /work && chmod 777 /data /work
+RUN groupadd -g 1000 studyhub && useradd -u 1000 -g 1000 -M -d /data/home -s /bin/bash studyhub \
+    && mkdir -p /vault /data /work && chmod 777 /data /work
 
 EXPOSE 3040
 
