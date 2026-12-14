@@ -462,7 +462,7 @@ class SandboxManager:
                     env=test_env,
                     capture_output=True,
                     text=True,
-                    timeout=120,
+                    timeout=240,
                     check=False,
                 )
                 out_tail = (proc_tests.stdout + "\n" + proc_tests.stderr).strip()[-1200:]

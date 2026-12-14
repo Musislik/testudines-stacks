@@ -1847,6 +1847,7 @@ class StudyHubApiTests(unittest.TestCase):
             self.assertEqual(r_rej.json()["status"], "rejected")
             self.assertEqual(r_rej.json()["feedback"], "Not needed")
 
+    @unittest.skipIf(os.environ.get("STUDY_HUB_IN_SANDBOX_GATE") == "1", "Skip nested sandbox recursion")
     def test_proposal_push_endpoint_and_multiline_rework_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1855,7 +1856,27 @@ class StudyHubApiTests(unittest.TestCase):
             vault_remote = base / "vault-remote.git"
             subprocess.run(["git", "init", "--bare", str(vault_remote)], check=True, capture_output=True)
 
-            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
+            golden_dir = base / "golden-hub"
+            shutil.copytree(
+                STACK_DIR / "app",
+                golden_dir / "app",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+            (golden_dir / "tests").mkdir(parents=True, exist_ok=True)
+            (golden_dir / "tests" / "test_fast_gate.py").write_text(
+                "import unittest\n"
+                "class FastGateTest(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+
+            ctx = create_context(
+                vault_dir=v_dir,
+                data_dir=base / "data",
+                work_dir=base / "work",
+                golden_root=golden_dir,
+            )
             ctx.vault.ensure_git_ready()
             subprocess.run(["git", "remote", "add", "forgejo", str(base / "missing.git")], cwd=v_dir, check=True)
 
