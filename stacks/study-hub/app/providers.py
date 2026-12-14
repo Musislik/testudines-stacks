@@ -63,6 +63,15 @@ QUOTA_OR_AUTH_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Never expose Study Hub's privileged Git/SSH credentials or live repo pointers to headless agents.
+_AGENT_STRIP_ENV_VARS = (
+    "GIT_SSH_COMMAND",
+    "STUDY_HUB_GIT_SSH_KEY",
+    "STUDY_HUB_GIT_KNOWN_HOSTS",
+    "STUDY_HUB_GIT_REPO_DIR",
+    "STUDY_HUB_FORGEJO_REMOTE",
+)
+
 
 def parse_agy_usage(raw_text: str | None = None) -> dict[str, Any]:
     """Parse `agy usage` TSV output into structured Gemini and Claude quota pools."""
@@ -347,7 +356,9 @@ def build_sandbox_instructions(sb_ctx: "SandboxContext") -> str:
         "   - `PYTHONPATH=study-hub STUDY_VAULT_DIR=$PWD/vault pytest study-hub/tests -q` (or `python3 -m unittest discover -s study-hub/tests`)",
         "   - `python3 vault/scripts/validate_notes.py --root vault --verify-calc`",
         "8. Write `PROPOSAL.json` in the sandbox root (`./PROPOSAL.json`) with UTF-8 JSON:",
-        '   `{"title": "Strucny cesky nazev vylepseni", "rationale": "2-4 vety cesky: jaky konkretni problem to resi, co se zmenilo a jak to bylo otestovano."}`',
+        '   `{"title": "Strucny cesky nazev vylepseni", "rationale": "2-4 vety cesky: jaky konkretni problem to resi, co se zmenilo a jak to bylo otestovano.", "commit_message": "feat(scope): imperative ASCII Conventional Commit summary\\n\\nOptional short English body explaining why."}`',
+        "   - `commit_message` MUST be ASCII-safe English in Conventional Commits format (`feat|fix|refactor|docs|test|chore|perf|ci|build`, header <= 72 chars).",
+        "9. NEVER run `git commit`, `git checkout`, or `git push` yourself — Study Hub creates the `agent/proposal-<id>` branch, commits with your Conventional Commit message, and pushes to Forgejo automatically after all 5 gates pass.",
     ]
 
     if history_lines:
@@ -361,7 +372,7 @@ def build_sandbox_instructions(sb_ctx: "SandboxContext") -> str:
                 f"\nREWORK MODE FOR PROPOSAL #{rp['id']}: {rp['title']}",
                 f"Previous rationale: {rp.get('rationale', '')}",
                 f"User rework instructions (MUST address strictly):\n{sb_ctx.job['prompt']}",
-                "The sandbox is already pre-seeded with the previous proposed files. Refine them, run all tests, and update `./PROPOSAL.json`.",
+                "The sandbox is already pre-seeded with the previous proposed files. Refine them, run all tests, and update `./PROPOSAL.json` (including a Conventional Commit `commit_message` such as `fix(scope): address review feedback ...`).",
             ]
         )
     else:
@@ -528,17 +539,20 @@ class AgyCliProvider:
         if chosen_model:
             cmd.extend(["--model", chosen_model])
 
+        env = os.environ.copy()
+        for var in _AGENT_STRIP_ENV_VARS:
+            env.pop(var, None)
+        if env_overrides:
+            env.update(env_overrides)
+
         popen_kwargs: dict[str, Any] = {
             "cwd": str(cwd),
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "text": True,
             "bufsize": 1,
+            "env": env,
         }
-        if env_overrides:
-            env = os.environ.copy()
-            env.update(env_overrides)
-            popen_kwargs["env"] = env
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
         collected_text: list[str] = []
@@ -700,6 +714,7 @@ class _JsonApiProviderBase:
         schema = (
             "Respond ONLY with valid JSON matching:\n"
             '{"title": "Czech title", "rationale": "Czech rationale", '
+            '"commit_message": "feat(scope): imperative ASCII Conventional Commit summary", '
             '"vault_files": [{"path": "98_Sablony/...", "content": "full file"}], '
             '"hub_files": [{"path": "app/...", "content": "full file"}]}'
         )
@@ -730,6 +745,7 @@ class _JsonApiProviderBase:
         return {
             "title": str(payload.get("title") or "").strip(),
             "rationale": str(payload.get("rationale") or "").strip(),
+            "commit_message": str(payload.get("commit_message") or "").strip(),
         }
 
 

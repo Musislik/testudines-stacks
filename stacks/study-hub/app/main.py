@@ -207,6 +207,10 @@ def create_context(
     work_dir: Path | str | None = None,
     home_dir: Path | str | None = None,
     golden_root: Path | str | None = None,
+    hub_repo_dir: Path | str | None = None,
+    forgejo_remote: str | None = None,
+    ssh_key_path: Path | str | None = None,
+    known_hosts_path: Path | str | None = None,
     providers_override: dict[str, Any] | None = None,
     usage_fetcher: Callable[[], dict[str, Any]] | None = None,
 ) -> StudyHubContext:
@@ -230,7 +234,17 @@ def create_context(
         default_drain_window=drain_window,
     )
     vault = VaultManager(v_dir, w_dir, db)
-    sandbox = SandboxManager(db=db, vault=vault, data_dir=d_dir, work_dir=w_dir, golden_root=g_root)
+    sandbox = SandboxManager(
+        db=db,
+        vault=vault,
+        data_dir=d_dir,
+        work_dir=w_dir,
+        golden_root=g_root,
+        hub_repo_dir=hub_repo_dir,
+        forgejo_remote=forgejo_remote,
+        ssh_key_path=ssh_key_path,
+        known_hosts_path=known_hosts_path,
+    )
     worker = StudyWorker(
         db=db,
         vault=vault,
@@ -261,6 +275,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
 
     @asynccontextmanager
     async def lifespan(_app: Any):
+        await asyncio.to_thread(hub.sandbox.finalize_pending_hub_merges)
         task = asyncio.create_task(hub.worker.run_forever(poll_seconds=10.0))
         try:
             yield
@@ -610,6 +625,15 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     async def revert_proposal(proposal_id: int):
         try:
             return hub.sandbox.revert_proposal(proposal_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/proposals/{proposal_id}/push")
+    async def push_proposal(proposal_id: int):
+        try:
+            return hub.sandbox.retry_proposal_push(proposal_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

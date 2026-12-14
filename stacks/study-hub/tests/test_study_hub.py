@@ -1321,6 +1321,303 @@ class StudyHubTests(unittest.TestCase):
         self.assertNotEqual(compute_app_fingerprint(golden_dir / "app"), fp_before)
         self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[2], "detached_stale_fingerprint")
 
+    @unittest.skipIf(os.environ.get("STUDY_HUB_IN_SANDBOX_GATE") == "1", "Skip nested sandbox recursion")
+    def test_standard_git_branch_workflow_rework_merge_watchdog_and_dirty_guard(self) -> None:
+        base_tmp = Path(self._tmp.name)
+        golden_dir = base_tmp / "golden-hub"
+        shutil.copytree(
+            STACK_DIR / "app",
+            golden_dir / "app",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        (golden_dir / "tests").mkdir(parents=True, exist_ok=True)
+        (golden_dir / "tests" / "test_fast_gate.py").write_text(
+            "import unittest\n"
+            "class FastGateTest(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        (golden_dir / "README.md").write_text("# Study Hub Base\n", encoding="utf-8")
+        (self.vault_dir / "98_Sablony").mkdir(parents=True, exist_ok=True)
+        (self.vault_dir / "98_Sablony" / "Koncept.md").write_text("# Sablona\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-b", "main", str(self.vault_dir)], check=True, capture_output=True)
+        subprocess.run(["git", "add", "-A"], cwd=self.vault_dir, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "chore: add template"],
+            cwd=self.vault_dir,
+            check=True,
+            capture_output=True,
+        )
+
+        # Bare remotes simulating Forgejo for both vault and hub_repo.
+        vault_remote = base_tmp / "vault-remote.git"
+        hub_remote = base_tmp / "hub-remote.git"
+        subprocess.run(["git", "init", "--bare", str(vault_remote)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "--bare", str(hub_remote)], check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "forgejo", str(vault_remote)], cwd=self.vault_dir, check=True)
+        subprocess.run(["git", "push", "forgejo", "main"], cwd=self.vault_dir, check=True, capture_output=True)
+
+        # Standalone testudines-stacks clone for Study Hub repo.
+        hub_repo = base_tmp / "testudines-stacks"
+        subprocess.run(["git", "init", "-b", "master", str(hub_repo)], check=True, capture_output=True)
+        shutil.copytree(golden_dir, hub_repo / "stacks" / "study-hub")
+        subprocess.run(["git", "add", "-A"], cwd=hub_repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "chore: init stacks"],
+            cwd=hub_repo,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "remote", "add", "forgejo", str(hub_remote)], cwd=hub_repo, check=True)
+        subprocess.run(["git", "push", "forgejo", "master"], cwd=hub_repo, check=True, capture_output=True)
+
+        # Simulate live Obsidian/Syncthing dirty/untracked non-target files in /vault.
+        (self.vault_dir / ".obsidian").mkdir(parents=True, exist_ok=True)
+        (self.vault_dir / ".obsidian" / "appearance.json").write_text('{"theme":"obsidian"}\n', encoding="utf-8")
+        subprocess.run(["git", "add", ".obsidian/appearance.json"], cwd=self.vault_dir, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "chore: track obsidian"],
+            cwd=self.vault_dir,
+            check=True,
+            capture_output=True,
+        )
+        (self.vault_dir / ".obsidian" / "appearance.json").write_text('{"theme":"moonstone"}\n', encoding="utf-8")
+        (self.vault_dir / ".stfolder").mkdir(exist_ok=True)
+        (self.vault_dir / ".stfolder" / "marker").write_text("syncthing", encoding="utf-8")
+
+        captured_prompts: list[str] = []
+        step = {"name": "v1"}
+
+        def sb_handler(sb_ctx: SandboxContext) -> dict[str, str]:
+            captured_prompts.append(sb_ctx.job["prompt"])
+            tpl = sb_ctx.vault_sandbox_dir / "98_Sablony" / "Koncept.md"
+            readme = sb_ctx.hub_sandbox_dir / "README.md"
+            if step["name"] == "v1":
+                tpl.write_text("# Sablona\n\n## 1. Jadro\n", encoding="utf-8")
+                readme.write_text("# Study Hub Base\n\n## Features\n", encoding="utf-8")
+                (sb_ctx.sandbox_dir / "PROPOSAL.json").write_text(
+                    '{"title": "Vylepseni sablony", "rationale": "Pridan zaklad.", '
+                    '"commit_message": "feat(system): add template core and docs\\n\\nInclude base sections."}',
+                    encoding="utf-8",
+                )
+            elif step["name"] == "v2":
+                tpl.write_text("# Sablona\n\n## 1. Jadro\n## 2. Gemini review\n", encoding="utf-8")
+                readme.write_text("# Study Hub Base\n\n## Features\n- Reworked\n", encoding="utf-8")
+                (sb_ctx.sandbox_dir / "PROPOSAL.json").write_text(
+                    '{"title": "Vylepseni sablony v2", "rationale": "Zapracovano review.", '
+                    '"commit_message": "fix(system): address multiline review feedback"}',
+                    encoding="utf-8",
+                )
+            elif step["name"] == "hub_only":
+                readme.write_text("# Study Hub Base\n\n## Watchdog Test\n", encoding="utf-8")
+                (sb_ctx.sandbox_dir / "PROPOSAL.json").write_text(
+                    '{"title": "Watchdog hub zmena", "rationale": "Test odlozeneho merge.", '
+                    '"commit_message": "feat(hub): add watchdog test section"}',
+                    encoding="utf-8",
+                )
+            return {}
+
+        ctx = create_context(
+            vault_dir=self.vault_dir,
+            data_dir=self.data_dir,
+            work_dir=self.work_dir,
+            golden_root=golden_dir,
+            hub_repo_dir=hub_repo,
+            forgejo_remote="forgejo",
+            providers_override={"agy": _MockProvider(sandbox_handler=sb_handler)},
+        )
+
+        # 1. Initial proposal commits branch `agent/proposal-<id>` in isolated worktree and pushes to bare remote.
+        j1 = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
+        ctx.worker.run_job(j1["id"])
+        prop = ctx.db.list_proposals(status="pending")[0]
+        pid = prop["id"]
+        branch = f"agent/proposal-{pid}"
+        self.assertEqual(prop["branch_name"], branch)
+        self.assertIn("feat(system): add template core and docs", prop["commit_message"])
+        self.assertEqual(prop["push_status"], "pushed")
+        self.assertEqual(
+            subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=self.vault_dir, text=True, capture_output=True).stdout.strip(),
+            "main",
+        )
+        self.assertEqual(
+            subprocess.run(["git", "rev-parse", "--verify", f"refs/heads/{branch}"], cwd=vault_remote, check=False).returncode,
+            0,
+        )
+        self.assertEqual(
+            subprocess.run(["git", "rev-parse", "--verify", f"refs/heads/{branch}"], cwd=hub_remote, check=False).returncode,
+            0,
+        )
+
+        # 2. Rework with multiline review preserves newlines and adds a 2nd commit onto the branch.
+        step["name"] = "v2"
+        multiline_fb = "Bod 1: pridej sekci Gemini review\n- Bod 2: aktualizuj README"
+        rw = ctx.sandbox.rework_proposal(pid, multiline_fb)
+        ctx.worker.run_job(rw["job"]["id"])
+        self.assertIn(multiline_fb, captured_prompts[-1])
+        cnt_vault = subprocess.run(
+            ["git", "rev-list", "--count", f"main..{branch}"], cwd=self.vault_dir, text=True, capture_output=True, check=True
+        ).stdout.strip()
+        cnt_hub = subprocess.run(
+            ["git", "rev-list", "--count", f"master..{branch}"], cwd=hub_repo, text=True, capture_output=True, check=True
+        ).stdout.strip()
+        self.assertEqual(cnt_vault, "2")
+        self.assertEqual(cnt_hub, "2")
+
+        # 3. Manual edit appends a 3rd commit onto the branch before approval.
+        ctx.sandbox.manual_edit_proposal(
+            pid,
+            [
+                {"repo": "vault", "path": "98_Sablony/Koncept.md", "proposed_content": "# Sablona\n\n## Manual\n"},
+                {"repo": "hub", "path": "README.md", "proposed_content": "# Study Hub Base\n\n## Manual Hub\n"},
+            ],
+            approve_immediately=False,
+        )
+        cnt_vault_after_edit = subprocess.run(
+            ["git", "rev-list", "--count", f"main..{branch}"], cwd=self.vault_dir, text=True, capture_output=True, check=True
+        ).stdout.strip()
+        self.assertEqual(cnt_vault_after_edit, "3")
+
+        # 4. Dirty guard blocks uncommitted edits on proposal target file, while ignoring .obsidian/.stfolder.
+        (self.vault_dir / "98_Sablony" / "Koncept.md").write_text("# Conflict dirty\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ctx.sandbox.approve_proposal(pid)
+        subprocess.run(["git", "checkout", "--", "98_Sablony/Koncept.md"], cwd=self.vault_dir, check=True)
+
+        # 5. Approve performs `git merge --no-ff` (2 parents) in both vault and hub_repo and pushes!
+        approved = ctx.sandbox.approve_proposal(pid)
+        self.assertEqual(approved["status"], "approved")
+        self.assertEqual(approved["push_status"], "pushed")
+        v_parents = subprocess.run(
+            ["git", "rev-list", "--parents", "-n", "1", approved["applied_commit"]],
+            cwd=self.vault_dir,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip().split()
+        h_parents = subprocess.run(
+            ["git", "rev-list", "--parents", "-n", "1", approved["hub_applied_commit"]],
+            cwd=hub_repo,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip().split()
+        self.assertEqual(len(v_parents), 3)
+        self.assertEqual(len(h_parents), 3)
+        self.assertEqual((self.vault_dir / "98_Sablony" / "Koncept.md").read_text(encoding="utf-8"), "# Sablona\n\n## Manual\n")
+        self.assertEqual((self.vault_dir / ".obsidian" / "appearance.json").read_text(encoding="utf-8"), '{"theme":"moonstone"}\n')
+        self.assertTrue((self.vault_dir / ".stfolder" / "marker").is_file())
+
+        # 6. Revert uses `git revert -m 1` for merge commits cleanly and pushes.
+        reverted = ctx.sandbox.revert_proposal(pid)
+        self.assertEqual(reverted["status"], "reverted")
+        self.assertEqual((self.vault_dir / "98_Sablony" / "Koncept.md").read_text(encoding="utf-8"), "# Sablona\n")
+        self.assertEqual((hub_repo / "stacks" / "study-hub" / "README.md").read_text(encoding="utf-8"), "# Study Hub Base\n")
+
+        # 7. Watchdog safety under STUDY_HUB_SUPERVISED=1: master stays clean on rollback, merges after healthy boot!
+        step["name"] = "hub_only"
+        j_fail = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
+        ctx.worker.run_job(j_fail["id"])
+        prop_fail = ctx.db.list_proposals(status="pending")[0]
+        master_before = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=hub_repo, text=True, capture_output=True, check=True
+        ).stdout.strip()
+        with mock.patch.dict(os.environ, {"STUDY_HUB_SUPERVISED": "1"}), mock.patch.object(
+            ctx.sandbox, "_request_hot_reload", return_value=True
+        ):
+            app_fail = ctx.sandbox.approve_proposal(prop_fail["id"])
+        self.assertEqual(app_fail["pending_hub_merge"], 1)
+        self.assertEqual(
+            subprocess.run(["git", "rev-parse", "HEAD"], cwd=hub_repo, text=True, capture_output=True, check=True).stdout.strip(),
+            master_before,
+        )
+        detach_active_overlay(self.data_dir)
+        mark_proposal_rolled_back(self.data_dir / "study_hub.db", prop_fail["id"], "Watchdog rollback")
+        ctx.sandbox.finalize_pending_hub_merges()
+        self.assertEqual(
+            subprocess.run(["git", "rev-parse", "HEAD"], cwd=hub_repo, text=True, capture_output=True, check=True).stdout.strip(),
+            master_before,
+        )
+        self.assertEqual(ctx.db.get_proposal(prop_fail["id"])["pending_hub_merge"], 0)  # type: ignore[index]
+
+        # Healthy Bank B boot completes merge --no-ff and push!
+        j_ok2 = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
+        ctx.worker.run_job(j_ok2["id"])
+        prop_ok2 = ctx.db.list_proposals(status="pending")[0]
+        with mock.patch.dict(os.environ, {"STUDY_HUB_SUPERVISED": "1"}), mock.patch.object(
+            ctx.sandbox, "_request_hot_reload", return_value=True
+        ):
+            app_ok2 = ctx.sandbox.approve_proposal(prop_ok2["id"])
+        self.assertEqual(app_ok2["pending_hub_merge"], 1)
+        ctx.sandbox.finalize_pending_hub_merges()
+        done_ok2 = ctx.db.get_proposal(prop_ok2["id"])
+        assert done_ok2 is not None
+        self.assertEqual(done_ok2["pending_hub_merge"], 0)
+        self.assertTrue(done_ok2["hub_applied_commit"])
+        self.assertEqual(done_ok2["push_status"], "pushed")
+        self.assertIn("## Watchdog Test", (hub_repo / "stacks" / "study-hub" / "README.md").read_text(encoding="utf-8"))
+
+        # 8. Best-effort push failure & retry_proposal_push recovery.
+        subprocess.run(
+            ["git", "remote", "set-url", "forgejo", str(base_tmp / "missing-remote.git")],
+            cwd=self.vault_dir,
+            check=True,
+        )
+        prop_offline = ctx.db.create_proposal(
+            job_id=None,
+            scope="study-vault",
+            title="Offline Forgejo Push Test",
+            rationale="Verify best-effort push",
+            files=[
+                {
+                    "repo": "vault",
+                    "path": "98_Sablony/Offline.md",
+                    "original_sha256": "",
+                    "original_content": "",
+                    "proposed_content": "# Offline\n",
+                }
+            ],
+            unified_diff="--- /dev/null\n+++ b/study-vault/98_Sablony/Offline.md\n+# Offline\n",
+        )
+        app_off = ctx.sandbox.approve_proposal(prop_offline["id"])
+        self.assertEqual(app_off["status"], "approved")
+        self.assertTrue(app_off["push_status"].startswith("push_failed:"))
+        subprocess.run(["git", "remote", "set-url", "forgejo", str(vault_remote)], cwd=self.vault_dir, check=True)
+        retried = ctx.sandbox.retry_proposal_push(prop_offline["id"])
+        self.assertEqual(retried["push_status"], "pushed")
+
+    def test_agy_cli_strips_git_ssh_secrets_from_subprocess_env(self) -> None:
+        provider = AgyCliProvider()
+        captured_env: dict[str, str] = {}
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdout = iter(
+                    ['{"event":"result","result":{"status":"SUCCESS","response":"ok"}}\n']
+                )
+
+            def wait(self) -> int:
+                return 0
+
+        def fake_popen(cmd, **kwargs):  # type: ignore[no-untyped-def]
+            captured_env.update(kwargs.get("env") or {})
+            return _FakeProc()
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GIT_SSH_COMMAND": "ssh -i /secret",
+                "STUDY_HUB_GIT_SSH_KEY": "/data/ssh/id_ed25519_agent",
+                "STUDY_HUB_GIT_REPO_DIR": "/data/repos/testudines-stacks",
+            },
+        ), mock.patch("subprocess.Popen", side_effect=fake_popen):
+            out = provider._exec_agy("agy", "test prompt", Path(self._tmp.name), "", lambda _m: None)
+        self.assertEqual(out, "ok")
+        self.assertNotIn("GIT_SSH_COMMAND", captured_env)
+        self.assertNotIn("STUDY_HUB_GIT_SSH_KEY", captured_env)
+        self.assertNotIn("STUDY_HUB_GIT_REPO_DIR", captured_env)
+
 
 try:
     from fastapi.testclient import TestClient  # type: ignore
@@ -1549,6 +1846,56 @@ class StudyHubApiTests(unittest.TestCase):
             self.assertEqual(r_rej.status_code, 200)
             self.assertEqual(r_rej.json()["status"], "rejected")
             self.assertEqual(r_rej.json()["feedback"], "Not needed")
+
+    def test_proposal_push_endpoint_and_multiline_rework_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            v_dir = base / "vault"
+            _init_test_vault(v_dir)
+            vault_remote = base / "vault-remote.git"
+            subprocess.run(["git", "init", "--bare", str(vault_remote)], check=True, capture_output=True)
+
+            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
+            ctx.vault.ensure_git_ready()
+            subprocess.run(["git", "remote", "add", "forgejo", str(base / "missing.git")], cwd=v_dir, check=True)
+
+            prop = ctx.db.create_proposal(
+                job_id=None,
+                scope="study-vault",
+                title="UI Rework & Push Test",
+                rationale="Check textarea and push button",
+                files=[
+                    {
+                        "repo": "vault",
+                        "path": "98_Sablony/UI.md",
+                        "original_sha256": "",
+                        "original_content": "",
+                        "proposed_content": "# UI\n",
+                    }
+                ],
+                unified_diff="--- /dev/null\n+++ b/study-vault/98_Sablony/UI.md\n+# UI\n",
+            )
+            app = create_app(ctx)
+            client = TestClient(app)
+
+            r_ui_pending = client.get("/")
+            self.assertEqual(r_ui_pending.status_code, 200)
+            self.assertIn(f'<textarea id="prop-rework-input-{prop["id"]}"', r_ui_pending.text)
+
+            ctx.sandbox.approve_proposal(prop["id"])
+
+            r_ui = client.get("/")
+            self.assertEqual(r_ui.status_code, 200)
+            self.assertIn("Znovu pushnout na Forgejo", r_ui.text)
+            self.assertIn(f"agent/proposal-{prop['id']}", r_ui.text)
+
+            r_404 = client.post("/api/proposals/99999/push")
+            self.assertEqual(r_404.status_code, 404)
+
+            subprocess.run(["git", "remote", "set-url", "forgejo", str(vault_remote)], cwd=v_dir, check=True)
+            r_push = client.post(f"/api/proposals/{prop['id']}/push")
+            self.assertEqual(r_push.status_code, 200)
+            self.assertEqual(r_push.json()["push_status"], "pushed")
 
 
 if __name__ == "__main__":

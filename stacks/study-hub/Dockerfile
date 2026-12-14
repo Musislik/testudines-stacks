@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         git \
         libsecret-1-0 \
+        openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 # Attempt official Antigravity CLI (agy) installation for headless personal quota usage.

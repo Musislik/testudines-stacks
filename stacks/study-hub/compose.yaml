@@ -40,3 +40,16 @@ services:
       - ANTHROPIC_API_KEY=${STUDY_HUB_ANTHROPIC_API_KEY:-}
       - DEFAULT_PROVIDER=${STUDY_HUB_DEFAULT_PROVIDER:-agy}
       - AGY_DRAIN_WINDOW=${STUDY_HUB_DRAIN_WINDOW:-22:00-07:00}
+      - STUDY_HUB_GIT_REPO_DIR=${STUDY_HUB_GIT_REPO_DIR:-/data/repos/testudines-stacks}
+      - STUDY_HUB_FORGEJO_REMOTE=${STUDY_HUB_FORGEJO_REMOTE:-forgejo}
+      - STUDY_HUB_GIT_SSH_KEY=${STUDY_HUB_GIT_SSH_KEY:-/data/ssh/id_ed25519_agent}
+      - STUDY_HUB_GIT_KNOWN_HOSTS=${STUDY_HUB_GIT_KNOWN_HOSTS:-/data/ssh/known_hosts}
+      - STUDY_HUB_GIT_AUTHOR_NAME=${STUDY_HUB_GIT_AUTHOR_NAME:-study-hub-agent}
+      - STUDY_HUB_GIT_AUTHOR_EMAIL=${STUDY_HUB_GIT_AUTHOR_EMAIL:-study-hub-agent@testudines.local}
+    networks:
+      - default
+      - forgejo-net
+
+networks:
+  forgejo-net:
+    external: true

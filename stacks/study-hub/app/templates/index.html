@@ -383,7 +383,17 @@
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
           <div>
             <strong>#{{ prop.id }} [{{ prop.scope }}] — {{ prop.title }}</strong>
-            <div class="muted">{{ prop.created_at }} {% if prop.overlay_release_id %}| release: {{ prop.overlay_release_id }}{% endif %} {% if prop.applied_commit %}| commit: {{ prop.applied_commit[:8] }}{% endif %}</div>
+            <div class="muted">
+              {{ prop.created_at }}
+              {% if prop.branch_name %}| větev: <code>{{ prop.branch_name }}</code>{% endif %}
+              {% if prop.overlay_release_id %}| release: {{ prop.overlay_release_id }}{% endif %}
+              {% if prop.applied_commit %}| vault: <code>{{ prop.applied_commit[:8] }}</code>{% endif %}
+              {% if prop.hub_applied_commit %}| hub: <code>{{ prop.hub_applied_commit[:8] }}</code>{% endif %}
+              {% if prop.push_status %}| Forgejo: <strong>{{ prop.push_status }}</strong>{% endif %}
+            </div>
+            {% if prop.commit_message %}
+            <div class="muted" style="margin-top:4px;">Commit: <code>{{ prop.commit_message.splitlines()[0] }}</code></div>
+            {% endif %}
           </div>
           <span class="status-badge status-{{ prop.status }}">{{ prop.status }}</span>
         </div>
@@ -413,6 +423,10 @@
           <button type="button" class="btn btn-red" onclick="toggleBox('prop-reject-box-{{ prop.id }}')">Zamítnout</button>
           {% endif %}
           <a class="btn btn-ghost" href="/api/proposals/{{ prop.id }}/patch">Stáhnout Git .patch</a>
+          {% set ps = prop.push_status or '' %}
+          {% if prop.branch_name and (ps.startswith('push_failed') or ps in ['local_only', 'hub_repo_out_of_sync']) %}
+          <button type="button" class="btn btn-primary" onclick="retryProposalPush({{ prop.id }})">Znovu pushnout na Forgejo</button>
+          {% endif %}
           {% if prop.status == 'approved' %}
           <button type="button" class="btn btn-red" onclick="revertProposal({{ prop.id }})">Vrátit zpět (Revert)</button>
           {% endif %}
@@ -421,7 +435,7 @@
         {% if prop.status in ['pending', 'reworking'] %}
         <div id="prop-rework-box-{{ prop.id }}" class="hidden" style="margin-top:10px;">
           <label for="prop-rework-input-{{ prop.id }}">Pokyn pro přepracování v sandboxu:</label>
-          <input id="prop-rework-input-{{ prop.id }}" type="text" placeholder="Např. Zachovej zpětnou kompatibilitu API a přidej test pro prázdný vstup" />
+          <textarea id="prop-rework-input-{{ prop.id }}" rows="5" placeholder="Vlož připomínky nebo víceřádkové review (např. z Gemini)..."></textarea>
           <div class="btn-row">
             <button type="button" class="btn btn-amber" onclick="submitProposalRework({{ prop.id }})">Odeslat do sandboxu</button>
           </div>
@@ -1034,6 +1048,15 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return showFlash("Revert selhal: " + (data.detail || res.statusText));
       showFlash("Návrh #" + id + " byl vrácen zpět.");
+      setTimeout(() => location.reload(), 1100);
+    }
+
+    async function retryProposalPush(id) {
+      showFlash("Odesílám větev návrhu #" + id + " na Forgejo...");
+      const res = await fetch("/api/proposals/" + id + "/push", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return showFlash("Push selhal: " + (data.detail || res.statusText));
+      showFlash("Forgejo stav návrhu #" + id + ": " + (data.push_status || "ok"));
       setTimeout(() => location.reload(), 1100);
     }
 

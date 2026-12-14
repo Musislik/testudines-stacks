@@ -142,7 +142,12 @@ class StudyDatabase:
                     status TEXT NOT NULL DEFAULT 'pending',
                     applied_commit TEXT NOT NULL DEFAULT '',
                     overlay_release_id TEXT NOT NULL DEFAULT '',
-                    patch_path TEXT NOT NULL DEFAULT ''
+                    patch_path TEXT NOT NULL DEFAULT '',
+                    branch_name TEXT NOT NULL DEFAULT '',
+                    commit_message TEXT NOT NULL DEFAULT '',
+                    push_status TEXT NOT NULL DEFAULT '',
+                    hub_applied_commit TEXT NOT NULL DEFAULT '',
+                    pending_hub_merge INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_proposals_status_created
@@ -160,6 +165,17 @@ class StudyDatabase:
                 conn.execute("ALTER TABLE jobs ADD COLUMN attachment_paths_json TEXT NOT NULL DEFAULT '[]'")
             if "quota_snapshot_json" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN quota_snapshot_json TEXT NOT NULL DEFAULT '{}'")
+
+            prop_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(system_proposals)").fetchall()}
+            for col_name, ddl in (
+                ("branch_name", "TEXT NOT NULL DEFAULT ''"),
+                ("commit_message", "TEXT NOT NULL DEFAULT ''"),
+                ("push_status", "TEXT NOT NULL DEFAULT ''"),
+                ("hub_applied_commit", "TEXT NOT NULL DEFAULT ''"),
+                ("pending_hub_merge", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in prop_cols:
+                    conn.execute(f"ALTER TABLE system_proposals ADD COLUMN {col_name} {ddl}")
 
             defaults = {
                 "default_provider": self.default_provider,
@@ -562,6 +578,11 @@ class StudyDatabase:
         unified_diff: str,
         test_output: str = "",
         status: str = "pending",
+        branch_name: str = "",
+        commit_message: str = "",
+        push_status: str = "",
+        hub_applied_commit: str = "",
+        pending_hub_merge: int | bool = 0,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self._connect() as conn:
@@ -569,9 +590,10 @@ class StudyDatabase:
                 """
                 INSERT INTO system_proposals(
                     job_id, created_at, updated_at, scope, title, rationale,
-                    files_json, unified_diff, test_output, status
+                    files_json, unified_diff, test_output, status,
+                    branch_name, commit_message, push_status, hub_applied_commit, pending_hub_merge
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -584,6 +606,11 @@ class StudyDatabase:
                     unified_diff,
                     test_output,
                     status,
+                    branch_name.strip(),
+                    commit_message.strip(),
+                    push_status.strip(),
+                    hub_applied_commit.strip(),
+                    int(bool(pending_hub_merge)),
                 ),
             )
             prop_id = int(cur.lastrowid)
@@ -625,6 +652,11 @@ class StudyDatabase:
         applied_commit: str | None = None,
         overlay_release_id: str | None = None,
         patch_path: str | None = None,
+        branch_name: str | None = None,
+        commit_message: str | None = None,
+        push_status: str | None = None,
+        hub_applied_commit: str | None = None,
+        pending_hub_merge: int | bool | None = None,
     ) -> dict[str, Any] | None:
         fields: list[str] = ["updated_at = ?"]
         params: list[Any] = [utc_now_iso()]
@@ -664,6 +696,21 @@ class StudyDatabase:
         if patch_path is not None:
             fields.append("patch_path = ?")
             params.append(patch_path)
+        if branch_name is not None:
+            fields.append("branch_name = ?")
+            params.append(branch_name)
+        if commit_message is not None:
+            fields.append("commit_message = ?")
+            params.append(commit_message)
+        if push_status is not None:
+            fields.append("push_status = ?")
+            params.append(push_status)
+        if hub_applied_commit is not None:
+            fields.append("hub_applied_commit = ?")
+            params.append(hub_applied_commit)
+        if pending_hub_merge is not None:
+            fields.append("pending_hub_merge = ?")
+            params.append(int(bool(pending_hub_merge)))
         params.append(proposal_id)
 
         with self._connect() as conn:

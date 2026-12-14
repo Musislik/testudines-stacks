@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import os
 import random
 import re
 import shutil
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -248,24 +250,44 @@ class VaultManager:
         self.vault_dir = Path(vault_dir)
         self.work_dir = Path(work_dir)
         self.db = db
+        self.git_lock = threading.RLock()
         (self.work_dir / "worktrees").mkdir(parents=True, exist_ok=True)
         (self.work_dir / "uploads").mkdir(parents=True, exist_ok=True)
         (self.work_dir / "tmp").mkdir(parents=True, exist_ok=True)
         (self.work_dir / "exports").mkdir(parents=True, exist_ok=True)
 
-    def _run_git(self, args: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def _run_git(
+        self,
+        args: list[str],
+        cwd: Path | None = None,
+        check: bool = True,
+        env: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         target_cwd = cwd or self.vault_dir
+        author_name = (os.environ.get("STUDY_HUB_GIT_AUTHOR_NAME") or "study-hub").strip() or "study-hub"
+        author_email = (
+            os.environ.get("STUDY_HUB_GIT_AUTHOR_EMAIL") or "study-hub@testudines.local"
+        ).strip() or "study-hub@testudines.local"
         cmd = [
             "git",
             "-c",
             "safe.directory=*",
             "-c",
-            "user.name=study-hub",
+            f"user.name={author_name}",
             "-c",
-            "user.email=study-hub@testudines.local",
+            f"user.email={author_email}",
             *args,
         ]
-        proc = subprocess.run(cmd, cwd=str(target_cwd), capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(target_cwd),
+            env=env,
+            timeout=timeout,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         if check and proc.returncode != 0:
             raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
         return proc
@@ -273,12 +295,13 @@ class VaultManager:
     def ensure_git_ready(self) -> None:
         if not self.vault_dir.exists():
             raise FileNotFoundError(f"Vault directory does not exist: {self.vault_dir}")
-        if not (self.vault_dir / ".git").exists():
-            self._run_git(["init", "-b", "main"])
-        has_head = self._run_git(["rev-parse", "--verify", "HEAD"], check=False).returncode == 0
-        if not has_head:
-            self._run_git(["add", "-A"])
-            self._run_git(["commit", "--allow-empty", "-m", "chore(vault): initialize study vault"])
+        with self.git_lock:
+            if not (self.vault_dir / ".git").exists():
+                self._run_git(["init", "-b", "main"])
+            has_head = self._run_git(["rev-parse", "--verify", "HEAD"], check=False).returncode == 0
+            if not has_head:
+                self._run_git(["add", "-A"])
+                self._run_git(["commit", "--allow-empty", "-m", "chore(vault): initialize study vault"])
 
     def run_validator(self, root: Path | None = None, verify_calc: bool = True) -> tuple[bool, str]:
         target_root = root or self.vault_dir
@@ -313,13 +336,15 @@ class VaultManager:
     @contextmanager
     def isolated_worktree(self, job_id: int | str) -> Iterator[Path]:
         """Create a detached Git worktree inside /work/worktrees/job-<id> (on data-nosync)."""
-        self.ensure_git_ready()
-        wt_path = self.work_dir / "worktrees" / f"job-{job_id}"
-        if wt_path.exists():
-            self._run_git(["worktree", "remove", "--force", str(wt_path)], check=False)
-            shutil.rmtree(wt_path, ignore_errors=True)
-        self._run_git(["worktree", "prune"], check=False)
-        self._run_git(["worktree", "add", "--detach", str(wt_path), "HEAD"])
+        with self.git_lock:
+            self.ensure_git_ready()
+            wt_path = self.work_dir / "worktrees" / f"job-{job_id}"
+            if wt_path.exists():
+                self._run_git(["worktree", "remove", "--force", str(wt_path)], check=False)
+                shutil.rmtree(wt_path, ignore_errors=True)
+            self._run_git(["worktree", "prune"], check=False)
+            self._run_git(["worktree", "add", "--detach", str(wt_path), "HEAD"])
+            status_proc = self._run_git(["status", "--porcelain", "-uall"], check=False)
 
         for std_dir in ("00_Inbox", "01_Zdroje", "02_Koncepty", "03_MOC", "04_Zkouska", "05_Priklady", "99_Prilohy"):
             (wt_path / std_dir).mkdir(parents=True, exist_ok=True)
@@ -330,7 +355,6 @@ class VaultManager:
                     (wt_path / "99_Prilohy" / child.name).mkdir(parents=True, exist_ok=True)
 
         # Overlay any uncommitted local edits/notes (e.g. recently synced via Syncthing) into the worktree.
-        status_proc = self._run_git(["status", "--porcelain", "-uall"], check=False)
         for line in status_proc.stdout.splitlines():
             if len(line) < 4:
                 continue
@@ -346,9 +370,10 @@ class VaultManager:
         try:
             yield wt_path
         finally:
-            self._run_git(["worktree", "remove", "--force", str(wt_path)], check=False)
-            shutil.rmtree(wt_path, ignore_errors=True)
-            self._run_git(["worktree", "prune"], check=False)
+            with self.git_lock:
+                self._run_git(["worktree", "remove", "--force", str(wt_path)], check=False)
+                shutil.rmtree(wt_path, ignore_errors=True)
+                self._run_git(["worktree", "prune"], check=False)
 
     def apply_worktree_outputs(
         self,
@@ -411,24 +436,25 @@ class VaultManager:
 
         committed_files: list[str] = []
         if new_files:
-            for rel in new_files:
-                dst = self.vault_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(wt_path / rel, dst)
-            val_vault_ok, val_vault_out = self.run_validator(root=self.vault_dir, verify_calc=True)
-            if not val_vault_ok:
+            with self.git_lock:
                 for rel in new_files:
-                    target = self.vault_dir / rel
-                    if target.exists():
-                        target.unlink()
-                raise ValueError(f"Vault validation failed after applying new files:\n{val_vault_out}")
+                    dst = self.vault_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(wt_path / rel, dst)
+                val_vault_ok, val_vault_out = self.run_validator(root=self.vault_dir, verify_calc=True)
+                if not val_vault_ok:
+                    for rel in new_files:
+                        target = self.vault_dir / rel
+                        if target.exists():
+                            target.unlink()
+                    raise ValueError(f"Vault validation failed after applying new files:\n{val_vault_out}")
 
-            self._run_git(["add", *new_files])
-            diff_staged = self._run_git(["diff", "--cached", "--name-only"])
-            if diff_staged.stdout.strip():
-                msg = _ascii_commit_message("feat", subject, title)
-                self._run_git(["commit", "-m", msg])
-            committed_files = list(new_files)
+                self._run_git(["add", *new_files])
+                diff_staged = self._run_git(["diff", "--cached", "--name-only"])
+                if diff_staged.stdout.strip():
+                    msg = _ascii_commit_message("feat", subject, title)
+                    self._run_git(["commit", "-m", msg])
+                committed_files = list(new_files)
 
         staged_diffs: list[dict[str, Any]] = []
         for rel in modified_md_files:
@@ -792,33 +818,34 @@ class VaultManager:
         new_content: str,
         commit_msg: str,
     ) -> None:
-        self.ensure_git_ready()
-        rel = diff["file_path"]
-        target = self.vault_dir / rel
-        existed = target.exists()
-        prev_content = target.read_text(encoding="utf-8") if existed else None
-        is_inbox_delete = rel.startswith("00_Inbox/") and new_content == ""
+        with self.git_lock:
+            self.ensure_git_ready()
+            rel = diff["file_path"]
+            target = self.vault_dir / rel
+            existed = target.exists()
+            prev_content = target.read_text(encoding="utf-8") if existed else None
+            is_inbox_delete = rel.startswith("00_Inbox/") and new_content == ""
 
-        if is_inbox_delete:
-            if target.exists():
-                target.unlink()
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(new_content, encoding="utf-8")
-
-        val_ok, val_output = self.run_validator(root=self.vault_dir, verify_calc=True)
-        if not val_ok:
-            if existed and prev_content is not None:
+            if is_inbox_delete:
+                if target.exists():
+                    target.unlink()
+            else:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(prev_content, encoding="utf-8")
-            elif target.exists():
-                target.unlink()
-            raise ValueError(f"Validation failed:\n{val_output}")
+                target.write_text(new_content, encoding="utf-8")
 
-        self._run_git(["add", "-A", "--", rel])
-        staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
-        if staged:
-            self._run_git(["commit", "-m", commit_msg])
+            val_ok, val_output = self.run_validator(root=self.vault_dir, verify_calc=True)
+            if not val_ok:
+                if existed and prev_content is not None:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(prev_content, encoding="utf-8")
+                elif target.exists():
+                    target.unlink()
+                raise ValueError(f"Validation failed:\n{val_output}")
+
+            self._run_git(["add", "-A", "--", rel])
+            staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
+            if staged:
+                self._run_git(["commit", "-m", commit_msg])
 
     def approve_diff(self, diff_id: int) -> dict[str, Any]:
         diff = self.db.get_diff(diff_id)
@@ -859,58 +886,59 @@ class VaultManager:
             seen_paths[rel] = diff_id
             diffs.append(diff)
 
-        self.ensure_git_ready()
+        with self.git_lock:
+            self.ensure_git_ready()
 
-        rel_paths = [d["file_path"] for d in diffs]
-        snapshots: list[tuple[str, bool, str | None]] = []
-        for rel in rel_paths:
-            target = self.vault_dir / rel
-            existed = target.exists()
-            prev_content = target.read_text(encoding="utf-8") if existed else None
-            snapshots.append((rel, existed, prev_content))
-
-        git_staged = False
-        try:
-            for diff in diffs:
-                rel = diff["file_path"]
+            rel_paths = [d["file_path"] for d in diffs]
+            snapshots: list[tuple[str, bool, str | None]] = []
+            for rel in rel_paths:
                 target = self.vault_dir / rel
-                if rel.startswith("00_Inbox/") and diff["proposed_content"] == "":
-                    if target.exists():
+                existed = target.exists()
+                prev_content = target.read_text(encoding="utf-8") if existed else None
+                snapshots.append((rel, existed, prev_content))
+
+            git_staged = False
+            try:
+                for diff in diffs:
+                    rel = diff["file_path"]
+                    target = self.vault_dir / rel
+                    if rel.startswith("00_Inbox/") and diff["proposed_content"] == "":
+                        if target.exists():
+                            target.unlink()
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(diff["proposed_content"], encoding="utf-8")
+
+                val_ok, val_output = self.run_validator(root=self.vault_dir, verify_calc=True)
+                if not val_ok:
+                    raise ValueError(f"Validation failed:\n{val_output}")
+
+                git_staged = True
+                self._run_git(["add", "-A", "--", *rel_paths])
+                staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
+                if staged:
+                    if len(unique_ids) == 1:
+                        commit_msg = f"docs(notes): approve study hub diff #{unique_ids[0]}"
+                    elif len(unique_ids) <= 5:
+                        ids_str = ", ".join(f"#{i}" for i in unique_ids)
+                        commit_msg = f"docs(notes): approve {len(unique_ids)} study hub diffs ({ids_str})"
+                    else:
+                        commit_msg = (
+                            f"docs(notes): approve {len(unique_ids)} study hub diffs "
+                            f"(#{unique_ids[0]}..#{unique_ids[-1]})"
+                        )
+                    self._run_git(["commit", "-m", commit_msg])
+            except Exception:
+                for rel, existed, prev_content in snapshots:
+                    target = self.vault_dir / rel
+                    if existed and prev_content is not None:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(prev_content, encoding="utf-8")
+                    elif target.exists():
                         target.unlink()
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(diff["proposed_content"], encoding="utf-8")
-
-            val_ok, val_output = self.run_validator(root=self.vault_dir, verify_calc=True)
-            if not val_ok:
-                raise ValueError(f"Validation failed:\n{val_output}")
-
-            git_staged = True
-            self._run_git(["add", "-A", "--", *rel_paths])
-            staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
-            if staged:
-                if len(unique_ids) == 1:
-                    commit_msg = f"docs(notes): approve study hub diff #{unique_ids[0]}"
-                elif len(unique_ids) <= 5:
-                    ids_str = ", ".join(f"#{i}" for i in unique_ids)
-                    commit_msg = f"docs(notes): approve {len(unique_ids)} study hub diffs ({ids_str})"
-                else:
-                    commit_msg = (
-                        f"docs(notes): approve {len(unique_ids)} study hub diffs "
-                        f"(#{unique_ids[0]}..#{unique_ids[-1]})"
-                    )
-                self._run_git(["commit", "-m", commit_msg])
-        except Exception:
-            for rel, existed, prev_content in snapshots:
-                target = self.vault_dir / rel
-                if existed and prev_content is not None:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(prev_content, encoding="utf-8")
-                elif target.exists():
-                    target.unlink()
-            if git_staged:
-                self._run_git(["reset", "HEAD", "--", *rel_paths], check=False)
-            raise
+                if git_staged:
+                    self._run_git(["reset", "HEAD", "--", *rel_paths], check=False)
+                raise
 
         updated_diffs: list[dict[str, Any]] = []
         for diff_id in unique_ids:

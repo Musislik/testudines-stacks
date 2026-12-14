@@ -77,4 +77,4 @@ volumes:
 
 networks:
   forgejo-net:
-    name: forgejo-net
+    external: true
