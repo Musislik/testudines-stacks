@@ -49,9 +49,10 @@ services:
       - STUDY_HUB_GIT_AUTHOR_EMAIL=${STUDY_HUB_GIT_AUTHOR_EMAIL:-study-hub@testudines.local}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3040/api/health"]
-      interval: 30s
+      interval: 15s
       timeout: 5s
       retries: 3
+      start_period: 10s
     networks:
       - default
       - agent-bus

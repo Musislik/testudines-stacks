@@ -14,6 +14,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import shlex
 import subprocess
 import threading
@@ -21,6 +22,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -32,6 +34,41 @@ DEFAULT_STACK_HEALTH_URLS: dict[str, str] = {
     "study-hub": "http://study-web:3040/api/health",
 }
 
+_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_INTERNAL_HOST_RE = re.compile(r"^(localhost|127\.0\.0\.1|[a-z0-9][a-z0-9-]{0,62})$")
+
+
+def _validate_git_ref(value: str, field_name: str) -> str:
+    clean = (value or "").strip()
+    if not clean or ".." in clean or clean.startswith("-") or not _GIT_REF_RE.match(clean):
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name}: '{value}'")
+    return clean
+
+
+def _validate_git_sha(value: str, field_name: str) -> str:
+    clean = (value or "").strip()
+    if not clean:
+        return ""
+    if not _GIT_SHA_RE.match(clean):
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name}: '{value}'")
+    return clean.lower()
+
+
+def _validate_health_url(value: str) -> str:
+    clean = (value or "").strip()
+    if not clean:
+        return ""
+    parsed = urlparse(clean)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise HTTPException(status_code=400, detail=f"Invalid health_url: '{value}'")
+    if not _INTERNAL_HOST_RE.match(parsed.hostname.lower()):
+        raise HTTPException(
+            status_code=400,
+            detail=f"health_url host '{parsed.hostname}' must be an internal Docker service name or localhost",
+        )
+    return clean
+
 
 class DeployRequestBody(BaseModel):
     stack: str
@@ -39,7 +76,7 @@ class DeployRequestBody(BaseModel):
     branch: str = "master"
     expected_commit: str = ""
     health_url: str = ""
-    health_timeout_sec: int = 45
+    health_timeout_sec: int = 90
     skip_git_pull: bool = False
 
 
@@ -47,7 +84,7 @@ class RollbackRequestBody(BaseModel):
     stack: str
     target_commit: str = ""
     health_url: str = ""
-    health_timeout_sec: int = 45
+    health_timeout_sec: int = 90
 
 
 def _parse_allowed_stacks(raw: str) -> set[str]:
@@ -278,7 +315,10 @@ class DeployerService:
 
     def deploy_stack(self, req: DeployRequestBody) -> dict[str, Any]:
         compose_file = self.validate_stack(req.stack)
-        health_url = (req.health_url or DEFAULT_STACK_HEALTH_URLS.get(req.stack, "")).strip()
+        health_url = _validate_health_url(req.health_url or DEFAULT_STACK_HEALTH_URLS.get(req.stack, ""))
+        expected_commit = _validate_git_sha(req.expected_commit, "expected_commit")
+        rem = _validate_git_ref(req.remote or "forgejo", "remote")
+        br = _validate_git_ref(req.branch or "master", "branch")
         logs: list[str] = []
 
         with self._lock:
@@ -290,12 +330,10 @@ class DeployerService:
             rollback_tags = self._snapshot_rollback_tags(images, logs)
 
             if not req.skip_git_pull:
-                rem = (req.remote or "forgejo").strip()
-                br = (req.branch or "master").strip()
-                has_rem = self._git(["remote", "get-url", rem]).returncode == 0
+                has_rem = self._git(["remote", "get-url", "--", rem]).returncode == 0
                 if not has_rem:
                     rem = "origin"
-                pull = self._git(["pull", "--ff-only", rem, br], use_ssh=True, timeout=45.0)
+                pull = self._git(["pull", "--ff-only", "--", rem, br], use_ssh=True, timeout=45.0)
                 if pull.returncode != 0:
                     err = (pull.stderr or pull.stdout).strip()[:400]
                     logs.append(f"[git:error] pull --ff-only {rem} {br} failed: {err}")
@@ -312,6 +350,21 @@ class DeployerService:
             new_proc = self._git(["rev-parse", "HEAD"])
             new_commit = new_proc.stdout.strip() if new_proc.returncode == 0 else prev_commit
             logs.append(f"[git] target HEAD={new_commit[:12] or 'unknown'}")
+
+            if expected_commit and not new_commit.lower().startswith(expected_commit):
+                reason = f"expected_commit mismatch: expected {expected_commit[:12]}, got {new_commit[:12] or 'unknown'}"
+                logs.append(f"[git:error] {reason}")
+                if prev_commit and prev_commit != new_commit:
+                    reset = self._git(["reset", "--hard", prev_commit])
+                    logs.append(f"[rollback:git] reset --hard {prev_commit[:12]} rc={reset.returncode}")
+                return {
+                    "status": "failed",
+                    "stack": req.stack,
+                    "previous_commit": prev_commit,
+                    "deployed_commit": prev_commit,
+                    "reason": reason,
+                    "logs": "\n".join(logs),
+                }
 
             def _perform_rollback(failure_reason: str) -> dict[str, Any]:
                 logs.append(f"[rollback] Triggered due to: {failure_reason}")
@@ -374,18 +427,19 @@ class DeployerService:
 
     def rollback_stack(self, req: RollbackRequestBody) -> dict[str, Any]:
         compose_file = self.validate_stack(req.stack)
-        health_url = (req.health_url or DEFAULT_STACK_HEALTH_URLS.get(req.stack, "")).strip()
+        health_url = _validate_health_url(req.health_url or DEFAULT_STACK_HEALTH_URLS.get(req.stack, ""))
+        target_commit = _validate_git_sha(req.target_commit, "target_commit")
         logs: list[str] = []
 
         with self._lock:
-            if req.target_commit.strip():
-                reset = self._git(["reset", "--hard", req.target_commit.strip()])
+            if target_commit:
+                reset = self._git(["reset", "--hard", target_commit])
                 if reset.returncode != 0:
                     raise HTTPException(
                         status_code=400,
                         detail=f"git reset --hard failed: {(reset.stderr or reset.stdout).strip()[:200]}",
                     )
-                logs.append(f"[rollback:git] reset --hard {req.target_commit.strip()[:12]}")
+                logs.append(f"[rollback:git] reset --hard {target_commit[:12]}")
             else:
                 images = self._discover_stack_images(compose_file)
                 for img in images:
@@ -395,7 +449,7 @@ class DeployerService:
                         logs.append(f"[rollback:tag] restored {rb} -> {img}")
 
             up = self._run(
-                self._compose_cmd(compose_file, ["up", "-d", "--build" if req.target_commit.strip() else "--no-build", "--remove-orphans"]),
+                self._compose_cmd(compose_file, ["up", "-d", "--build" if target_commit else "--no-build", "--remove-orphans"]),
                 cwd=compose_file.parent,
                 timeout=300.0,
             )
