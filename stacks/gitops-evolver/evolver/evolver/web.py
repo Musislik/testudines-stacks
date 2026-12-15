@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from evolver.db import EvolverDatabase
 from evolver.quota_client import QuotaClient
 from evolver.sandbox import DeployerClient, SandboxManager
-from evolver.targets import get_target, list_targets
+from evolver.targets import PROTECTED_STACKS, get_target, list_targets, parse_allowed_stacks
 
 
 # ----------------------------------------------------------------------
@@ -102,9 +102,9 @@ def create_context(
         else os.environ.get("EVOLVER_STACKS_REPO_DIR", "/data/repos/testudines-stacks")
     )
     allowed = (
-        allowed_stacks
+        {s for s in allowed_stacks if s not in PROTECTED_STACKS}
         if allowed_stacks is not None
-        else {s.strip() for s in os.environ.get("EVOLVER_ALLOWED_STACKS", "study-hub").split(",") if s.strip()}
+        else parse_allowed_stacks()
     )
 
     d_dir.mkdir(parents=True, exist_ok=True)

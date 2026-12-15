@@ -4,17 +4,9 @@ from __future__ import annotations
 
 import os
 import threading
-from dataclasses import dataclass
 from typing import Any
 
 import httpx
-
-
-@dataclass
-class ActiveLeaseHandle:
-    lease_id: str
-    pool: str
-    schedule: dict[str, Any]
 
 
 class QuotaClient:

@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import httpx
 
+from evolver.targets import SANDBOX_STRIP_ENV_VARS
+
 if TYPE_CHECKING:
     from evolver.sandbox import SandboxContext
 
@@ -22,15 +24,6 @@ QUOTA_OR_AUTH_RE = re.compile(
     r"(quota|rate[ _-]?limit|resource[ _-]?exhausted|429|authentication required|"
     r"not authenticated|login required|re-?authenticate|unauthorized)",
     re.IGNORECASE,
-)
-
-_AGENT_STRIP_ENV_VARS = (
-    "GIT_SSH_COMMAND",
-    "EVOLVER_GIT_SSH_KEY",
-    "EVOLVER_GIT_KNOWN_HOSTS",
-    "EVOLVER_STACKS_REPO_DIR",
-    "DEPLOYER_INTERNAL_TOKEN",
-    "DEPLOYER_URL",
 )
 
 AGY_RUNTIME_SUBDIRS = ("brain", "cache", "conversations", "crashes", "log")
@@ -64,16 +57,7 @@ def ensure_agy_nosync_links(home_dir: Path, work_dir: Path) -> list[str]:
                 continue
             src.unlink()
         elif src.is_dir():
-            for item in src.iterdir():
-                target = dst / item.name
-                if target.exists():
-                    if target.is_dir() and not target.is_symlink():
-                        shutil.copytree(item, target, dirs_exist_ok=True)
-                        shutil.rmtree(item, ignore_errors=True)
-                    else:
-                        shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
-                else:
-                    shutil.move(str(item), str(target))
+            shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True)
             shutil.rmtree(src, ignore_errors=True)
         elif src.exists():
             src.unlink(missing_ok=True)
@@ -236,7 +220,7 @@ class AgyCliProvider:
             cmd.extend(["--model", chosen_model])
 
         env = os.environ.copy()
-        for var in _AGENT_STRIP_ENV_VARS:
+        for var in SANDBOX_STRIP_ENV_VARS:
             env.pop(var, None)
         if env_overrides:
             env.update(env_overrides)

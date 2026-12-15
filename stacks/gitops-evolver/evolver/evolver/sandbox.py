@@ -35,6 +35,7 @@ import yaml
 
 from evolver.db import EvolverDatabase
 from evolver.targets import (
+    SANDBOX_STRIP_ENV_VARS,
     EvolutionTarget,
     get_target,
     is_allowed_stack_path,
@@ -46,15 +47,6 @@ LogCallback = Callable[[str], None]
 
 CONVENTIONAL_HEADER_RE = re.compile(
     r"^(feat|fix|refactor|docs|test|chore|perf|ci|build)(\([a-z0-9._/-]+\))?!?: [^\s].{2,71}$"
-)
-
-_SANDBOX_STRIP_ENV_VARS = (
-    "GIT_SSH_COMMAND",
-    "EVOLVER_GIT_SSH_KEY",
-    "EVOLVER_GIT_KNOWN_HOSTS",
-    "EVOLVER_STACKS_REPO_DIR",
-    "DEPLOYER_INTERNAL_TOKEN",
-    "DEPLOYER_URL",
 )
 
 
@@ -352,14 +344,6 @@ class SandboxManager:
         proc = self._run_git(repo_dir, ["symbolic-ref", "--short", "HEAD"], check=False)
         return proc.stdout.strip() or "main"
 
-    def _branch_exists(self, repo_dir: Path, branch_name: str) -> bool:
-        return (
-            self._run_git(
-                repo_dir, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"], check=False
-            ).returncode
-            == 0
-        )
-
     def _best_effort_push(self, repo_dir: Path, refspecs: list[str]) -> tuple[str, str]:
         if not refspecs or not self._has_remote(repo_dir):
             return "local_only", ""
@@ -447,6 +431,32 @@ class SandboxManager:
 
     def _cleanup_sandbox_workspace(self, sb_dir: Path) -> None:
         shutil.rmtree(sb_dir, ignore_errors=True)
+
+    @staticmethod
+    def _apply_entries_to_sandbox(
+        entries: list[dict[str, Any]],
+        vault_sb: Path | None,
+        stack_sb: Path | None,
+        *,
+        strict_roots: bool = False,
+    ) -> None:
+        for entry in entries:
+            repo = entry.get("repo")
+            rel = str(entry.get("path") or "").lstrip("/")
+            if not rel:
+                continue
+            target_root = vault_sb if repo == "vault" else stack_sb
+            if target_root is None:
+                if strict_roots:
+                    raise ValueError(f"Missing target sandbox root for repo '{repo}'")
+                continue
+            dst = _safe_join(target_root, rel)
+            prop_text = str(entry.get("proposed_content") or "")
+            if prop_text == "":
+                dst.unlink(missing_ok=True)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(prop_text, encoding="utf-8")
 
     # ------------------------------------------------------------------
     # 5-Gate Independent Pre-Flight Verification
@@ -561,7 +571,7 @@ class SandboxManager:
             with tempfile.TemporaryDirectory(dir=str(self.sandboxes_root)) as test_iso_raw:
                 test_iso = Path(test_iso_raw)
                 test_env = os.environ.copy()
-                for var in _SANDBOX_STRIP_ENV_VARS:
+                for var in SANDBOX_STRIP_ENV_VARS:
                     test_env.pop(var, None)
                 test_env["PYTHONPATH"] = str(stack_sb)
                 if vault_sb is not None:
@@ -637,7 +647,7 @@ class SandboxManager:
                     "print('FASTAPI_SMOKE_OK')\n"
                 )
                 smoke_env = os.environ.copy()
-                for var in _SANDBOX_STRIP_ENV_VARS:
+                for var in SANDBOX_STRIP_ENV_VARS:
                     smoke_env.pop(var, None)
                 smoke_env["PYTHONPATH"] = str(stack_sb)
                 smoke_env["AGY_QUOTA_URL"] = ""
@@ -685,18 +695,7 @@ class SandboxManager:
 
             rework_prop = self.db.get_proposal(rework_proposal_id) if rework_proposal_id else None
             if rework_prop:
-                for entry in rework_prop.get("files") or []:
-                    target_root = vault_sb if entry.get("repo") == "vault" else stack_sb
-                    rel = str(entry.get("path") or "").lstrip("/")
-                    if target_root is None or not rel:
-                        continue
-                    dst = _safe_join(target_root, rel)
-                    prop_text = str(entry.get("proposed_content") or "")
-                    if prop_text == "" and dst.is_file():
-                        dst.unlink()
-                    else:
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        dst.write_text(prop_text, encoding="utf-8")
+                self._apply_entries_to_sandbox(rework_prop.get("files") or [], vault_sb, stack_sb)
 
             sb_ctx = SandboxContext(
                 job=job,
@@ -796,11 +795,8 @@ class SandboxManager:
         with self._thread_lock, cross_process_git_lock(repo_dir, lock_name):
             wt_dir = self.sandboxes_root / f"git-op-{uuid.uuid4().hex[:8]}"
             self._run_git(repo_dir, ["worktree", "prune"], check=False)
-            existed = self._branch_exists(repo_dir, branch_name)
-            if existed:
-                self._run_git(repo_dir, ["worktree", "add", str(wt_dir), branch_name])
-            else:
-                self._run_git(repo_dir, ["worktree", "add", "-b", branch_name, str(wt_dir), "HEAD"])
+            # Always reset proposal branch cleanly to HEAD so files dropped during rework never leak from v1.
+            self._run_git(repo_dir, ["worktree", "add", "-B", branch_name, str(wt_dir), "HEAD"])
 
             try:
                 target_paths: set[str] = set()
@@ -882,7 +878,7 @@ class SandboxManager:
 
         if vault_entries and self.vault_dir is not None and (self.vault_dir / ".git").exists():
             self._commit_proposal_branch(self.vault_dir, "study-vault.lock", branch_name, vault_entries, commit_msg)
-            st_v, _ = self._best_effort_push(self.vault_dir, [branch_name])
+            st_v, _ = self._best_effort_push(self.vault_dir, [f"+{branch_name}"])
             push_statuses.append(st_v)
 
         if stack_entries:
@@ -897,7 +893,7 @@ class SandboxManager:
                     commit_msg,
                     path_prefix=target.stack_dir,
                 )
-                st_s, _ = self._best_effort_push(stacks_repo, [branch_name])
+                st_s, _ = self._best_effort_push(stacks_repo, [f"+{branch_name}"])
                 push_statuses.append(st_s)
 
         updated = self.db.update_proposal(
@@ -952,16 +948,7 @@ class SandboxManager:
                         f"Conflict on '{rel}': underlying file changed since proposal #{proposal_id} was generated. "
                         "Use 'Prepracovat agentem' to rebase it cleanly."
                     )
-                target_root = vault_sb if repo == "vault" else stack_sb
-                if target_root is None:
-                    raise ValueError(f"Missing target sandbox root for repo '{repo}'")
-                dst = _safe_join(target_root, rel)
-                new_text = str(entry.get("proposed_content") or "")
-                if new_text == "":
-                    dst.unlink(missing_ok=True)
-                else:
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_text(new_text, encoding="utf-8")
+            self._apply_entries_to_sandbox(files, vault_sb, stack_sb, strict_roots=True)
 
             _entries, _scope, _diff, test_report = self.collect_and_verify_changes(
                 target=target,
@@ -1006,7 +993,7 @@ class SandboxManager:
                 f"merge: {merge_header} (#{proposal_id})",
             )
             cur_v = self._current_branch(self.vault_dir)
-            st_v, _ = self._best_effort_push(self.vault_dir, [cur_v, branch_name])
+            st_v, _ = self._best_effort_push(self.vault_dir, [cur_v, f"+{branch_name}"])
             push_statuses.append(st_v)
 
         # 3. Commit latest proposal content, merge into testudines-stacks, push to Forgejo, and deploy
@@ -1034,23 +1021,27 @@ class SandboxManager:
                 _rollback_vault_if_applied()
                 raise
             cur_s = self._current_branch(stacks_repo)
-            st_s, push_err = self._best_effort_push(stacks_repo, [cur_s, branch_name])
+            st_s, push_err = self._best_effort_push(stacks_repo, [cur_s, f"+{branch_name}"])
             push_statuses.append(st_s)
+
+            def _rollback_stacks_and_vault(*, push_revert: bool) -> None:
+                nonlocal final_status
+                self._revert_commit(stacks_repo, "stacks-repo.lock", stacks_commit)
+                if push_revert:
+                    self._best_effort_push(stacks_repo, [cur_s])
+                _rollback_vault_if_applied()
+                final_status = "rolled_back"
 
             if self.deployer is not None and self.deployer.token:
                 if st_s.startswith("push_failed:"):
                     deploy_status = f"push_failed_before_deploy: {push_err[:160]}"
                     deploy_logs = push_err
-                    self._revert_commit(stacks_repo, "stacks-repo.lock", stacks_commit)
-                    _rollback_vault_if_applied()
-                    final_status = "rolled_back"
+                    _rollback_stacks_and_vault(push_revert=False)
                     self.db.record_deploy(
                         proposal_id=proposal_id,
                         stack=target.name,
                         action="deploy",
                         status="rolled_back",
-                        previous_commit="",
-                        deployed_commit="",
                         reason=f"Skipped deploy because Forgejo push failed: {push_err[:180]}",
                         logs=deploy_logs,
                     )
@@ -1076,25 +1067,16 @@ class SandboxManager:
                             logs=deploy_logs,
                         )
                         if deploy_status != "deployed":
-                            # Auto-revert stacks merge commit (and vault commit if any) so Forgejo matches rolled-back host state
-                            self._revert_commit(stacks_repo, "stacks-repo.lock", stacks_commit)
-                            self._best_effort_push(stacks_repo, [cur_s])
-                            _rollback_vault_if_applied()
-                            final_status = "rolled_back"
+                            _rollback_stacks_and_vault(push_revert=True)
                     except Exception as exc:
                         deploy_status = f"deploy_error: {str(exc)[:180]}"
                         deploy_logs = str(exc)
-                        self._revert_commit(stacks_repo, "stacks-repo.lock", stacks_commit)
-                        self._best_effort_push(stacks_repo, [cur_s])
-                        _rollback_vault_if_applied()
-                        final_status = "rolled_back"
+                        _rollback_stacks_and_vault(push_revert=True)
                         self.db.record_deploy(
                             proposal_id=proposal_id,
                             stack=target.name,
                             action="deploy",
                             status="rolled_back",
-                            previous_commit="",
-                            deployed_commit="",
                             reason=str(exc)[:200],
                             logs=deploy_logs,
                         )
@@ -1165,17 +1147,7 @@ class SandboxManager:
                 key = (str(entry.get("repo")), str(entry.get("path")).lstrip("/"))
                 merged_files.append({**entry, "proposed_content": edits_map.get(key, str(entry.get("proposed_content") or ""))})
 
-            for entry in merged_files:
-                target_root = vault_sb if entry.get("repo") == "vault" else stack_sb
-                if target_root is None:
-                    continue
-                dst = _safe_join(target_root, str(entry["path"]).lstrip("/"))
-                text = str(entry.get("proposed_content") or "")
-                if text == "":
-                    dst.unlink(missing_ok=True)
-                else:
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_text(text, encoding="utf-8")
+            self._apply_entries_to_sandbox(merged_files, vault_sb, stack_sb)
 
             verified_entries, scope, unified_diff, test_report = self.collect_and_verify_changes(
                 target=target,

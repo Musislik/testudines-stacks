@@ -8,10 +8,25 @@ of `gitops-evolver`.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
 PROTECTED_STACKS = frozenset({"gitops-evolver", "dockge", "tailscale"})
+
+SANDBOX_STRIP_ENV_VARS = (
+    "GIT_SSH_COMMAND",
+    "EVOLVER_GIT_SSH_KEY",
+    "EVOLVER_GIT_KNOWN_HOSTS",
+    "EVOLVER_STACKS_REPO_DIR",
+    "DEPLOYER_INTERNAL_TOKEN",
+    "DEPLOYER_URL",
+)
+
+
+def parse_allowed_stacks(raw: str | None = None) -> set[str]:
+    val = raw if raw is not None else os.environ.get("EVOLVER_ALLOWED_STACKS", "study-hub")
+    return {s.strip() for s in val.split(",") if s.strip() and s.strip() not in PROTECTED_STACKS}
 
 ALLOWED_VAULT_ROOT_FILES = frozenset(
     {

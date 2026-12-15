@@ -220,7 +220,7 @@ class GitOpsDeployerTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name)
         os.environ["DEPLOYER_SKIP_AUTOCREATE"] = "1"
-        self.dep_mod = _load_submodule(EVOLVER_STACK / "deployer", "app.main") if TestClient is not None else None
+        self.dep_mod = _load_submodule(EVOLVER_STACK / "deployer", "app.main")
 
         self.stacks_root = self.base / "testudines-stacks"
         (self.stacks_root / "stacks" / "study-hub").mkdir(parents=True, exist_ok=True)
@@ -236,6 +236,62 @@ class GitOpsDeployerTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def test_deployer_service_guards_and_auto_rollback_offline(self) -> None:
+        executed_cmds: list[list[str]] = []
+        health_ok = {"val": True}
+        head_sha = {"val": "aaaa1111"}
+
+        def fake_runner(cmd: list[str], *, cwd=None, env=None, timeout=300.0):
+            executed_cmds.append(cmd)
+            joined = " ".join(cmd)
+            if "rev-parse HEAD" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{head_sha['val']}\n", stderr="")
+            if "pull --ff-only" in joined:
+                head_sha["val"] = "cccc3333" if head_sha["val"] == "bbbb2222" else "bbbb2222"
+                return subprocess.CompletedProcess(cmd, 0, stdout="Fast-forward\n", stderr="")
+            if "reset --hard" in joined:
+                head_sha["val"] = "aaaa1111"
+                return subprocess.CompletedProcess(cmd, 0, stdout="HEAD is now at aaaa1111\n", stderr="")
+            if "config --images" in joined:
+                return subprocess.CompletedProcess(cmd, 0, stdout="study-hub-web:latest\n", stderr="")
+            if "ps --format json" in joined:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout='[{"Service":"study-web","State":"running","Health":"healthy"}]\n', stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        svc = self.dep_mod.create_service(
+            stacks_root=self.stacks_root,
+            allowed_stacks={"study-hub", "gitops-evolver"},
+            internal_token="secret-deploy-token",
+            cmd_runner=fake_runner,
+            http_checker=lambda _url, _t: (health_ok["val"], "ok" if health_ok["val"] else "500 error"),
+        )
+        Req = self.dep_mod.DeployRequestBody
+        HttpExc = self.dep_mod.HTTPException
+
+        with self.assertRaises(HttpExc) as e_self:
+            svc.deploy_stack(Req(stack="gitops-evolver"))
+        self.assertEqual(e_self.exception.status_code, 403)
+
+        with self.assertRaises(HttpExc) as e_ref:
+            svc.deploy_stack(Req(stack="study-hub", branch="--evil"))
+        self.assertEqual(e_ref.exception.status_code, 400)
+
+        with self.assertRaises(HttpExc) as e_ssrf:
+            svc.deploy_stack(Req(stack="study-hub", health_url="http://169.254.169.254/latest/meta-data"))
+        self.assertEqual(e_ssrf.exception.status_code, 400)
+
+        ok = svc.deploy_stack(Req(stack="study-hub", health_timeout_sec=5))
+        self.assertEqual(ok["status"], "deployed")
+        self.assertTrue(any("study-hub-web:rollback" in c for c in executed_cmds))
+
+        executed_cmds.clear()
+        health_ok["val"] = False
+        rb = svc.deploy_stack(Req(stack="study-hub", health_timeout_sec=2))
+        self.assertEqual(rb["status"], "rolled_back")
+        self.assertTrue(any("reset" in c and "--hard" in c for c in executed_cmds))
 
     @unittest.skipIf(TestClient is None, "FastAPI TestClient not installed")
     def test_auth_allowlist_self_deploy_guard_and_auto_rollback(self) -> None:
@@ -523,10 +579,11 @@ class GitOpsEvolverTests(unittest.TestCase):
             deployer=dep,
         )
 
-        # 1. Generate v1 and sync its branch so agent/proposal-<id> already exists
+        # 1. Generate v1 (with an extra file JUNK_V1.md) and sync its branch so agent/proposal-<id> already exists
         def v1_agent(sb_ctx):
             df = sb_ctx.stack_sandbox_dir / "Dockerfile.web"
             df.write_text(df.read_text(encoding="utf-8") + "# marker-v1\n", encoding="utf-8")
+            (sb_ctx.stack_sandbox_dir / "JUNK_V1.md").write_text("temporary v1 file\n", encoding="utf-8")
             return {"title": "V1", "rationale": "V1", "commit_message": "chore(study-hub): v1 marker"}
 
         j1 = db.create_job(job_type="auto_system_improve", target="study-hub", title="V1", prompt="x")
@@ -534,13 +591,14 @@ class GitOpsEvolverTests(unittest.TestCase):
         p1_synced = mgr.sync_proposal_branch(p1["id"])
         self.assertEqual(p1_synced["push_status"], "pushed")
 
-        # 2. Rework proposal to v2 -> push_status must reset to pending_branch_sync and approve must merge v2!
-        rw = mgr.rework_proposal(p1["id"], "Replace v1 with v2")
+        # 2. Rework proposal to v2 (dropping JUNK_V1.md!) -> JUNK_V1.md MUST NOT leak into master on approve!
+        rw = mgr.rework_proposal(p1["id"], "Replace v1 with v2 and remove JUNK_V1.md")
 
         def v2_agent(sb_ctx):
             df = sb_ctx.stack_sandbox_dir / "Dockerfile.web"
             txt = df.read_text(encoding="utf-8").replace("# marker-v1", "# marker-v2")
             df.write_text(txt, encoding="utf-8")
+            (sb_ctx.stack_sandbox_dir / "JUNK_V1.md").unlink()
             return {"title": "V2", "rationale": "V2", "commit_message": "chore(study-hub): v2 marker"}
 
         p2 = mgr.execute_sandbox_job(
@@ -555,6 +613,7 @@ class GitOpsEvolverTests(unittest.TestCase):
         final_df = (self.stacks_repo / "stacks/study-hub/Dockerfile.web").read_text(encoding="utf-8")
         self.assertIn("# marker-v2", final_df)
         self.assertNotIn("# marker-v1", final_df)
+        self.assertFalse((self.stacks_repo / "stacks/study-hub/JUNK_V1.md").exists())
         self.assertEqual(len(dep.calls), 1)
 
         # 3. Break remote URL so git push fails -> deployer MUST NOT be called and merge commit MUST be reverted

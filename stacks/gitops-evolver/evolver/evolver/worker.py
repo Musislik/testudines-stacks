@@ -26,6 +26,7 @@ from evolver.providers import (
 )
 from evolver.quota_client import LeaseKeeper, QuotaClient
 from evolver.sandbox import SandboxManager
+from evolver.targets import parse_allowed_stacks
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 _WINDOW_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
@@ -219,8 +220,10 @@ class EvolverWorker:
                     return processed
             schedule = quota_status.get("schedule") or {}
             q_settings = quota_status.get("settings") or {}
-            if schedule.get("can_drain") and self._can_spawn_autonomous(
-                now=now, schedule=schedule, quota_settings=q_settings
+            if (
+                not quota_status.get("active_lease")
+                and schedule.get("can_drain")
+                and self._can_spawn_autonomous(now=now, schedule=schedule, quota_settings=q_settings)
             ):
                 acq = self.quota_client.acquire_lease(
                     tier=3,
@@ -263,7 +266,7 @@ def main() -> int:
     vault_dir = Path(os.environ.get("STUDY_VAULT_DIR", "/vault"))
     stacks_src = Path(os.environ.get("EVOLVER_STACKS_SRC_DIR", "/stacks-src"))
     home_dir = Path(os.environ.get("HOME", "/agy-home"))
-    allowed = {s.strip() for s in os.environ.get("EVOLVER_ALLOWED_STACKS", "study-hub").split(",") if s.strip()}
+    allowed = parse_allowed_stacks()
 
     ensure_agy_nosync_links(home_dir, work_dir)
     db = EvolverDatabase(data_dir / "evolver.db", default_provider=os.environ.get("DEFAULT_PROVIDER", "agy"))

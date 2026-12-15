@@ -25,8 +25,27 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel
+
+try:
+    from fastapi import Depends, FastAPI, Header, HTTPException
+    from pydantic import BaseModel
+except ImportError:
+    FastAPI = None  # type: ignore[assignment]
+    Depends = Header = None  # type: ignore[assignment]
+
+    class HTTPException(Exception):  # type: ignore[no-redef]
+        def __init__(self, status_code: int, detail: str = ""):
+            super().__init__(detail)
+            self.status_code = status_code
+            self.detail = detail
+
+    class BaseModel:  # type: ignore[no-redef]
+        def __init__(self, **kwargs: Any):
+            for k, v in self.__class__.__dict__.items():
+                if not k.startswith("_") and not callable(v):
+                    setattr(self, k, v)
+            for k, v in kwargs.items():
+                setattr(self, k, v)
 
 FORBIDDEN_SELF_STACKS = frozenset({"gitops-evolver", "dockge", "tailscale"})
 
@@ -441,12 +460,12 @@ class DeployerService:
                     )
                 logs.append(f"[rollback:git] reset --hard {target_commit[:12]}")
             else:
-                images = self._discover_stack_images(compose_file)
-                for img in images:
-                    rb = _rollback_tag(img)
-                    if self._run(["docker", "image", "inspect", rb], timeout=15.0).returncode == 0:
-                        self._run(["docker", "tag", rb, img], timeout=15.0)
-                        logs.append(f"[rollback:tag] restored {rb} -> {img}")
+                pairs = [
+                    (img, rb)
+                    for img in self._discover_stack_images(compose_file)
+                    if self._run(["docker", "image", "inspect", (rb := _rollback_tag(img))], timeout=15.0).returncode == 0
+                ]
+                self._restore_rollback_tags(pairs, logs)
 
             up = self._run(
                 self._compose_cmd(compose_file, ["up", "-d", "--build" if target_commit else "--no-build", "--remove-orphans"]),
@@ -500,7 +519,9 @@ def create_service(
     )
 
 
-def create_app(svc: DeployerService | None = None) -> FastAPI:
+def create_app(svc: DeployerService | None = None) -> Any:
+    if FastAPI is None:
+        raise RuntimeError("FastAPI is not installed in this Python environment.")
     service = svc or create_service()
     app = FastAPI(title="Testudines GitOps Deployer", version="1.0.0")
     app.state.deployer = service
@@ -537,4 +558,4 @@ def create_app(svc: DeployerService | None = None) -> FastAPI:
     return app
 
 
-app = create_app() if os.environ.get("DEPLOYER_SKIP_AUTOCREATE") != "1" else None
+app = create_app() if (FastAPI is not None and os.environ.get("DEPLOYER_SKIP_AUTOCREATE") != "1") else None
