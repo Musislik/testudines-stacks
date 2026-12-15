@@ -259,7 +259,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         )
 
     @app.get("/", response_class=HTMLResponse)
-    async def dashboard(request: Request):
+    def dashboard(request: Request):
         bundle = _get_quota_bundle()
         agy_info = bundle.get("agy") or {}
         settings = bundle.get("settings") or hub.db.get_all_settings()
@@ -316,7 +316,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         )
 
     @app.get("/api/health")
-    async def health():
+    def health():
         bundle = _get_quota_bundle()
         settings = bundle.get("settings") or hub.db.get_all_settings()
         agy_info = bundle.get("agy") or {}
@@ -342,7 +342,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         }
 
     @app.get("/api/quota/status")
-    async def quota_status():
+    def quota_status():
         bundle = _get_quota_bundle()
         settings = bundle.get("settings") or hub.db.get_all_settings()
         vault_subjects = discover_vault_subjects(hub.vault_dir) if hub.vault_dir.is_dir() else {}
@@ -441,7 +441,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         return job
 
     @app.post("/api/queue/trigger-drain")
-    async def trigger_drain():
+    def trigger_drain():
         promoted = hub.db.promote_drain_jobs()
         hub.db.set_setting("drain_trigger_requested", "1")
         if hub.quota_client.enabled:
@@ -567,7 +567,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         return {"ok": ok, "output": output}
 
     @app.get("/api/settings")
-    async def get_settings():
+    def get_settings():
         bundle = _get_quota_bundle()
         return {
             "settings": bundle.get("settings") or hub.db.get_all_settings(),
@@ -577,7 +577,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         }
 
     @app.post("/api/settings")
-    async def update_settings(body: SettingsBody):
+    def update_settings(body: SettingsBody):
         updates: dict[str, str] = {}
 
         if body.agy_active_window is not None:

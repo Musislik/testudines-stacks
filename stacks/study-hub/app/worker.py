@@ -481,11 +481,12 @@ class StudyWorker:
         local_now = ensure_prague_dt(now)
         utc_now = local_now.astimezone(timezone.utc)
 
-        status = self.get_quota_status(now=local_now, force_refresh=True)
+        status = self.get_quota_status(now=local_now, force_refresh=False)
         usage = status.get("usage") or {}
         schedule = status.get("schedule") or {}
         self.db.revive_paused_quota_jobs(current_usage=usage, now_utc=utc_now)
 
+        lease_blocked_drain = False
         for job in self.db.list_queued_jobs():
             if job["schedule_mode"] != "drain":
                 ran = self._run_with_optional_lease(job, tier=0, require_drain=False, fallback_pool="gemini")
@@ -500,6 +501,8 @@ class StudyWorker:
                     ran = self._run_with_optional_lease(job, tier=1, require_drain=True, fallback_pool=pref_pool)
                     if ran:
                         processed += 1
+                    else:
+                        lease_blocked_drain = True
 
         if processed == 0:
             status = self.get_quota_status(now=local_now)
@@ -510,8 +513,10 @@ class StudyWorker:
                 ran = self._run_with_optional_lease(idle_job, tier=2, require_drain=True, fallback_pool=pref_pool)
                 if ran:
                     processed += 1
+                else:
+                    lease_blocked_drain = True
 
-        if self.db.get_setting("drain_trigger_requested", "0") == "1":
+        if self.db.get_setting("drain_trigger_requested", "0") == "1" and not lease_blocked_drain:
             self.db.set_setting("drain_trigger_requested", "0")
             if self.quota_client.enabled:
                 try:
