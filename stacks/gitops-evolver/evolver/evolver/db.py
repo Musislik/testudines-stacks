@@ -86,7 +86,8 @@ class EvolverDatabase:
                     status TEXT NOT NULL DEFAULT 'queued',
                     logs TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
-                    result_summary TEXT NOT NULL DEFAULT ''
+                    result_summary TEXT NOT NULL DEFAULT '',
+                    quota_snapshot_json TEXT NOT NULL DEFAULT '{}'
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_evolver_jobs_status
@@ -145,6 +146,9 @@ class EvolverDatabase:
                     "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
                     (k, v, now),
                 )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(evolver_jobs)").fetchall()}
+            if "quota_snapshot_json" not in cols:
+                conn.execute("ALTER TABLE evolver_jobs ADD COLUMN quota_snapshot_json TEXT NOT NULL DEFAULT '{}'")
 
     # ---- Settings ----
     def get_setting(self, key: str, default: str = "") -> str:
@@ -253,7 +257,9 @@ class EvolverDatabase:
     def update_job(self, job_id: int, **fields: Any) -> dict[str, Any] | None:
         if not fields:
             return self.get_job(job_id)
-        allowed = {"status", "error_message", "result_summary", "provider", "schedule_mode"}
+        if "quota_snapshot" in fields:
+            fields["quota_snapshot_json"] = json.dumps(fields.pop("quota_snapshot"), ensure_ascii=False)
+        allowed = {"status", "error_message", "result_summary", "provider", "schedule_mode", "quota_snapshot_json"}
         cols = [k for k in fields if k in allowed]
         if not cols:
             return self.get_job(job_id)
@@ -266,6 +272,52 @@ class EvolverDatabase:
 
     def retry_job(self, job_id: int) -> dict[str, Any] | None:
         return self.update_job(job_id, status="queued", schedule_mode="immediate", error_message="")
+
+    def revive_paused_quota_jobs(
+        self,
+        *,
+        current_usage: dict[str, Any] | None = None,
+        now_utc: datetime | None = None,
+    ) -> list[int]:
+        """Re-queue `paused_quota` jobs once a 5h/weekly reset passes or pool quota recovers."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        usage = current_usage or {}
+        revived: list[int] = []
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM evolver_jobs WHERE status = 'paused_quota' ORDER BY id ASC").fetchall()
+            for row in rows:
+                try:
+                    snap = json.loads(str(row["quota_snapshot_json"] or "{}"))
+                except json.JSONDecodeError:
+                    snap = {}
+                should_revive = False
+                for key in ("gemini_5h_reset", "gemini_weekly_reset", "claude_5h_reset", "claude_weekly_reset"):
+                    old_reset = str(snap.get(key) or "").strip()
+                    new_reset = str(usage.get(key) or "").strip()
+                    if old_reset and new_reset and new_reset != old_reset:
+                        should_revive = True
+                        break
+                    dt_reset = _parse_utc_iso(old_reset)
+                    if dt_reset is not None and now_dt >= dt_reset:
+                        should_revive = True
+                        break
+                if not should_revive:
+                    for pct_key in ("gemini_5h_pct", "claude_5h_pct"):
+                        pct = usage.get(pct_key)
+                        if isinstance(pct, (int, float)) and pct >= 20:
+                            paused_dt = _parse_utc_iso(str(snap.get("paused_at") or row["updated_at"]))
+                            if paused_dt is None or (now_dt - paused_dt).total_seconds() >= 900:
+                                should_revive = True
+                                break
+                if should_revive:
+                    jid = int(row["id"])
+                    now_iso = utc_now_iso()
+                    conn.execute(
+                        "UPDATE evolver_jobs SET status = 'queued', error_message = '', updated_at = ? WHERE id = ?",
+                        (now_iso, jid),
+                    )
+                    revived.append(jid)
+        return revived
 
     def last_sandbox_job_time(self) -> datetime | None:
         with self._connect() as conn:

@@ -90,8 +90,15 @@ class EvolverWorker:
             )
         raise ValueError(f"Unsupported provider '{provider_name}'")
 
-    def _can_spawn_autonomous(self, now: datetime | None = None, *, schedule: dict[str, Any] | None = None) -> bool:
+    def _can_spawn_autonomous(
+        self,
+        now: datetime | None = None,
+        *,
+        schedule: dict[str, Any] | None = None,
+        quota_settings: dict[str, Any] | None = None,
+    ) -> bool:
         settings = self.db.get_all_settings()
+        q_settings = quota_settings or {}
         if settings.get("sandbox_enabled", "1") != "1":
             return False
         if self.db.list_active_jobs():
@@ -116,9 +123,31 @@ class EvolverWorker:
 
         if schedule and schedule.get("reason") == "weekly_pre_reset_sprint":
             return True
-        if schedule and schedule.get("is_anchor_trigger") and settings.get("agy_5h_anchor_idle_action") == "sandbox":
+        anchor_action = str(
+            q_settings.get("agy_5h_anchor_idle_action") or settings.get("agy_5h_anchor_idle_action") or ""
+        ).strip().lower()
+        if schedule and schedule.get("is_anchor_trigger") and anchor_action == "sandbox":
             return True
         return is_within_time_window(settings.get("sandbox_window", "19:00-06:00"), now=local_now)
+
+    def _pause_job_on_quota(self, job_id: int, exc: QuotaOrAuthError) -> dict[str, Any] | None:
+        usage: dict[str, Any] = {}
+        if self.quota_client is not None:
+            self.quota_client.invalidate_cache()
+            try:
+                status = self.quota_client.get_status(force_refresh=True)
+                usage = status.get("usage") or {}
+            except Exception:
+                usage = {}
+        snap = {
+            "paused_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "gemini_5h_reset": usage.get("gemini_5h_reset", ""),
+            "gemini_weekly_reset": usage.get("gemini_weekly_reset", ""),
+            "claude_5h_reset": usage.get("claude_5h_reset", ""),
+            "claude_weekly_reset": usage.get("claude_weekly_reset", ""),
+        }
+        self.db.append_job_log(job_id, f"[paused_quota] {exc}")
+        return self.db.update_job(job_id, status="paused_quota", error_message=str(exc), quota_snapshot=snap)
 
     def run_job(self, job_id: int, *, preferred_pool: str | None = None) -> dict[str, Any] | None:
         if not self.db.claim_job(job_id):
@@ -138,14 +167,26 @@ class EvolverWorker:
             self.db.append_job_log(job_id, f"[done] {summary}")
             return self.db.update_job(job_id, status="completed", result_summary=summary)
         except QuotaOrAuthError as exc:
-            self.db.append_job_log(job_id, f"[paused_quota] {exc}")
-            return self.db.update_job(job_id, status="paused_quota", error_message=str(exc))
+            return self._pause_job_on_quota(job_id, exc)
         except Exception as exc:
             self.db.append_job_log(job_id, f"[error] {exc}")
             return self.db.update_job(job_id, status="failed", error_message=str(exc))
 
     def process_once(self, now: datetime | None = None) -> int:
         processed = 0
+        quota_status: dict[str, Any] | None = None
+        if self.quota_client is not None:
+            try:
+                quota_status = self.quota_client.get_status()
+                utc_now = (
+                    now.astimezone(timezone.utc)
+                    if (now and now.tzinfo)
+                    else (now.replace(tzinfo=PRAGUE_TZ).astimezone(timezone.utc) if now else datetime.now(timezone.utc))
+                )
+                self.db.revive_paused_quota_jobs(current_usage=quota_status.get("usage") or {}, now_utc=utc_now)
+            except Exception:
+                quota_status = None
+
         for job in self.db.list_queued_jobs():
             is_immediate = job["schedule_mode"] == "immediate"
             tier = 0 if is_immediate else 3
@@ -171,12 +212,16 @@ class EvolverWorker:
                 processed += 1
 
         if processed == 0 and self.quota_client is not None:
-            try:
-                status = self.quota_client.get_status()
-            except Exception:
-                return processed
-            schedule = status.get("schedule") or {}
-            if schedule.get("can_drain") and self._can_spawn_autonomous(now=now, schedule=schedule):
+            if quota_status is None:
+                try:
+                    quota_status = self.quota_client.get_status()
+                except Exception:
+                    return processed
+            schedule = quota_status.get("schedule") or {}
+            q_settings = quota_status.get("settings") or {}
+            if schedule.get("can_drain") and self._can_spawn_autonomous(
+                now=now, schedule=schedule, quota_settings=q_settings
+            ):
                 acq = self.quota_client.acquire_lease(
                     tier=3,
                     job_ref="evolver-auto-sandbox",
@@ -185,16 +230,16 @@ class EvolverWorker:
                 )
                 if acq.get("granted"):
                     lease = acq["lease"]
-                    target_name = self.db.get_setting("default_target", "study-hub")
-                    job = self.db.create_job(
-                        job_type="auto_system_improve",
-                        target=target_name,
-                        title=f"Autonomni revize {target_name}",
-                        prompt=f"Autonomous system review of {target_name}: propose, implement, and test one high-value upgrade or fix.",
-                        provider="agy",
-                        schedule_mode="drain",
-                    )
                     with LeaseKeeper(self.quota_client, str(lease["lease_id"]), ttl_sec=1200):
+                        target_name = self.db.get_setting("default_target", "study-hub")
+                        job = self.db.create_job(
+                            job_type="auto_system_improve",
+                            target=target_name,
+                            title=f"Autonomni revize {target_name}",
+                            prompt=f"Autonomous system review of {target_name}: propose, implement, and test one high-value upgrade or fix.",
+                            provider="agy",
+                            schedule_mode="drain",
+                        )
                         self.run_job(job["id"], preferred_pool=str(acq.get("recommended_pool") or ""))
                     processed += 1
 
