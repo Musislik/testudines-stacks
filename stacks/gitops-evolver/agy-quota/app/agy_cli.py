@@ -41,8 +41,12 @@ def ensure_agy_nosync_links(home_dir: Path, work_dir: Path) -> list[str]:
                     shutil.move(str(item), str(target))
             shutil.rmtree(src, ignore_errors=True)
         elif src.exists():
-            src.unlink()
-        src.symlink_to(dst)
+            src.unlink(missing_ok=True)
+        try:
+            src.symlink_to(dst)
+        except FileExistsError:
+            if not (src.is_symlink() and os.readlink(src) == str(dst)):
+                raise
         linked.append(name)
     return linked
 
@@ -136,7 +140,18 @@ def check_agy_status(home_dir: Path | str | None = None, include_usage: bool = T
         home / ".gemini" / "antigravity",
         home / ".config" / "Antigravity",
     ]
-    has_auth_state = any(p.exists() and any(p.iterdir()) for p in auth_dirs if p.is_dir())
+    runtime_names = set(AGY_RUNTIME_SUBDIRS)
+
+    def _has_real_auth_entries(d: Path) -> bool:
+        if not d.is_dir():
+            return False
+        for entry in d.iterdir():
+            if d.name == "antigravity-cli" and entry.name in runtime_names and entry.is_symlink():
+                continue
+            return True
+        return False
+
+    has_auth_state = any(_has_real_auth_entries(p) for p in auth_dirs)
     usage = parse_agy_usage(home_dir=home) if (include_usage and agy_bin and has_auth_state) else parse_agy_usage("")
     return {
         "installed": bool(agy_bin),

@@ -45,8 +45,12 @@ def ensure_agy_nosync_links(home_dir: Path, work_dir: Path) -> list[str]:
                     shutil.move(str(item), str(target))
             shutil.rmtree(src, ignore_errors=True)
         elif src.exists():
-            src.unlink()
-        src.symlink_to(dst)
+            src.unlink(missing_ok=True)
+        try:
+            src.symlink_to(dst)
+        except FileExistsError:
+            if not (src.is_symlink() and os.readlink(src) == str(dst)):
+                raise
         linked.append(name)
     return linked
 
