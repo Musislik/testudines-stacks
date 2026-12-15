@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from app.quota import parse_iso_utc as parse_utc_iso
+
 
 def utc_now_dt() -> datetime:
     return datetime.now(timezone.utc)
@@ -16,21 +18,6 @@ def utc_now_dt() -> datetime:
 
 def utc_now_iso(dt: datetime | None = None) -> str:
     return (dt or utc_now_dt()).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def parse_utc_iso(raw: str) -> datetime | None:
-    text = (raw or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 DEFAULT_QUOTA_SETTINGS: dict[str, str] = {

@@ -3,28 +3,23 @@
 from __future__ import annotations
 
 import os
-import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+try:
+    from fastapi import FastAPI, HTTPException
+    from pydantic import BaseModel
+except ImportError:
+    FastAPI = None  # type: ignore[assignment]
+    HTTPException = None  # type: ignore[assignment]
+    BaseModel = object  # type: ignore[assignment,misc]
 
 from app.agy_cli import check_agy_status, ensure_agy_nosync_links, parse_agy_usage
 from app.leases import QuotaStore
-from app.quota import evaluate_agy_schedule
-
-_WINDOW_PARSE_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
-
-
-def _invert_window(win: str) -> str | None:
-    m = _WINDOW_PARSE_RE.match(win or "")
-    if not m:
-        return None
-    return f"{int(m.group(3)) % 24:02d}:{int(m.group(4)) % 60:02d}-{int(m.group(1)) % 24:02d}:{int(m.group(2)) % 60:02d}"
+from app.quota import evaluate_agy_schedule, invert_time_window as _invert_window
 
 
 def _bool_setting_str(val: bool | str) -> str:
@@ -84,18 +79,95 @@ class QuotaServiceContext:
         self._cached_ts = 0.0
 
     def get_usage(self, *, force_refresh: bool = False) -> dict[str, Any]:
-        if self.usage_fetcher is not None:
-            return self.usage_fetcher()
         now_m = time.monotonic()
         if not force_refresh and self._cached_usage is not None and (now_m - self._cached_ts) < self.cache_ttl_sec:
             return self._cached_usage
-        usage = parse_agy_usage(home_dir=self.home_dir)
+        usage = self.usage_fetcher() if self.usage_fetcher is not None else parse_agy_usage(home_dir=self.home_dir)
         self._cached_usage = usage
         self._cached_ts = now_m
         return usage
 
     def current_now(self) -> datetime | None:
         return self.now_provider() if self.now_provider is not None else None
+
+    def try_acquire_lease(
+        self,
+        *,
+        consumer: str,
+        tier: int = 1,
+        job_ref: str = "",
+        ttl_sec: int = 900,
+        require_drain: bool | None = None,
+    ) -> dict[str, Any]:
+        clean_consumer = consumer.strip()
+        if not clean_consumer:
+            raise ValueError("consumer is required")
+        clamped_tier = max(0, min(3, int(tier)))
+        need_drain = require_drain if require_drain is not None else (clamped_tier >= 1)
+        now = self.current_now()
+        settings = self.store.get_all_settings()
+
+        # Fast-reject when another lease is already active without spawning `agy usage` CLI.
+        existing = self.store.get_active_lease(now=now)
+        if existing is not None:
+            cached_decision = evaluate_agy_schedule(self.get_usage(force_refresh=False), settings, now=now)
+            return {
+                "granted": False,
+                "reason": f"lease_held_by_{existing['consumer']}_tier_{existing['tier']}",
+                "lease": None,
+                "active_lease": existing,
+                "schedule": cached_decision.to_dict(),
+                "recommended_pool": cached_decision.recommended_drain_pool,
+            }
+
+        usage = self.get_usage(force_refresh=True)
+        decision = evaluate_agy_schedule(usage, settings, now=now)
+
+        if need_drain and not decision.can_drain:
+            return {
+                "granted": False,
+                "reason": f"drain_blocked:{decision.reason}",
+                "lease": None,
+                "active_lease": None,
+                "schedule": decision.to_dict(),
+                "recommended_pool": decision.recommended_drain_pool,
+            }
+
+        if clamped_tier == 0:
+            g = decision.pools["gemini"]
+            c = decision.pools["claude"]
+            if not g.can_run_immediate and not c.can_run_immediate:
+                return {
+                    "granted": False,
+                    "reason": "all_pools_exhausted",
+                    "lease": None,
+                    "active_lease": None,
+                    "schedule": decision.to_dict(),
+                    "recommended_pool": decision.recommended_drain_pool,
+                }
+            g_low = (g.five_hour_pct is not None and g.five_hour_pct < 5) or (
+                g.weekly_pct is not None and g.weekly_pct < 5
+            )
+            chosen_pool = "claude" if (g_low and c.can_run_immediate) else "gemini"
+        else:
+            chosen_pool = decision.recommended_drain_pool
+
+        granted, lease_row, reason = self.store.acquire_lease(
+            consumer=clean_consumer,
+            tier=clamped_tier,
+            pool=chosen_pool,
+            job_ref=job_ref.strip(),
+            ttl_sec=ttl_sec,
+            now=now,
+        )
+        return {
+            "granted": granted,
+            "reason": reason,
+            "lease": lease_row if granted else None,
+            "active_lease": lease_row,
+            "schedule": decision.to_dict(),
+            "recommended_pool": chosen_pool,
+        }
 
 
 def create_context(
@@ -123,7 +195,9 @@ def create_context(
     )
 
 
-def create_app(ctx: QuotaServiceContext | None = None) -> FastAPI:
+def create_app(ctx: QuotaServiceContext | None = None) -> Any:
+    if FastAPI is None:
+        raise RuntimeError("FastAPI is not installed in this Python environment.")
     svc = ctx or create_context()
     app = FastAPI(title="Testudines agy-quota", version="1.0.0")
     app.state.svc = svc
@@ -141,12 +215,13 @@ def create_app(ctx: QuotaServiceContext | None = None) -> FastAPI:
 
     @app.get("/api/quota/status")
     def quota_status(force_refresh: bool = False) -> dict[str, Any]:
+        now = svc.current_now()
         settings = svc.store.get_all_settings()
         agy_info = check_agy_status(home_dir=svc.home_dir, include_usage=False)
         usage = svc.get_usage(force_refresh=force_refresh)
         agy_info["usage"] = usage
-        decision = evaluate_agy_schedule(usage, settings, now=svc.current_now())
-        lease = svc.store.get_active_lease(now=svc.current_now())
+        decision = evaluate_agy_schedule(usage, settings, now=now)
+        lease = svc.store.get_active_lease(now=now)
         return {
             "agy": agy_info,
             "usage": usage,
@@ -210,61 +285,16 @@ def create_app(ctx: QuotaServiceContext | None = None) -> FastAPI:
 
     @app.post("/api/lease/acquire")
     def acquire_lease(body: LeaseAcquireBody) -> dict[str, Any]:
-        consumer = body.consumer.strip()
-        if not consumer:
-            raise HTTPException(status_code=400, detail="consumer is required")
-        tier = max(0, min(3, int(body.tier)))
-        need_drain = body.require_drain if body.require_drain is not None else (tier >= 1)
-
-        settings = svc.store.get_all_settings()
-        usage = svc.get_usage(force_refresh=True)
-        decision = evaluate_agy_schedule(usage, settings, now=svc.current_now())
-
-        if need_drain and not decision.can_drain:
-            return {
-                "granted": False,
-                "reason": f"drain_blocked:{decision.reason}",
-                "lease": None,
-                "active_lease": svc.store.get_active_lease(now=svc.current_now()),
-                "schedule": decision.to_dict(),
-                "recommended_pool": decision.recommended_drain_pool,
-            }
-
-        if tier == 0:
-            g = decision.pools["gemini"]
-            c = decision.pools["claude"]
-            if not g.can_run_immediate and not c.can_run_immediate:
-                return {
-                    "granted": False,
-                    "reason": "all_pools_exhausted",
-                    "lease": None,
-                    "active_lease": svc.store.get_active_lease(now=svc.current_now()),
-                    "schedule": decision.to_dict(),
-                    "recommended_pool": decision.recommended_drain_pool,
-                }
-            g_low = (g.five_hour_pct is not None and g.five_hour_pct < 5) or (
-                g.weekly_pct is not None and g.weekly_pct < 5
+        try:
+            return svc.try_acquire_lease(
+                consumer=body.consumer,
+                tier=body.tier,
+                job_ref=body.job_ref,
+                ttl_sec=body.ttl_sec,
+                require_drain=body.require_drain,
             )
-            chosen_pool = "claude" if (g_low and c.can_run_immediate) else "gemini"
-        else:
-            chosen_pool = decision.recommended_drain_pool
-
-        granted, lease_row, reason = svc.store.acquire_lease(
-            consumer=consumer,
-            tier=tier,
-            pool=chosen_pool,
-            job_ref=body.job_ref.strip(),
-            ttl_sec=body.ttl_sec,
-            now=svc.current_now(),
-        )
-        return {
-            "granted": granted,
-            "reason": reason,
-            "lease": lease_row if granted else None,
-            "active_lease": lease_row,
-            "schedule": decision.to_dict(),
-            "recommended_pool": chosen_pool,
-        }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/lease/heartbeat")
     def heartbeat_lease(body: LeaseHeartbeatBody) -> dict[str, Any]:
@@ -283,4 +313,4 @@ def create_app(ctx: QuotaServiceContext | None = None) -> FastAPI:
     return app
 
 
-app = create_app() if os.environ.get("AGY_QUOTA_SKIP_AUTOCREATE") != "1" else None
+app = create_app() if (FastAPI is not None and os.environ.get("AGY_QUOTA_SKIP_AUTOCREATE") != "1") else None

@@ -43,7 +43,7 @@ class AgyQuotaTests(unittest.TestCase):
         os.environ["AGY_QUOTA_SKIP_AUTOCREATE"] = "1"
         self.quota_mod = _load_submodule(EVOLVER_STACK / "agy-quota", "app.quota")
         self.leases_mod = _load_submodule(EVOLVER_STACK / "agy-quota", "app.leases")
-        self.main_mod = _load_submodule(EVOLVER_STACK / "agy-quota", "app.main") if TestClient is not None else None
+        self.main_mod = _load_submodule(EVOLVER_STACK / "agy-quota", "app.main")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -142,6 +142,40 @@ class AgyQuotaTests(unittest.TestCase):
         (home_dir / ".gemini" / "antigravity-cli" / "oauth_creds.json").write_text("{}", encoding="utf-8")
         info_auth = cli_mod.check_agy_status(home_dir=home_dir, include_usage=False)
         self.assertTrue(info_auth["has_auth_state"])
+
+    def test_try_acquire_lease_fast_rejects_contender_without_forcing_cli_refresh(self) -> None:
+        calls = {"count": 0}
+        usage_sample = {
+            "gemini_weekly_pct": 85,
+            "gemini_weekly_reset": "2026-12-18T12:00:00Z",
+            "gemini_5h_pct": 95,
+            "gemini_5h_reset": "",
+            "claude_weekly_pct": 85,
+            "claude_weekly_reset": "2026-12-18T12:00:00Z",
+            "claude_5h_pct": 95,
+            "claude_5h_reset": "",
+        }
+
+        def count_usage():
+            calls["count"] += 1
+            return dict(usage_sample)
+
+        ctx = self.main_mod.create_context(
+            data_dir=self.base / "fdata",
+            work_dir=self.base / "fwork",
+            home_dir=self.base / "fhome",
+            usage_fetcher=count_usage,
+            now_provider=lambda: datetime(2026, 12, 14, 23, 0),
+        )
+        first = ctx.try_acquire_lease(consumer="study-worker", tier=1, ttl_sec=600)
+        self.assertTrue(first["granted"])
+        self.assertEqual(calls["count"], 1)
+
+        # Second consumer contends while lease is held -> must fast-reject using cached usage (no extra CLI call)
+        second = ctx.try_acquire_lease(consumer="evolver-worker", tier=3, ttl_sec=600)
+        self.assertFalse(second["granted"])
+        self.assertIn("lease_held_by_study-worker", second["reason"])
+        self.assertEqual(calls["count"], 1)
 
     @unittest.skipIf(TestClient is None, "FastAPI TestClient not installed")
     def test_agy_quota_http_api_blocks_drain_in_daytime_and_allows_off_hours(self) -> None:

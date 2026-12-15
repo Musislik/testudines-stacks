@@ -19,6 +19,14 @@ POOL_MODELS: dict[str, str] = {
 }
 
 
+def invert_time_window(win: str) -> str | None:
+    """Invert HH:MM-HH:MM window endpoints (e.g. 08:00-22:00 -> 22:00-08:00)."""
+    m = _WINDOW_RE.match(win or "")
+    if not m:
+        return None
+    return f"{int(m.group(3)) % 24:02d}:{int(m.group(4)) % 60:02d}-{int(m.group(1)) % 24:02d}:{int(m.group(2)) % 60:02d}"
+
+
 @dataclass
 class QuotaConfig:
     """User-tunable constants controlling daytime availability vs. full credit drain."""
@@ -56,12 +64,7 @@ class QuotaConfig:
         active_win = (settings.get("agy_active_window") or "").strip()
         if not active_win:
             # Derive active daytime window by inverting legacy agy_drain_window (e.g. 22:00-07:00 -> 07:00-22:00).
-            legacy_drain = (settings.get("agy_drain_window") or "").strip()
-            m = _WINDOW_RE.match(legacy_drain)
-            if m:
-                active_win = f"{int(m.group(3)) % 24:02d}:{int(m.group(4)) % 60:02d}-{int(m.group(1)) % 24:02d}:{int(m.group(2)) % 60:02d}"
-            else:
-                active_win = "08:00-22:00"
+            active_win = invert_time_window(settings.get("agy_drain_window") or "") or "08:00-22:00"
 
         anchor_action = (settings.get("agy_5h_anchor_idle_action") or "review").strip().lower()
         if anchor_action not in {"review", "sandbox", "none"}:
