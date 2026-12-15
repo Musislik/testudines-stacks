@@ -128,6 +128,21 @@ class AgyQuotaTests(unittest.TestCase):
         self.assertTrue(store.release_lease(lease3["lease_id"]))
         self.assertIsNone(store.get_active_lease(now=t0 + timedelta(seconds=1510)))
 
+    def test_agy_has_auth_state_ignores_empty_nosync_symlinks(self) -> None:
+        cli_mod = _load_submodule(EVOLVER_STACK / "agy-quota", "app.agy_cli")
+        home_dir = self.base / "fresh-home"
+        work_dir = self.base / "fresh-work"
+        cli_mod.ensure_agy_nosync_links(home_dir, work_dir)
+        # Idempotent second call must succeed cleanly
+        cli_mod.ensure_agy_nosync_links(home_dir, work_dir)
+        info_empty = cli_mod.check_agy_status(home_dir=home_dir, include_usage=False)
+        self.assertFalse(info_empty["has_auth_state"])
+
+        # Adding an actual auth file marks has_auth_state=True
+        (home_dir / ".gemini" / "antigravity-cli" / "oauth_creds.json").write_text("{}", encoding="utf-8")
+        info_auth = cli_mod.check_agy_status(home_dir=home_dir, include_usage=False)
+        self.assertTrue(info_auth["has_auth_state"])
+
     @unittest.skipIf(TestClient is None, "FastAPI TestClient not installed")
     def test_agy_quota_http_api_blocks_drain_in_daytime_and_allows_off_hours(self) -> None:
         now_box = {"dt": datetime(2026, 12, 14, 14, 0)}  # 14:00 daytime active
@@ -255,6 +270,34 @@ class GitOpsDeployerTests(unittest.TestCase):
         self.assertEqual(rb_body["status"], "rolled_back")
         self.assertTrue(any("reset" in c and "--hard" in c for c in executed_cmds))
         self.assertTrue(any("up" in c and "--no-build" in c for c in executed_cmds))
+
+        # 5. expected_commit mismatch fails before docker compose build and resets HEAD back
+        executed_cmds.clear()
+        head_sha["val"] = "aaaa1111"
+        health_ok["val"] = True
+        r_mis = client.post(
+            "/api/deploy",
+            json={"stack": "study-hub", "expected_commit": "deadbeef", "health_timeout_sec": 5},
+            headers=hdrs,
+        )
+        self.assertEqual(r_mis.status_code, 200)
+        self.assertEqual(r_mis.json()["status"], "failed")
+        self.assertIn("expected_commit mismatch", r_mis.json()["reason"])
+        self.assertFalse(any("build" in c for c in executed_cmds))
+
+        # 6. Invalid git ref or external health_url rejected with HTTP 400
+        self.assertEqual(
+            client.post("/api/deploy", json={"stack": "study-hub", "branch": "--evil"}, headers=hdrs).status_code,
+            400,
+        )
+        self.assertEqual(
+            client.post(
+                "/api/deploy",
+                json={"stack": "study-hub", "health_url": "http://169.254.169.254/latest/meta-data"},
+                headers=hdrs,
+            ).status_code,
+            400,
+        )
 
 
 class GitOpsEvolverTests(unittest.TestCase):
@@ -408,6 +451,138 @@ class GitOpsEvolverTests(unittest.TestCase):
         res_rb = mgr_rb.approve_proposal(prop2["id"])
         self.assertEqual(res_rb["status"], "rolled_back")
         self.assertNotIn("# will rollback", (self.stacks_repo / "stacks/study-hub/Dockerfile.web").read_text())
+
+    def test_rework_updates_existing_branch_and_push_failure_skips_deploy(self) -> None:
+        db = self.EvolverDatabase(self.base / "data2" / "evolver.db")
+
+        class _CountingDeployer:
+            token = "tok"
+
+            def __init__(self) -> None:
+                self.calls: list[dict[str, Any]] = []
+
+            def deploy(self, **kwargs):
+                self.calls.append(kwargs)
+                return {
+                    "status": "deployed",
+                    "previous_commit": "prev",
+                    "deployed_commit": kwargs.get("expected_commit", ""),
+                    "reason": "ok",
+                    "logs": "ok",
+                }
+
+        class _MockProvider:
+            def __init__(self, fn):
+                self.fn = fn
+
+            def run_sandbox(self, sb_ctx, on_log):
+                return self.fn(sb_ctx)
+
+        dep = _CountingDeployer()
+        mgr = self.SandboxManager(
+            db=db,
+            vault_dir=None,
+            stacks_src_dir=self.stacks_repo,
+            work_dir=self.base / "work2",
+            stacks_repo_dir=self.stacks_repo,
+            allowed_stacks={"study-hub"},
+            deployer=dep,
+        )
+
+        # 1. Generate v1 and sync its branch so agent/proposal-<id> already exists
+        def v1_agent(sb_ctx):
+            df = sb_ctx.stack_sandbox_dir / "Dockerfile.web"
+            df.write_text(df.read_text(encoding="utf-8") + "# marker-v1\n", encoding="utf-8")
+            return {"title": "V1", "rationale": "V1", "commit_message": "chore(study-hub): v1 marker"}
+
+        j1 = db.create_job(job_type="auto_system_improve", target="study-hub", title="V1", prompt="x")
+        p1 = mgr.execute_sandbox_job(job=j1, provider=_MockProvider(v1_agent), on_log=lambda _m: None)
+        p1_synced = mgr.sync_proposal_branch(p1["id"])
+        self.assertEqual(p1_synced["push_status"], "pushed")
+
+        # 2. Rework proposal to v2 -> push_status must reset to pending_branch_sync and approve must merge v2!
+        rw = mgr.rework_proposal(p1["id"], "Replace v1 with v2")
+
+        def v2_agent(sb_ctx):
+            df = sb_ctx.stack_sandbox_dir / "Dockerfile.web"
+            txt = df.read_text(encoding="utf-8").replace("# marker-v1", "# marker-v2")
+            df.write_text(txt, encoding="utf-8")
+            return {"title": "V2", "rationale": "V2", "commit_message": "chore(study-hub): v2 marker"}
+
+        p2 = mgr.execute_sandbox_job(
+            job=rw["job"],
+            provider=_MockProvider(v2_agent),
+            on_log=lambda _m: None,
+            rework_proposal_id=p1["id"],
+        )
+        self.assertEqual(p2["push_status"], "pending_branch_sync")
+        approved = mgr.approve_proposal(p1["id"])
+        self.assertEqual(approved["status"], "approved")
+        final_df = (self.stacks_repo / "stacks/study-hub/Dockerfile.web").read_text(encoding="utf-8")
+        self.assertIn("# marker-v2", final_df)
+        self.assertNotIn("# marker-v1", final_df)
+        self.assertEqual(len(dep.calls), 1)
+
+        # 3. Break remote URL so git push fails -> deployer MUST NOT be called and merge commit MUST be reverted
+        subprocess.run(
+            ["git", "remote", "set-url", "forgejo", str(self.base / "nonexistent-remote.git")],
+            cwd=self.stacks_repo,
+            check=True,
+        )
+
+        def v3_agent(sb_ctx):
+            df = sb_ctx.stack_sandbox_dir / "Dockerfile.web"
+            df.write_text(df.read_text(encoding="utf-8") + "# marker-v3-unpushed\n", encoding="utf-8")
+            return {"title": "V3", "rationale": "V3", "commit_message": "chore(study-hub): v3 marker"}
+
+        j3 = db.create_job(job_type="auto_system_improve", target="study-hub", title="V3", prompt="x")
+        p3 = mgr.execute_sandbox_job(job=j3, provider=_MockProvider(v3_agent), on_log=lambda _m: None)
+        res3 = mgr.approve_proposal(p3["id"])
+        self.assertEqual(res3["status"], "rolled_back")
+        self.assertIn("push_failed_before_deploy", res3["deploy_status"])
+        self.assertEqual(len(dep.calls), 1)  # Still 1: deploy was NOT invoked!
+        self.assertNotIn(
+            "# marker-v3-unpushed",
+            (self.stacks_repo / "stacks/study-hub/Dockerfile.web").read_text(encoding="utf-8"),
+        )
+
+    def test_evolver_worker_revives_paused_quota_and_uses_quota_anchor_setting(self) -> None:
+        from evolver.worker import EvolverWorker
+
+        db = self.EvolverDatabase(self.base / "data3" / "evolver.db")
+        j = db.create_job(job_type="auto_system_improve", target="study-hub", title="Paused", prompt="x")
+        db.update_job(
+            j["id"],
+            status="paused_quota",
+            error_message="429 quota",
+            quota_snapshot={"paused_at": "2026-12-14T10:00:00Z", "gemini_5h_reset": "2026-12-14T15:00:00Z"},
+        )
+        revived = db.revive_paused_quota_jobs(
+            current_usage={"gemini_5h_reset": "2026-12-14T20:00:00Z", "gemini_5h_pct": 100},
+            now_utc=datetime(2026, 12, 14, 15, 5, tzinfo=timezone.utc),
+        )
+        self.assertEqual(revived, [j["id"]])
+        self.assertEqual(db.get_job(j["id"])["status"], "queued")
+
+        mgr = self.SandboxManager(
+            db=db,
+            vault_dir=None,
+            stacks_src_dir=self.stacks_repo,
+            work_dir=self.base / "work3",
+            stacks_repo_dir=None,
+            allowed_stacks={"study-hub"},
+            deployer=None,
+        )
+        # Clear queued job so _can_spawn_autonomous can evaluate anchor setting
+        db.update_job(j["id"], status="failed")
+        worker = EvolverWorker(db=db, sandbox=mgr, quota_client=None)
+        # Daytime 10:00 outside sandbox_window 19:00-06:00, but anchor trigger + agy-quota setting == sandbox -> True
+        can_spawn = worker._can_spawn_autonomous(
+            now=datetime(2026, 12, 14, 10, 0),
+            schedule={"is_anchor_trigger": True, "reason": "morning_5h_anchor"},
+            quota_settings={"agy_5h_anchor_idle_action": "sandbox"},
+        )
+        self.assertTrue(can_spawn)
 
     @unittest.skipIf(TestClient is None, "FastAPI TestClient not installed")
     def test_evolver_web_http_api(self) -> None:
