@@ -17,22 +17,64 @@ services:
       - ${STUDY_SYNCTHING_CONFIG_DIR:-/mnt/data-sync/study-syncthing}:/var/syncthing/config
       - ${STUDY_VAULT_DIR:-/mnt/data-sync/study-vault}:/var/syncthing/study-vault
 
-  study-hub:
-    build: .
-    image: study-hub:latest
-    container_name: study-hub
+  study-web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    image: study-hub-web:latest
+    container_name: study-web
     user: "1000:1000"
     restart: unless-stopped
+    mem_limit: 1g
+    cpus: 1.5
     ports:
       - "127.0.0.1:3040:3040"
       - "${TAILSCALE_IP}:3040:3040"
     volumes:
       - ${STUDY_VAULT_DIR:-/mnt/data-sync/study-vault}:/vault
       - ${STUDY_HUB_DATA_DIR:-/mnt/data-sync/study-hub}:/data
-      - ${STUDY_HUB_WORK_DIR:-/mnt/data-nosync/study-hub-work}:/work
+      - ${STUDY_HUB_WORK_DIR:-/mnt/data-nosync/study-hub-work}/uploads:/work/uploads
+      - ${STUDY_HUB_WORK_DIR:-/mnt/data-nosync/study-hub-work}/exports:/work/exports
     environment:
       - TZ=Europe/Prague
-      - HOME=/data/home
+      - STUDY_VAULT_DIR=/vault
+      - STUDY_HUB_DATA_DIR=/data
+      - STUDY_HUB_WORK_DIR=/work
+      - DEFAULT_PROVIDER=${STUDY_HUB_DEFAULT_PROVIDER:-agy}
+      - AGY_DRAIN_WINDOW=${STUDY_HUB_DRAIN_WINDOW:-22:00-07:00}
+      - AGY_QUOTA_URL=${AGY_QUOTA_URL:-http://agy-quota:8090}
+      - EVOLVER_INTERNAL_URL=${EVOLVER_INTERNAL_URL:-http://evolver-web:3050}
+      - EVOLVER_PUBLIC_URL=${EVOLVER_PUBLIC_URL:-http://${TAILSCALE_IP}:3050}
+      - STUDY_HUB_GIT_AUTHOR_NAME=${STUDY_HUB_GIT_AUTHOR_NAME:-study-hub}
+      - STUDY_HUB_GIT_AUTHOR_EMAIL=${STUDY_HUB_GIT_AUTHOR_EMAIL:-study-hub@testudines.local}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3040/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - default
+      - agent-bus
+
+  study-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    image: study-hub-worker:latest
+    container_name: study-worker
+    user: "1000:1000"
+    restart: unless-stopped
+    mem_limit: 4g
+    cpus: 2.0
+    pids_limit: 256
+    volumes:
+      - ${STUDY_VAULT_DIR:-/mnt/data-sync/study-vault}:/vault
+      - ${STUDY_HUB_DATA_DIR:-/mnt/data-sync/study-hub}:/data
+      - ${STUDY_HUB_WORK_DIR:-/mnt/data-nosync/study-hub-work}:/work
+      - ${AGY_HOME_DIR:-/mnt/data-sync/agy-home}:/agy-home
+    environment:
+      - TZ=Europe/Prague
+      - HOME=/agy-home
       - STUDY_VAULT_DIR=/vault
       - STUDY_HUB_DATA_DIR=/data
       - STUDY_HUB_WORK_DIR=/work
@@ -40,16 +82,13 @@ services:
       - ANTHROPIC_API_KEY=${STUDY_HUB_ANTHROPIC_API_KEY:-}
       - DEFAULT_PROVIDER=${STUDY_HUB_DEFAULT_PROVIDER:-agy}
       - AGY_DRAIN_WINDOW=${STUDY_HUB_DRAIN_WINDOW:-22:00-07:00}
-      - STUDY_HUB_GIT_REPO_DIR=${STUDY_HUB_GIT_REPO_DIR:-/data/repos/testudines-stacks}
-      - STUDY_HUB_FORGEJO_REMOTE=${STUDY_HUB_FORGEJO_REMOTE:-forgejo}
-      - STUDY_HUB_GIT_SSH_KEY=${STUDY_HUB_GIT_SSH_KEY:-/data/ssh/id_ed25519_agent}
-      - STUDY_HUB_GIT_KNOWN_HOSTS=${STUDY_HUB_GIT_KNOWN_HOSTS:-/data/ssh/known_hosts}
-      - STUDY_HUB_GIT_AUTHOR_NAME=${STUDY_HUB_GIT_AUTHOR_NAME:-study-hub-agent}
-      - STUDY_HUB_GIT_AUTHOR_EMAIL=${STUDY_HUB_GIT_AUTHOR_EMAIL:-study-hub-agent@testudines.local}
+      - AGY_QUOTA_URL=${AGY_QUOTA_URL:-http://agy-quota:8090}
+      - STUDY_HUB_GIT_AUTHOR_NAME=${STUDY_HUB_GIT_AUTHOR_NAME:-study-hub}
+      - STUDY_HUB_GIT_AUTHOR_EMAIL=${STUDY_HUB_GIT_AUTHOR_EMAIL:-study-hub@testudines.local}
     networks:
       - default
-      - forgejo-net
+      - agent-bus
 
 networks:
-  forgejo-net:
+  agent-bus:
     external: true

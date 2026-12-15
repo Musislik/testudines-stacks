@@ -1,0 +1,139 @@
+services:
+  agy-quota:
+    build: ./agy-quota
+    image: testudines-agy-quota:latest
+    container_name: agy-quota
+    user: "1000:1000"
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    volumes:
+      - ${AGY_HOME_DIR:-/mnt/data-sync/agy-home}:/agy-home
+      - ${AGY_QUOTA_DATA_DIR:-/mnt/data-sync/agy-quota}:/data
+      - ${AGY_QUOTA_WORK_DIR:-/mnt/data-nosync/agy-quota-work}:/work
+    environment:
+      - TZ=Europe/Prague
+      - HOME=/agy-home
+      - AGY_QUOTA_DATA_DIR=/data
+      - AGY_QUOTA_WORK_DIR=/work
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - agent-bus
+
+  gitops-deployer:
+    build: ./deployer
+    image: testudines-gitops-deployer:latest
+    container_name: gitops-deployer
+    user: "1000:${DOCKER_GID:-999}"
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /opt/testudines-stacks:/opt/testudines-stacks
+      - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/ssh:/ssh:ro
+      - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/deployer:/data
+    environment:
+      - TZ=Europe/Prague
+      - STACKS_ROOT=/opt/testudines-stacks
+      - EVOLVER_ALLOWED_STACKS=${EVOLVER_ALLOWED_STACKS:-study-hub}
+      - DEPLOYER_INTERNAL_TOKEN=${DEPLOYER_INTERNAL_TOKEN}
+      - DEPLOYER_GIT_SSH_KEY=/ssh/id_ed25519_agent
+      - DEPLOYER_GIT_KNOWN_HOSTS=/ssh/known_hosts
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - agent-bus
+      - forgejo-net
+
+  evolver-web:
+    build: ./evolver
+    image: testudines-gitops-evolver:latest
+    container_name: evolver-web
+    user: "1000:1000"
+    restart: unless-stopped
+    command: ["uvicorn", "evolver.web:app", "--host", "0.0.0.0", "--port", "3050"]
+    ports:
+      - "127.0.0.1:3050:3050"
+      - "${TAILSCALE_IP}:3050:3050"
+    volumes:
+      - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/db:/data/db
+      - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/ssh:/data/ssh:ro
+      - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/repos:/data/repos
+      - ${GITOPS_EVOLVER_WORK_DIR:-/mnt/data-nosync/gitops-evolver-work}:/work
+      - ${STUDY_VAULT_DIR:-/mnt/data-sync/study-vault}:/vault
+      - /opt/testudines-stacks:/stacks-src:ro
+    environment:
+      - TZ=Europe/Prague
+      - EVOLVER_DATA_DIR=/data/db
+      - EVOLVER_WORK_DIR=/work
+      - STUDY_VAULT_DIR=/vault
+      - EVOLVER_STACKS_SRC_DIR=/stacks-src
+      - EVOLVER_STACKS_REPO_DIR=/data/repos/testudines-stacks
+      - EVOLVER_FORGEJO_REMOTE=${EVOLVER_FORGEJO_REMOTE:-forgejo}
+      - EVOLVER_GIT_SSH_KEY=/data/ssh/id_ed25519_agent
+      - EVOLVER_GIT_KNOWN_HOSTS=/data/ssh/known_hosts
+      - EVOLVER_ALLOWED_STACKS=${EVOLVER_ALLOWED_STACKS:-study-hub}
+      - AGY_QUOTA_URL=http://agy-quota:8090
+      - DEPLOYER_URL=http://gitops-deployer:8095
+      - DEPLOYER_INTERNAL_TOKEN=${DEPLOYER_INTERNAL_TOKEN}
+      - STUDY_HUB_PUBLIC_URL=http://${TAILSCALE_IP}:3040
+      - DEFAULT_PROVIDER=${EVOLVER_DEFAULT_PROVIDER:-agy}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3050/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      - agy-quota
+      - gitops-deployer
+    networks:
+      - agent-bus
+      - forgejo-net
+
+  evolver-worker:
+    build: ./evolver
+    image: testudines-gitops-evolver:latest
+    container_name: evolver-worker
+    user: "1000:1000"
+    restart: unless-stopped
+    command: ["python3", "-m", "evolver.worker"]
+    mem_limit: 4g
+    cpus: 2.0
+    pids_limit: 256
+    volumes:
+      - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/db:/data/db
+      - ${GITOPS_EVOLVER_WORK_DIR:-/mnt/data-nosync/gitops-evolver-work}:/work
+      - ${STUDY_VAULT_DIR:-/mnt/data-sync/study-vault}:/vault:ro
+      - ${AGY_HOME_DIR:-/mnt/data-sync/agy-home}:/agy-home
+      - /opt/testudines-stacks:/stacks-src:ro
+    environment:
+      - TZ=Europe/Prague
+      - HOME=/agy-home
+      - EVOLVER_DATA_DIR=/data/db
+      - EVOLVER_WORK_DIR=/work
+      - STUDY_VAULT_DIR=/vault
+      - EVOLVER_STACKS_SRC_DIR=/stacks-src
+      - EVOLVER_ALLOWED_STACKS=${EVOLVER_ALLOWED_STACKS:-study-hub}
+      - AGY_QUOTA_URL=http://agy-quota:8090
+      - DEFAULT_PROVIDER=${EVOLVER_DEFAULT_PROVIDER:-agy}
+      - GEMINI_API_KEY=${EVOLVER_GEMINI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${EVOLVER_ANTHROPIC_API_KEY:-}
+    depends_on:
+      - agy-quota
+    networks:
+      - agent-bus
+
+networks:
+  agent-bus:
+    external: true
+  forgejo-net:
+    external: true

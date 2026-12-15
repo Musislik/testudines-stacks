@@ -1,0 +1,398 @@
+"""FastAPI Web UI and GitOps Control Plane for GitOps Evolver (:3050)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
+
+from evolver.db import EvolverDatabase
+from evolver.quota_client import QuotaClient
+from evolver.sandbox import DeployerClient, SandboxManager
+from evolver.targets import get_target, list_targets
+
+
+# ----------------------------------------------------------------------
+# Module-scope Pydantic request models
+# ----------------------------------------------------------------------
+class TriggerProposalBody(BaseModel):
+    target: str = "study-hub"
+    schedule_mode: str = "drain"
+    hint: str = ""
+    provider: str | None = None
+
+
+class ProposalReworkBody(BaseModel):
+    feedback: str
+    provider: str | None = None
+
+
+class ProposalEditedFilePayload(BaseModel):
+    repo: str
+    path: str
+    proposed_content: str
+
+
+class ProposalManualEditBody(BaseModel):
+    files: list[ProposalEditedFilePayload]
+    approve_immediately: bool = True
+
+
+class ProposalRejectBody(BaseModel):
+    feedback: str = ""
+
+
+class EvolverSettingsBody(BaseModel):
+    sandbox_enabled: bool | str | None = None
+    sandbox_window: str | None = None
+    sandbox_cooldown_hours: float | str | None = None
+    sandbox_max_pending: int | str | None = None
+    default_provider: str | None = None
+    agy_model: str | None = None
+    gemini_model: str | None = None
+    claude_model: str | None = None
+    default_target: str | None = None
+
+
+def _bool_setting_str(val: bool | str) -> str:
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    return "1" if str(val).strip().lower() in {"1", "true", "yes", "on"} else "0"
+
+
+@dataclass
+class EvolverWebContext:
+    db: EvolverDatabase
+    sandbox: SandboxManager
+    quota_client: QuotaClient | None
+    deployer: DeployerClient | None
+    allowed_stacks: set[str]
+    study_hub_public_url: str
+
+
+def create_context(
+    *,
+    data_dir: Path | str | None = None,
+    work_dir: Path | str | None = None,
+    vault_dir: Path | str | None = None,
+    stacks_src_dir: Path | str | None = None,
+    stacks_repo_dir: Path | str | None = None,
+    allowed_stacks: set[str] | None = None,
+    quota_url: str | None = None,
+    deployer_url: str | None = None,
+    deployer_token: str | None = None,
+    ssh_key_path: Path | str | None = None,
+    known_hosts_path: Path | str | None = None,
+) -> EvolverWebContext:
+    d_dir = Path(data_dir or os.environ.get("EVOLVER_DATA_DIR", "/data"))
+    w_dir = Path(work_dir or os.environ.get("EVOLVER_WORK_DIR", "/work"))
+    v_dir = Path(vault_dir or os.environ.get("STUDY_VAULT_DIR", "/vault"))
+    s_src = Path(stacks_src_dir or os.environ.get("EVOLVER_STACKS_SRC_DIR", "/stacks-src"))
+    s_repo = (
+        stacks_repo_dir
+        if stacks_repo_dir is not None
+        else os.environ.get("EVOLVER_STACKS_REPO_DIR", "/data/repos/testudines-stacks")
+    )
+    allowed = (
+        allowed_stacks
+        if allowed_stacks is not None
+        else {s.strip() for s in os.environ.get("EVOLVER_ALLOWED_STACKS", "study-hub").split(",") if s.strip()}
+    )
+
+    d_dir.mkdir(parents=True, exist_ok=True)
+    w_dir.mkdir(parents=True, exist_ok=True)
+    db = EvolverDatabase(d_dir / "evolver.db", default_provider=os.environ.get("DEFAULT_PROVIDER", "agy"))
+
+    q_url = quota_url if quota_url is not None else os.environ.get("AGY_QUOTA_URL", "http://agy-quota:8090")
+    qc = QuotaClient(q_url, consumer="evolver-web") if q_url.strip() else None
+
+    dep_url = deployer_url if deployer_url is not None else os.environ.get("DEPLOYER_URL", "http://gitops-deployer:8095")
+    dep_tok = deployer_token if deployer_token is not None else os.environ.get("DEPLOYER_INTERNAL_TOKEN", "")
+    dep = DeployerClient(dep_url, dep_tok) if dep_url.strip() else None
+
+    sandbox = SandboxManager(
+        db=db,
+        vault_dir=v_dir if v_dir.is_dir() else None,
+        stacks_src_dir=s_src,
+        work_dir=w_dir,
+        stacks_repo_dir=s_repo,
+        allowed_stacks=allowed,
+        forgejo_remote=os.environ.get("EVOLVER_FORGEJO_REMOTE", "forgejo"),
+        ssh_key_path=ssh_key_path,
+        known_hosts_path=known_hosts_path,
+        deployer=dep,
+    )
+    study_url = os.environ.get("STUDY_HUB_PUBLIC_URL", "").strip()
+    return EvolverWebContext(
+        db=db,
+        sandbox=sandbox,
+        quota_client=qc,
+        deployer=dep,
+        allowed_stacks=allowed,
+        study_hub_public_url=study_url,
+    )
+
+
+def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
+    ev = ctx or create_context()
+    templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+
+    async def _branch_sync_loop() -> None:
+        while True:
+            try:
+                for prop in ev.db.list_proposals(limit=30):
+                    if prop.get("push_status") == "pending_branch_sync":
+                        await asyncio.to_thread(ev.sandbox.sync_proposal_branch, int(prop["id"]))
+            except Exception as exc:
+                print(f"[evolver-web] branch sync error: {exc}", flush=True)
+            await asyncio.sleep(20.0)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        sync_task = asyncio.create_task(_branch_sync_loop())
+        try:
+            yield
+        finally:
+            sync_task.cancel()
+            try:
+                await sync_task
+            except asyncio.CancelledError:
+                pass
+
+    app = FastAPI(title="Testudines GitOps Evolver", version="1.0.0", lifespan=lifespan)
+    app.state.ev = ev
+
+    def _safe_quota_status() -> dict[str, Any]:
+        if ev.quota_client is None:
+            return {"schedule": {"can_drain": False, "reason": "offline", "pools": {}}, "active_lease": None}
+        try:
+            return ev.quota_client.get_status()
+        except Exception as exc:
+            return {
+                "schedule": {"can_drain": False, "reason": f"unreachable: {exc}", "pools": {}},
+                "active_lease": None,
+            }
+
+    @app.get("/", response_class=HTMLResponse)
+    async def dashboard(request: Request):
+        proposals = ev.db.list_proposals(limit=50)
+        jobs = ev.db.list_jobs(limit=40)
+        deploys = ev.db.list_deploys(limit=30)
+        settings = ev.db.get_all_settings()
+        targets = list_targets(ev.allowed_stacks)
+        quota_info = await asyncio.to_thread(_safe_quota_status)
+        stacks_status = await asyncio.to_thread(ev.deployer.list_stacks) if ev.deployer else []
+        pending_count = sum(1 for p in proposals if p["status"] in {"pending", "reworking"})
+
+        study_url = ev.study_hub_public_url
+        if not study_url:
+            host = request.url.hostname or "127.0.0.1"
+            study_url = f"http://{host}:3040"
+
+        return templates.TemplateResponse(
+            request,
+            "index.html",
+            {
+                "proposals": proposals,
+                "pending_count": pending_count,
+                "jobs": jobs,
+                "deploys": deploys,
+                "settings": settings,
+                "targets": targets,
+                "quota": quota_info.get("schedule") or {},
+                "active_lease": quota_info.get("active_lease"),
+                "stacks_status": stacks_status,
+                "study_hub_url": study_url,
+            },
+        )
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        props = ev.db.list_proposals(limit=100)
+        return {
+            "status": "ok",
+            "pending_proposals": sum(1 for p in props if p["status"] in {"pending", "reworking"}),
+            "queued_jobs": len(ev.db.list_queued_jobs()),
+            "allowed_stacks": sorted(ev.allowed_stacks),
+        }
+
+    @app.get("/api/targets")
+    def get_targets() -> dict[str, Any]:
+        return {"targets": list_targets(ev.allowed_stacks)}
+
+    @app.get("/api/proposals/summary")
+    def proposals_summary() -> dict[str, Any]:
+        props = ev.db.list_proposals(limit=100)
+        return {
+            "pending": sum(1 for p in props if p["status"] == "pending"),
+            "reworking": sum(1 for p in props if p["status"] == "reworking"),
+            "approved": sum(1 for p in props if p["status"] == "approved"),
+            "rolled_back": sum(1 for p in props if p["status"] == "rolled_back"),
+            "total": len(props),
+        }
+
+    @app.get("/api/proposals")
+    def list_proposals(status: str | None = None, limit: int = 50) -> dict[str, Any]:
+        return {"proposals": ev.db.list_proposals(status=status, limit=limit)}
+
+    @app.get("/api/proposals/{proposal_id}")
+    def get_proposal(proposal_id: int) -> dict[str, Any]:
+        prop = ev.db.get_proposal(proposal_id)
+        if not prop:
+            raise HTTPException(status_code=404, detail="Proposal not found")
+        return prop
+
+    @app.post("/api/proposals/trigger")
+    def trigger_proposal(body: TriggerProposalBody) -> JSONResponse:
+        mode = (body.schedule_mode or "drain").strip()
+        if mode not in {"immediate", "drain"}:
+            raise HTTPException(status_code=400, detail="schedule_mode must be 'immediate' or 'drain'")
+        try:
+            tgt = get_target(body.target, allowed_stacks=ev.allowed_stacks)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        hint = (body.hint or "").strip()
+        prompt = (
+            hint
+            if hint
+            else f"Autonomous review of {tgt.name}: propose, implement, and test one high-value upgrade or fix."
+        )
+        provider = (body.provider or ev.db.get_setting("default_provider", "agy")).strip()
+        job = ev.db.create_job(
+            job_type="auto_system_improve",
+            target=tgt.name,
+            title=f"Revize {tgt.name}" + (f": {hint[:42]}" if hint else ""),
+            prompt=prompt,
+            provider=provider,
+            schedule_mode=mode,
+        )
+        return JSONResponse(job, status_code=201)
+
+    @app.post("/api/proposals/{proposal_id}/approve")
+    def approve_proposal(proposal_id: int) -> dict[str, Any]:
+        try:
+            return ev.sandbox.approve_proposal(proposal_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/proposals/{proposal_id}/rework")
+    def rework_proposal(proposal_id: int, body: ProposalReworkBody) -> dict[str, Any]:
+        try:
+            return ev.sandbox.rework_proposal(proposal_id, body.feedback, provider=body.provider)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/proposals/{proposal_id}/manual-edit")
+    def manual_edit_proposal(proposal_id: int, body: ProposalManualEditBody) -> dict[str, Any]:
+        try:
+            files_payload = [
+                {"repo": f.repo, "path": f.path, "proposed_content": f.proposed_content}
+                for f in body.files
+            ]
+            return ev.sandbox.manual_edit_proposal(
+                proposal_id,
+                files_payload,
+                approve_immediately=body.approve_immediately,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/proposals/{proposal_id}/reject")
+    def reject_proposal(proposal_id: int, body: ProposalRejectBody | None = None) -> dict[str, Any]:
+        try:
+            return ev.sandbox.reject_proposal(proposal_id, feedback=(body.feedback if body else ""))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/proposals/{proposal_id}/revert")
+    def revert_proposal(proposal_id: int) -> dict[str, Any]:
+        try:
+            return ev.sandbox.revert_proposal(proposal_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/proposals/{proposal_id}/push")
+    def push_proposal(proposal_id: int) -> dict[str, Any]:
+        try:
+            return ev.sandbox.retry_proposal_push(proposal_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/proposals/{proposal_id}/patch")
+    def download_patch(proposal_id: int) -> PlainTextResponse:
+        prop = ev.db.get_proposal(proposal_id)
+        if not prop:
+            raise HTTPException(status_code=404, detail="Proposal not found")
+        return PlainTextResponse(
+            prop.get("unified_diff", ""),
+            headers={"Content-Disposition": f'attachment; filename="proposal-{proposal_id}.patch"'},
+        )
+
+    @app.get("/api/jobs")
+    def list_jobs(limit: int = 50) -> dict[str, Any]:
+        return {"jobs": ev.db.list_jobs(limit=limit)}
+
+    @app.post("/api/jobs/{job_id}/retry")
+    def retry_job(job_id: int) -> dict[str, Any]:
+        job = ev.db.retry_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job
+
+    @app.get("/api/deploys")
+    def list_deploys(limit: int = 30) -> dict[str, Any]:
+        return {"deploys": ev.db.list_deploys(limit=limit)}
+
+    @app.get("/api/stacks")
+    def list_stacks() -> dict[str, Any]:
+        return {"stacks": ev.deployer.list_stacks() if ev.deployer else []}
+
+    @app.get("/api/settings")
+    def get_settings() -> dict[str, Any]:
+        return {
+            "settings": ev.db.get_all_settings(),
+            "quota": _safe_quota_status(),
+        }
+
+    @app.post("/api/settings")
+    def update_settings(body: EvolverSettingsBody) -> dict[str, Any]:
+        updates: dict[str, str] = {}
+        for field_name in (
+            "sandbox_window",
+            "sandbox_cooldown_hours",
+            "sandbox_max_pending",
+            "default_provider",
+            "agy_model",
+            "gemini_model",
+            "claude_model",
+            "default_target",
+        ):
+            val = getattr(body, field_name)
+            if val is not None:
+                updates[field_name] = str(val).strip()
+        if body.sandbox_enabled is not None:
+            updates["sandbox_enabled"] = _bool_setting_str(body.sandbox_enabled)
+        return {"settings": ev.db.set_settings_bulk(updates)}
+
+    return app
+
+
+app = create_app() if os.environ.get("EVOLVER_SKIP_AUTOCREATE") != "1" else None

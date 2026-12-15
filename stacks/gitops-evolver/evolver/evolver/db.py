@@ -1,0 +1,421 @@
+"""SQLite WAL storage for GitOps Evolver jobs, system proposals, deploy logs, and settings."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc_iso(raw: str) -> datetime | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+DEFAULT_EVOLVER_SETTINGS: dict[str, str] = {
+    "sandbox_enabled": "1",
+    "sandbox_window": "19:00-06:00",
+    "sandbox_cooldown_hours": "18",
+    "sandbox_max_pending": "2",
+    "default_provider": "agy",
+    "agy_model": "auto",
+    "gemini_model": "gemini-2.5-pro",
+    "claude_model": "claude-3-7-sonnet-latest",
+    "default_target": "study-hub",
+}
+
+
+class EvolverDatabase:
+    """Thread-safe and process-safe SQLite WAL store for GitOps Evolver."""
+
+    def __init__(self, db_path: Path | str, default_provider: str = "agy"):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.default_provider = default_provider
+        self._init_schema()
+
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS evolver_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    job_type TEXT NOT NULL,
+                    target TEXT NOT NULL DEFAULT 'study-hub',
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT 'agy',
+                    schedule_mode TEXT NOT NULL DEFAULT 'drain',
+                    rework_proposal_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    logs TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    result_summary TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_evolver_jobs_status
+                    ON evolver_jobs(status, schedule_mode, created_at);
+
+                CREATE TABLE IF NOT EXISTS proposals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER REFERENCES evolver_jobs(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    target TEXT NOT NULL DEFAULT 'study-hub',
+                    scope TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    rationale TEXT NOT NULL DEFAULT '',
+                    files_json TEXT NOT NULL,
+                    unified_diff TEXT NOT NULL,
+                    test_output TEXT NOT NULL DEFAULT '',
+                    feedback TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    branch_name TEXT NOT NULL DEFAULT '',
+                    commit_message TEXT NOT NULL DEFAULT '',
+                    push_status TEXT NOT NULL DEFAULT '',
+                    vault_applied_commit TEXT NOT NULL DEFAULT '',
+                    stacks_applied_commit TEXT NOT NULL DEFAULT '',
+                    deploy_status TEXT NOT NULL DEFAULT '',
+                    deploy_logs TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_proposals_status
+                    ON proposals(status, created_at);
+
+                CREATE TABLE IF NOT EXISTS deploy_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    proposal_id INTEGER REFERENCES proposals(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL,
+                    stack TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    previous_commit TEXT NOT NULL DEFAULT '',
+                    deployed_commit TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    logs TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            defaults = dict(DEFAULT_EVOLVER_SETTINGS)
+            defaults["default_provider"] = self.default_provider
+            for k, v in defaults.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    (k, v, now),
+                )
+
+    # ---- Settings ----
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    def get_all_settings(self) -> dict[str, str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        merged = dict(DEFAULT_EVOLVER_SETTINGS)
+        for row in rows:
+            merged[str(row["key"])] = str(row["value"])
+        return merged
+
+    def set_settings_bulk(self, updates: dict[str, str]) -> dict[str, str]:
+        if not updates:
+            return self.get_all_settings()
+        now = utc_now_iso()
+        with self._connect() as conn:
+            for k, v in updates.items():
+                conn.execute(
+                    """
+                    INSERT INTO settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (str(k), str(v), now),
+                )
+        return self.get_all_settings()
+
+    # ---- Jobs ----
+    def create_job(
+        self,
+        *,
+        job_type: str,
+        target: str,
+        title: str,
+        prompt: str,
+        provider: str = "agy",
+        schedule_mode: str = "drain",
+        rework_proposal_id: int | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO evolver_jobs (
+                    created_at, updated_at, job_type, target, title, prompt,
+                    provider, schedule_mode, rework_proposal_id, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')
+                """,
+                (now, now, job_type, target, title, prompt, provider, schedule_mode, rework_proposal_id),
+            )
+            job_id = int(cur.lastrowid)
+        job = self.get_job(job_id)
+        assert job is not None
+        return job
+
+    def get_job(self, job_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM evolver_jobs WHERE id = ?", (job_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM evolver_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_queued_jobs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM evolver_jobs
+                WHERE status = 'queued'
+                ORDER BY CASE WHEN schedule_mode = 'immediate' THEN 0 ELSE 1 END, id ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_active_jobs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM evolver_jobs WHERE status IN ('queued', 'running') ORDER BY id ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def claim_job(self, job_id: int) -> bool:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE evolver_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
+                (now, job_id),
+            )
+            return cur.rowcount == 1
+
+    def append_job_log(self, job_id: int, line: str) -> None:
+        now = utc_now_iso()
+        stamped = f"[{now}] {line.rstrip()}\n"
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE evolver_jobs SET logs = logs || ?, updated_at = ? WHERE id = ?",
+                (stamped, now, job_id),
+            )
+
+    def update_job(self, job_id: int, **fields: Any) -> dict[str, Any] | None:
+        if not fields:
+            return self.get_job(job_id)
+        allowed = {"status", "error_message", "result_summary", "provider", "schedule_mode"}
+        cols = [k for k in fields if k in allowed]
+        if not cols:
+            return self.get_job(job_id)
+        now = utc_now_iso()
+        sets = ", ".join(f"{c} = ?" for c in cols) + ", updated_at = ?"
+        vals = [fields[c] for c in cols] + [now, job_id]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE evolver_jobs SET {sets} WHERE id = ?", vals)
+        return self.get_job(job_id)
+
+    def retry_job(self, job_id: int) -> dict[str, Any] | None:
+        return self.update_job(job_id, status="queued", schedule_mode="immediate", error_message="")
+
+    def last_sandbox_job_time(self) -> datetime | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT created_at FROM evolver_jobs
+                WHERE job_type = 'auto_system_improve' AND status IN ('completed', 'running', 'queued')
+                ORDER BY id DESC LIMIT 1
+                """
+            ).fetchone()
+        return _parse_utc_iso(str(row["created_at"])) if row else None
+
+    # ---- Proposals ----
+    @staticmethod
+    def _row_to_proposal(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            d["files"] = json.loads(d.get("files_json") or "[]")
+        except json.JSONDecodeError:
+            d["files"] = []
+        return d
+
+    def create_proposal(
+        self,
+        *,
+        job_id: int | None,
+        target: str,
+        scope: str,
+        title: str,
+        rationale: str,
+        files: list[dict[str, Any]],
+        unified_diff: str,
+        test_output: str = "",
+        status: str = "pending",
+        branch_name: str = "",
+        commit_message: str = "",
+        push_status: str = "",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO proposals (
+                    job_id, created_at, updated_at, target, scope, title, rationale,
+                    files_json, unified_diff, test_output, status, branch_name, commit_message, push_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    now,
+                    now,
+                    target,
+                    scope,
+                    title,
+                    rationale,
+                    json.dumps(files, ensure_ascii=False),
+                    unified_diff,
+                    test_output,
+                    status,
+                    branch_name,
+                    commit_message,
+                    push_status,
+                ),
+            )
+            pid = int(cur.lastrowid)
+        prop = self.get_proposal(pid)
+        assert prop is not None
+        return prop
+
+    def get_proposal(self, proposal_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+        return self._row_to_proposal(row)
+
+    def list_proposals(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM proposals WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM proposals ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [self._row_to_proposal(r) for r in rows if r is not None]
+
+    def update_proposal(self, proposal_id: int, **fields: Any) -> dict[str, Any] | None:
+        if not fields:
+            return self.get_proposal(proposal_id)
+        if "files" in fields:
+            fields["files_json"] = json.dumps(fields.pop("files"), ensure_ascii=False)
+        allowed = {
+            "job_id",
+            "target",
+            "scope",
+            "title",
+            "rationale",
+            "files_json",
+            "unified_diff",
+            "test_output",
+            "feedback",
+            "status",
+            "branch_name",
+            "commit_message",
+            "push_status",
+            "vault_applied_commit",
+            "stacks_applied_commit",
+            "deploy_status",
+            "deploy_logs",
+        }
+        cols = [k for k in fields if k in allowed]
+        if not cols:
+            return self.get_proposal(proposal_id)
+        now = utc_now_iso()
+        sets = ", ".join(f"{c} = ?" for c in cols) + ", updated_at = ?"
+        vals = [fields[c] for c in cols] + [now, proposal_id]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE proposals SET {sets} WHERE id = ?", vals)
+        return self.get_proposal(proposal_id)
+
+    # ---- Deploy History ----
+    def record_deploy(
+        self,
+        *,
+        proposal_id: int | None,
+        stack: str,
+        action: str,
+        status: str,
+        previous_commit: str = "",
+        deployed_commit: str = "",
+        reason: str = "",
+        logs: str = "",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO deploy_history (
+                    proposal_id, created_at, stack, action, status,
+                    previous_commit, deployed_commit, reason, logs
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (proposal_id, now, stack, action, status, previous_commit, deployed_commit, reason, logs),
+            )
+            did = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM deploy_history WHERE id = ?", (did,)).fetchone()
+        return dict(row) if row else {}
+
+    def list_deploys(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM deploy_history ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]

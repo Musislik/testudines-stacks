@@ -1,4 +1,4 @@
-"""Pluggable LLM providers (agy CLI, Gemini API, Claude API) with 2-pass Anti-Balast & Sandbox support."""
+"""Pluggable LLM providers (agy CLI, Gemini API, Claude API) with 2-pass Anti-Balast study workflow."""
 
 from __future__ import annotations
 
@@ -11,12 +11,9 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any, Callable
 
 import httpx
-
-if TYPE_CHECKING:
-    from app.sandbox import SandboxContext
 
 
 class QuotaOrAuthError(RuntimeError):
@@ -332,64 +329,6 @@ def _pass2_auditor_instructions(ctx: ProviderContext, draft_summary: str = "") -
     )
 
 
-def build_sandbox_instructions(sb_ctx: "SandboxContext") -> str:
-    """Build prompt instructions for isolated note-system improvement or rework inside `/work/dev-sandboxes/`."""
-    history_lines: list[str] = []
-    for p in sb_ctx.proposal_history[:20]:
-        fb = f" | user_feedback: {p['feedback']}" if p.get("feedback") else ""
-        history_lines.append(f"- #{p['id']} [{p['status']}] ({p['scope']}): {p['title']}{fb}")
-
-    lines = [
-        "You are an autonomous Staff Engineer improving the Study Hub & Study Vault note-taking system.",
-        "You are running inside a 100% ISOLATED DEVELOPMENT SANDBOX directory containing two trees:",
-        "- `vault/` — disposable worktree copy of study-vault (`scripts/*.py`, `.agents/skills/**`, `98_Sablony/*.md`, `AGENTS.md`, `LaTeX Makra.md`).",
-        "- `study-hub/` — disposable copy of Study Hub (`app/*.py`, `app/templates/index.html`, `tests/test_study_hub.py`).",
-        "",
-        "STRICT PRODUCTION-SAFETY & SCOPE RULES:",
-        "1. NEVER modify files outside the current sandbox directory.",
-        "2. NEVER modify `study-hub/app/supervisor.py`, `Dockerfile`, `compose.yaml`, or `requirements.txt` (forbidden by Gate 1).",
-        "3. NEVER edit user study notes (`00_Inbox/`..`05_Priklady/`, `99_Prilohy/`) in this sandbox — only system tooling, validators, templates, skills, Study Hub backend/UI, and tests!",
-        "4. Write all Python code, docstrings, and comments in ASCII-safe technical English (Czech only in Czech HTML UI labels).",
-        "5. Keep FastAPI Pydantic `BaseModel` request classes at module scope in `study-hub/app/main.py` (never inside `create_app()`).",
-        "6. Every feature or bugfix MUST include automated unit tests in `study-hub/tests/test_study_hub.py` (or `vault/scripts/`).",
-        "7. Run and pass BOTH test commands before finishing:",
-        "   - `PYTHONPATH=study-hub STUDY_VAULT_DIR=$PWD/vault pytest study-hub/tests -q` (or `python3 -m unittest discover -s study-hub/tests`)",
-        "   - `python3 vault/scripts/validate_notes.py --root vault --verify-calc`",
-        "8. Write `PROPOSAL.json` in the sandbox root (`./PROPOSAL.json`) with UTF-8 JSON:",
-        '   `{"title": "Strucny cesky nazev vylepseni", "rationale": "2-4 vety cesky: jaky konkretni problem to resi, co se zmenilo a jak to bylo otestovano.", "commit_message": "feat(scope): imperative ASCII Conventional Commit summary\\n\\nOptional short English body explaining why."}`',
-        "   - `commit_message` MUST be ASCII-safe English in Conventional Commits format (`feat|fix|refactor|docs|test|chore|perf|ci|build`, header <= 72 chars).",
-        "9. NEVER run `git commit`, `git checkout`, or `git push` yourself — Study Hub creates the `agent/proposal-<id>` branch, commits with your Conventional Commit message, and pushes to Forgejo automatically after all 5 gates pass.",
-    ]
-
-    if history_lines:
-        lines.append("\nPrevious proposals (DO NOT duplicate existing or rejected ideas):")
-        lines.extend(history_lines)
-
-    if sb_ctx.rework_proposal is not None:
-        rp = sb_ctx.rework_proposal
-        lines.extend(
-            [
-                f"\nREWORK MODE FOR PROPOSAL #{rp['id']}: {rp['title']}",
-                f"Previous rationale: {rp.get('rationale', '')}",
-                f"User rework instructions (MUST address strictly):\n{sb_ctx.job['prompt']}",
-                "The sandbox is already pre-seeded with the previous proposed files. Refine them, run all tests, and update `./PROPOSAL.json` (including a Conventional Commit `commit_message` such as `fix(scope): address review feedback ...`).",
-            ]
-        )
-    else:
-        user_hint = (sb_ctx.job.get("prompt") or "").strip()
-        lines.extend(
-            [
-                "\nTASK: Inspect `vault/scripts/`, `vault/98_Sablony/`, `vault/.agents/skills/`, and `study-hub/app/` + `study-hub/tests/`.",
-                "Identify ONE high-leverage, self-contained bugfix, UX improvement, validator rule, Anki export enhancement, or study workflow feature.",
-                "Implement it cleanly, add thorough tests, verify 0 failures, and write `./PROPOSAL.json`.",
-            ]
-        )
-        if user_hint and not user_hint.startswith("Autonomous "):
-            lines.append(f"\nUser focus hint:\n{user_hint}")
-
-    return "\n".join(lines)
-
-
 def _strip_json_fences(raw: str) -> str:
     text = raw.strip()
     m = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
@@ -479,29 +418,6 @@ class AgyCliProvider:
             summary=summary1 or "Completed via agy CLI",
             auditor_notes=summary2 or "Audited via agy CLI Pass 2",
         )
-
-    def run_sandbox(self, sb_ctx: "SandboxContext", on_log: LogCallback) -> dict[str, str]:
-        agy_bin = shutil.which("agy")
-        if not agy_bin:
-            raise QuotaOrAuthError(
-                "Antigravity CLI ('agy') is not installed or not in PATH inside Study Hub container."
-            )
-        usage = parse_agy_usage()
-        chosen_model = select_agy_model(self.model, usage, preferred_pool=self.preferred_pool)
-        on_log(f"[agy:sandbox] Selected model: {chosen_model} (preferred_pool={self.preferred_pool or 'auto'})")
-        prompt = build_sandbox_instructions(sb_ctx)
-        tmp_dir = sb_ctx.sandbox_dir / "tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        summary = self._exec_agy(
-            agy_bin,
-            prompt,
-            sb_ctx.sandbox_dir,
-            chosen_model,
-            on_log,
-            extra_dirs=[tmp_dir],
-            env_overrides={"TMPDIR": str(tmp_dir)},
-        )
-        return {"summary": summary}
 
     def _exec_agy(
         self,
@@ -709,44 +625,6 @@ class _JsonApiProviderBase:
             summary=summary2 or summary1,
             auditor_notes=auditor_notes or "Verified by Anti-Balast Auditor.",
         )
-
-    def run_sandbox(self, sb_ctx: "SandboxContext", on_log: LogCallback) -> dict[str, str]:
-        schema = (
-            "Respond ONLY with valid JSON matching:\n"
-            '{"title": "Czech title", "rationale": "Czech rationale", '
-            '"commit_message": "feat(scope): imperative ASCII Conventional Commit summary", '
-            '"vault_files": [{"path": "98_Sablony/...", "content": "full file"}], '
-            '"hub_files": [{"path": "app/...", "content": "full file"}]}'
-        )
-        raw = self._call_model(
-            "You improve Study Vault & Study Hub tooling cleanly and return strict JSON.",
-            sanitize_cli_text(build_sandbox_instructions(sb_ctx) + "\n\n" + schema),
-            [],
-        )
-        try:
-            payload = json.loads(_strip_json_fences(raw))
-        except json.JSONDecodeError as exc:
-            raise ProviderError(f"{self.name} sandbox returned invalid JSON: {exc}") from exc
-
-        for entry in payload.get("vault_files") or []:
-            rel = str(entry.get("path") or "").strip().lstrip("/")
-            if rel:
-                dst = sb_ctx.vault_sandbox_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_text(str(entry.get("content") or ""), encoding="utf-8")
-                on_log(f"[{self.name}:sandbox] wrote vault/{rel}")
-        for entry in payload.get("hub_files") or []:
-            rel = str(entry.get("path") or "").strip().lstrip("/")
-            if rel:
-                dst = sb_ctx.hub_sandbox_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_text(str(entry.get("content") or ""), encoding="utf-8")
-                on_log(f"[{self.name}:sandbox] wrote study-hub/{rel}")
-        return {
-            "title": str(payload.get("title") or "").strip(),
-            "rationale": str(payload.get("rationale") or "").strip(),
-            "commit_message": str(payload.get("commit_message") or "").strip(),
-        }
 
 
 class GeminiApiProvider(_JsonApiProviderBase):

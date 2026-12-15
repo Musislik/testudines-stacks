@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Testudines GitOps Evolver</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f1f5f9;
+      --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b;
+      --err: #ef4444; --purple: #a855f7;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+    header { background: #020617; border-bottom: 1px solid var(--border); padding: 1rem 1.5rem; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; }
+    header h1 { margin: 0; font-size: 1.25rem; }
+    .pills { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+    .pill { font-size: 0.8rem; padding: 0.25rem 0.65rem; border-radius: 999px; background: #1e293b; border: 1px solid var(--border); color: var(--text); text-decoration: none; }
+    .pill.ok { border-color: var(--ok); color: #bbf7d0; }
+    .pill.warn { border-color: var(--warn); color: #fef3c7; }
+    .pill.info { border-color: var(--accent); color: #bae6fd; }
+    main { max-width: 1180px; margin: 1.5rem auto; padding: 0 1rem 3rem; }
+    .tabs { display: flex; gap: 0.5rem; border-bottom: 1px solid var(--border); margin-bottom: 1.25rem; flex-wrap: wrap; }
+    .tabs button { background: none; border: none; color: var(--muted); padding: 0.6rem 1rem; cursor: pointer; font-size: 0.95rem; border-bottom: 2px solid transparent; }
+    .tabs button.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1.1rem; margin-bottom: 1rem; }
+    .row { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 0.25rem; }
+    input, select, textarea { width: 100%; background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.65rem; font-family: inherit; }
+    textarea { font-family: ui-monospace, monospace; font-size: 0.85rem; }
+    .btn { padding: 0.45rem 0.9rem; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 0.85rem; text-decoration: none; display: inline-block; }
+    .btn-primary { background: var(--accent); color: #020617; }
+    .btn-ok { background: var(--ok); color: #020617; }
+    .btn-warn { background: var(--warn); color: #020617; }
+    .btn-err { background: var(--err); color: #fff; }
+    .btn-purple { background: var(--purple); color: #fff; }
+    .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+    pre.diff, pre.log { background: #020617; border: 1px solid var(--border); border-radius: 6px; padding: 0.75rem; overflow-x: auto; font-size: 0.8rem; max-height: 360px; white-space: pre-wrap; }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .badge { font-size: 0.75rem; padding: 0.15rem 0.5rem; border-radius: 4px; background: #334155; }
+    .status-approved, .status-deployed, .status-completed { background: #14532d; color: #bbf7d0; }
+    .status-pending, .status-queued { background: #1e3a8a; color: #dbeafe; }
+    .status-reworking, .status-paused_quota, .status-running { background: #78350f; color: #fef3c7; }
+    .status-rejected, .status-failed, .status-rolled_back, .status-reverted { background: #7f1d1d; color: #fecaca; }
+    #flash { display: none; padding: 0.75rem 1rem; border-radius: 8px; margin-bottom: 1rem; background: #1e3a8a; border: 1px solid var(--accent); }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.85rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Testudines GitOps Evolver</h1>
+      <div class="muted">Nadřazený sandbox, 5stupňová verifikace a atomický Docker Compose rollout + rollback</div>
+    </div>
+    <div class="pills">
+      <a class="pill info" href="{{ study_hub_url }}">← Study Hub (:3040)</a>
+      <span class="pill {% if pending_count > 0 %}warn{% else %}ok{% endif %}">Návrhy ke schválení: <strong>{{ pending_count }}</strong></span>
+      <span class="pill {% if quota.can_drain %}ok{% else %}info{% endif %}">
+        agy-quota: <strong>{% if quota.can_drain %}Drain ({{ quota.recommended_drain_pool }}){% else %}Rezerva{% endif %}</strong>
+      </span>
+      {% if active_lease %}
+      <span class="pill warn">Lease: <strong>{{ active_lease.consumer }} (T{{ active_lease.tier }})</strong></span>
+      {% endif %}
+    </div>
+  </header>
+
+  <main>
+    <div id="flash"></div>
+
+    <div class="tabs">
+      <button class="active" data-tab="proposals">Systémové návrhy ({{ pending_count }})</button>
+      <button data-tab="stacks">Stacky &amp; Deploye ({{ deploys|length }})</button>
+      <button data-tab="jobs">Fronta úloh ({{ jobs|length }})</button>
+      <button data-tab="settings">Nastavení</button>
+    </div>
+
+    <!-- TAB: PROPOSALS -->
+    <section id="tab-proposals" class="panel active">
+      <div class="card">
+        <h3 style="margin-top:0;">Nový systémový návrh v izolovaném sandboxu</h3>
+        <p class="muted">
+          <code>evolver-worker</code> běží bez <code>docker.sock</code> a bez SSH klíčů v <code>/work/dev-sandboxes/</code>.
+          Může bezpečně navrhovat úpravy i v <code>Dockerfile*</code>, <code>requirements*.txt</code> a <code>compose.yaml</code>.
+          Po kliknutí na <strong>Schválit a nasadit</strong> provede <code>gitops-deployer</code> čistý build, healthcheck a při chybě automatický rollback.
+        </p>
+        <div class="grid-2" style="margin-bottom:0.75rem;">
+          <div>
+            <label for="trigger-target">Cílový stack / repozitář</label>
+            <select id="trigger-target">
+              {% for t in targets %}
+              <option value="{{ t.name }}" {% if t.name == settings.default_target %}selected{% endif %}>{{ t.name }} — {{ t.description }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div>
+            <label for="trigger-hint">Zadání / směr vylepšení (volitelné)</label>
+            <input id="trigger-hint" type="text" placeholder="Např. Přidej filtrování diffů podle předmětu nebo optimalizuj Dockerfile.web..." />
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary" onclick="triggerProposal('drain')">Naplánovat na večerní Drain (Tier 3)</button>
+          <button class="btn btn-warn" onclick="triggerProposal('immediate')">Spustit hned (Tier 0)</button>
+        </div>
+      </div>
+
+      {% for prop in proposals %}
+      <div class="card" id="proposal-{{ prop.id }}">
+        <div class="row" style="justify-content: space-between;">
+          <div>
+            <strong>#{{ prop.id }} — {{ prop.title }}</strong>
+            <span class="badge status-{{ prop.status }}">{{ prop.status }}</span>
+            <span class="badge">{{ prop.scope }}</span>
+            {% if prop.branch_name %}<span class="badge">{{ prop.branch_name }}</span>{% endif %}
+            {% if prop.push_status %}<span class="badge">git: {{ prop.push_status }}</span>{% endif %}
+            {% if prop.deploy_status %}<span class="badge">deploy: {{ prop.deploy_status }}</span>{% endif %}
+          </div>
+          <div class="muted">{{ prop.created_at }}</div>
+        </div>
+        <p>{{ prop.rationale }}</p>
+        {% if prop.commit_message %}
+        <div class="muted" style="margin-bottom:0.5rem;">Commit: <code>{{ prop.commit_message.splitlines()[0] }}</code></div>
+        {% endif %}
+        <details style="margin-bottom:0.5rem;">
+          <summary class="muted" style="cursor:pointer;">Zobrazit Unified Diff ({{ prop.files|length }} souborů)</summary>
+          <pre class="diff">{{ prop.unified_diff }}</pre>
+        </details>
+        <details style="margin-bottom:0.75rem;">
+          <summary class="muted" style="cursor:pointer;">Výsledek 5stupňové testovací brány</summary>
+          <pre class="log">{{ prop.test_output }}</pre>
+        </details>
+        {% if prop.deploy_logs %}
+        <details style="margin-bottom:0.75rem;">
+          <summary class="muted" style="cursor:pointer;">Log nasazení (gitops-deployer)</summary>
+          <pre class="log">{{ prop.deploy_logs }}</pre>
+        </details>
+        {% endif %}
+
+        <div class="row">
+          {% if prop.status in ['pending', 'reworking'] %}
+          <button class="btn btn-ok" onclick="approveProposal({{ prop.id }})">Schválit a nasadit (GitOps)</button>
+          <button class="btn btn-warn" onclick="toggleBox('rework-{{ prop.id }}')">Přepracovat agentem</button>
+          <button class="btn btn-err" onclick="rejectProposal({{ prop.id }})">Zamítnout</button>
+          {% elif prop.status == 'approved' %}
+          <button class="btn btn-err" onclick="revertProposal({{ prop.id }})">Revertovat a přenasadit</button>
+          {% endif %}
+          <button class="btn btn-ghost" onclick="pushProposal({{ prop.id }})">Sync / Push Forgejo</button>
+          <a class="btn btn-ghost" href="/api/proposals/{{ prop.id }}/patch">Stáhnout .patch</a>
+        </div>
+
+        <div id="rework-{{ prop.id }}" style="display:none; margin-top:0.75rem;">
+          <label for="rework-text-{{ prop.id }}">Pokyn pro přepracování:</label>
+          <textarea id="rework-text-{{ prop.id }}" rows="3" placeholder="Popiš, co má agent upravit..."></textarea>
+          <div style="margin-top:0.4rem;">
+            <button class="btn btn-warn" onclick="submitRework({{ prop.id }})">Odeslat do sandboxu</button>
+          </div>
+        </div>
+      </div>
+      {% else %}
+      <div class="card"><p class="muted">Zatím zde nejsou žádné systémové návrhy.</p></div>
+      {% endfor %}
+    </section>
+
+    <!-- TAB: STACKS & DEPLOYS -->
+    <section id="tab-stacks" class="panel">
+      <div class="card">
+        <h3 style="margin-top:0;">Spravované stacky (gitops-deployer allowlist)</h3>
+        {% for s in stacks_status %}
+        <div class="row" style="justify-content: space-between; padding: 0.45rem 0; border-bottom: 1px solid var(--border);">
+          <div><strong>{{ s.stack }}</strong> <span class="muted">({{ s.detail }})</span></div>
+          <span class="badge {% if s.healthy %}status-approved{% else %}status-failed{% endif %}">{% if s.healthy %}healthy{% else %}unhealthy{% endif %}</span>
+        </div>
+        {% else %}
+        <p class="muted">Deployer není dosažitelný nebo nemá nakonfigurované stacky.</p>
+        {% endfor %}
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">Historie nasazení</h3>
+        {% for d in deploys %}
+        <div style="padding: 0.5rem 0; border-bottom: 1px solid var(--border);">
+          <div class="row" style="justify-content: space-between;">
+            <div>
+              <strong>{{ d.stack }}</strong> [{{ d.action }}]
+              <span class="badge status-{{ d.status }}">{{ d.status }}</span>
+              {% if d.proposal_id %}<span class="muted">proposal #{{ d.proposal_id }}</span>{% endif %}
+            </div>
+            <div class="muted">{{ d.created_at }} | {{ d.deployed_commit[:10] }}</div>
+          </div>
+          {% if d.reason %}<div class="muted">{{ d.reason }}</div>{% endif %}
+          {% if d.logs %}
+          <details><summary class="muted" style="cursor:pointer;">Log</summary><pre class="log">{{ d.logs }}</pre></details>
+          {% endif %}
+        </div>
+        {% else %}
+        <p class="muted">Zatím neproběhl žádný automatický GitOps deploy.</p>
+        {% endfor %}
+      </div>
+    </section>
+
+    <!-- TAB: JOBS -->
+    <section id="tab-jobs" class="panel">
+      {% for j in jobs %}
+      <div class="card">
+        <div class="row" style="justify-content: space-between;">
+          <div>
+            <strong>#{{ j.id }} {{ j.title }}</strong>
+            <span class="badge status-{{ j.status }}">{{ j.status }}</span>
+            <span class="badge">{{ j.target }}</span>
+            <span class="badge">{{ j.schedule_mode }}</span>
+          </div>
+          <div class="muted">{{ j.created_at }}</div>
+        </div>
+        {% if j.result_summary %}<div style="margin-top:0.4rem;">{{ j.result_summary }}</div>{% endif %}
+        {% if j.error_message %}<div style="color:#fca5a5; margin-top:0.4rem;">{{ j.error_message }}</div>{% endif %}
+        {% if j.status in ['failed', 'paused_quota'] %}
+        <div style="margin-top:0.5rem;"><button class="btn btn-warn" onclick="retryJob({{ j.id }})">Zkusit znovu</button></div>
+        {% endif %}
+        {% if j.logs %}
+        <details style="margin-top:0.5rem;"><summary class="muted" style="cursor:pointer;">Logy</summary><pre class="log">{{ j.logs }}</pre></details>
+        {% endif %}
+      </div>
+      {% else %}
+      <div class="card"><p class="muted">Fronta úloh je prázdná.</p></div>
+      {% endfor %}
+    </section>
+
+    <!-- TAB: SETTINGS -->
+    <section id="tab-settings" class="panel">
+      <div class="card">
+        <h3 style="margin-top:0;">Nastavení GitOps Evolveru</h3>
+        <div class="grid-2">
+          <div>
+            <label for="s-window">Okno autonomních revizí (HH:MM-HH:MM)</label>
+            <input id="s-window" value="{{ settings.sandbox_window }}" />
+          </div>
+          <div>
+            <label for="s-cooldown">Min. rozestup návrhů (h)</label>
+            <input id="s-cooldown" type="number" value="{{ settings.sandbox_cooldown_hours }}" />
+          </div>
+          <div>
+            <label for="s-max">Max. otevřených návrhů</label>
+            <input id="s-max" type="number" value="{{ settings.sandbox_max_pending }}" />
+          </div>
+          <div>
+            <label for="s-target">Výchozí cíl</label>
+            <select id="s-target">
+              {% for t in targets %}
+              <option value="{{ t.name }}" {% if t.name == settings.default_target %}selected{% endif %}>{{ t.name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+        <div style="margin: 0.75rem 0;">
+          <label style="display:inline-flex; align-items:center; gap:0.5rem;">
+            <input type="checkbox" id="s-enabled" style="width:auto;" {% if settings.sandbox_enabled == '1' %}checked{% endif %} />
+            Povolit autonomní večerní návrhy (Tier 3 přes agy-quota)
+          </label>
+        </div>
+        <button class="btn btn-primary" onclick="saveSettings()">Uložit nastavení</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    document.querySelectorAll(".tabs button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tabs button").forEach(b => b.classList.remove("active"));
+        document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+      });
+    });
+
+    function flash(msg) {
+      const el = document.getElementById("flash");
+      el.textContent = msg;
+      el.style.display = "block";
+    }
+    function toggleBox(id) {
+      const el = document.getElementById(id);
+      el.style.display = el.style.display === "none" ? "block" : "none";
+    }
+    async function apiPost(url, body) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || ("HTTP " + res.status));
+      return data;
+    }
+    async function triggerProposal(mode) {
+      try {
+        const res = await apiPost("/api/proposals/trigger", {
+          target: document.getElementById("trigger-target").value,
+          hint: document.getElementById("trigger-hint").value,
+          schedule_mode: mode,
+        });
+        flash("Zařazena úloha #" + res.id + " (" + mode + ").");
+        setTimeout(() => location.reload(), 800);
+      } catch (e) { flash("Chyba: " + e.message); }
+    }
+    async function approveProposal(id) {
+      if (!confirm("Spustit 5-gate verifikaci, Git merge a atomický Docker Compose rollout návrhu #" + id + "?")) return;
+      flash("Ověřuji a nasazuji návrh #" + id + "...");
+      try {
+        const res = await apiPost("/api/proposals/" + id + "/approve");
+        flash("Výsledek návrhu #" + id + ": " + res.status + " (deploy: " + res.deploy_status + ")");
+        setTimeout(() => location.reload(), 1000);
+      } catch (e) { flash("Chyba nasazení: " + e.message); }
+    }
+    async function submitRework(id) {
+      const fb = document.getElementById("rework-text-" + id).value;
+      try {
+        await apiPost("/api/proposals/" + id + "/rework", { feedback: fb });
+        flash("Návrh #" + id + " odeslán k přepracování.");
+        setTimeout(() => location.reload(), 800);
+      } catch (e) { flash("Chyba: " + e.message); }
+    }
+    async function rejectProposal(id) {
+      const fb = prompt("Volitelný důvod zamítnutí:") || "";
+      try {
+        await apiPost("/api/proposals/" + id + "/reject", { feedback: fb });
+        location.reload();
+      } catch (e) { flash("Chyba: " + e.message); }
+    }
+    async function revertProposal(id) {
+      if (!confirm("Revertovat návrh #" + id + " v Gitu a přenasadit předchozí stav?")) return;
+      flash("Revertuji návrh #" + id + "...");
+      try {
+        await apiPost("/api/proposals/" + id + "/revert");
+        location.reload();
+      } catch (e) { flash("Chyba revertu: " + e.message); }
+    }
+    async function pushProposal(id) {
+      try {
+        const res = await apiPost("/api/proposals/" + id + "/push");
+        flash("Push stav: " + res.push_status);
+        setTimeout(() => location.reload(), 800);
+      } catch (e) { flash("Chyba push: " + e.message); }
+    }
+    async function retryJob(id) {
+      await apiPost("/api/jobs/" + id + "/retry");
+      location.reload();
+    }
+    async function saveSettings() {
+      try {
+        await apiPost("/api/settings", {
+          sandbox_window: document.getElementById("s-window").value,
+          sandbox_cooldown_hours: document.getElementById("s-cooldown").value,
+          sandbox_max_pending: document.getElementById("s-max").value,
+          default_target: document.getElementById("s-target").value,
+          sandbox_enabled: document.getElementById("s-enabled").checked,
+        });
+        flash("Nastavení uloženo.");
+      } catch (e) { flash("Chyba: " + e.message); }
+    }
+  </script>
+</body>
+</html>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import fcntl
 import hashlib
 import os
 import random
@@ -243,6 +244,57 @@ def load_subject_cheat_sheet(vault_dir: Path, subject: str) -> tuple[str, str]:
     return "", ""
 
 
+class ProcessFileLock:
+    """Thread-reentrant + cross-process fcntl.flock lock for multi-container Git serialization."""
+
+    def __init__(self, vault_dir: Path, lock_name: str = "study-vault.lock"):
+        self.vault_dir = vault_dir
+        self.lock_name = lock_name
+        self._rlock = threading.RLock()
+        self._local = threading.local()
+
+    def _resolve_lock_path(self) -> Path:
+        git_dir = self.vault_dir / ".git"
+        if git_dir.is_dir():
+            return git_dir / self.lock_name
+        return self.vault_dir / f".{self.lock_name}"
+
+    def __enter__(self) -> "ProcessFileLock":
+        self._rlock.acquire()
+        depth = getattr(self._local, "depth", 0)
+        if depth == 0:
+            if self.vault_dir.exists():
+                lp = self._resolve_lock_path()
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                fh = open(lp, "a+", encoding="utf-8")
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                except Exception:
+                    fh.close()
+                    self._rlock.release()
+                    raise
+                self._local.fh = fh
+            else:
+                self._local.fh = None
+        self._local.depth = depth + 1
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        depth = getattr(self._local, "depth", 1) - 1
+        self._local.depth = max(0, depth)
+        try:
+            if self._local.depth == 0:
+                fh = getattr(self._local, "fh", None)
+                self._local.fh = None
+                if fh is not None:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        fh.close()
+        finally:
+            self._rlock.release()
+
+
 class VaultManager:
     """Manages vault validation, isolated worktrees in /work, Split Rule, and Diff Review."""
 
@@ -250,7 +302,7 @@ class VaultManager:
         self.vault_dir = Path(vault_dir)
         self.work_dir = Path(work_dir)
         self.db = db
-        self.git_lock = threading.RLock()
+        self.git_lock = ProcessFileLock(self.vault_dir)
         (self.work_dir / "worktrees").mkdir(parents=True, exist_ok=True)
         (self.work_dir / "uploads").mkdir(parents=True, exist_ok=True)
         (self.work_dir / "tmp").mkdir(parents=True, exist_ok=True)

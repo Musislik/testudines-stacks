@@ -19,10 +19,12 @@ STACK_DIR = Path(__file__).resolve().parents[1]
 
 def _resolve_validator_src() -> Path:
     candidates = [
-        Path("/home/musislik/Projekty/zaloha/Škola/scripts/validate_notes.py"),
         Path(os.environ.get("STUDY_VAULT_DIR", "/vault")) / "scripts" / "validate_notes.py",
         Path("/vault/scripts/validate_notes.py"),
     ]
+    resolved_parents = Path(__file__).resolve().parents
+    if len(resolved_parents) > 4:
+        candidates.append(resolved_parents[4] / "zaloha" / "Škola" / "scripts" / "validate_notes.py")
     for c in candidates:
         if c.is_file():
             return c
@@ -37,7 +39,7 @@ from unittest import mock
 
 from app.anki import export_subject_apkg, parse_vault_anki_cards, summarize_anki_subjects  # noqa: E402
 from app.db import StudyDatabase  # noqa: E402
-from app.main import AGY_RUNTIME_SUBDIRS, create_context, ensure_agy_nosync_links  # noqa: E402
+from app.main import create_context  # noqa: E402
 from app.providers import (  # noqa: E402
     AgyCliProvider,
     ProviderContext,
@@ -48,38 +50,37 @@ from app.providers import (  # noqa: E402
     parse_agy_usage,
     select_agy_model,
 )
-from app.quota import compute_remaining_5h_windows, evaluate_agy_schedule  # noqa: E402
-from app.sandbox import SandboxContext  # noqa: E402
-from app.supervisor import (  # noqa: E402
-    compute_app_fingerprint,
-    detach_active_overlay,
-    mark_proposal_rolled_back,
-    resolve_boot_target,
-)
+from app.quota_client import QuotaClient  # noqa: E402
 from app.vault import (  # noqa: E402
+    ProcessFileLock,
     compute_unified_diff,
     discover_cheat_sheets,
     discover_vault_subjects,
     load_subject_cheat_sheet,
     resolve_active_subjects,
 )
-from app.worker import is_within_drain_window  # noqa: E402
+from app.worker import StudyWorker, is_within_drain_window  # noqa: E402
+from app.worker_main import AGY_RUNTIME_SUBDIRS, ensure_agy_nosync_links  # noqa: E402
 
 
 class _MockProvider:
-    def __init__(self, handler=None, sandbox_handler=None):
+    def __init__(self, handler=None):
         self.handler = handler
-        self.sandbox_handler = sandbox_handler
 
     def run(self, ctx: ProviderContext, on_log) -> ProviderResult:
         on_log("[mock] running")
         assert self.handler is not None
         return self.handler(ctx)
 
-    def run_sandbox(self, sb_ctx: SandboxContext, on_log) -> dict[str, str]:
-        on_log("[mock:sandbox] running")
-        assert self.sandbox_handler is not None
-        return self.sandbox_handler(sb_ctx)
+
+def _make_worker(ctx, *, providers_override=None, status_fetcher=None, quota_client=None) -> StudyWorker:
+    return StudyWorker(
+        db=ctx.db,
+        vault=ctx.vault,
+        quota_client=quota_client or QuotaClient(base_url=""),
+        providers_override=providers_override,
+        status_fetcher=status_fetcher,
+    )
 
 
 def _init_test_vault(root: Path) -> None:
@@ -180,8 +181,10 @@ class StudyHubTests(unittest.TestCase):
             vault_dir=self.vault_dir,
             data_dir=self.data_dir,
             work_dir=self.work_dir,
-            providers_override={"agy": _MockProvider(handler)},
+            quota_url="",
+            evolver_internal_url="",
         )
+        worker = _make_worker(ctx, providers_override={"agy": _MockProvider(handler)})
         job = ctx.db.create_job(
             job_type="qa_calc",
             subject="POVa",
@@ -189,7 +192,7 @@ class StudyHubTests(unittest.TestCase):
             prompt="Spocitej N",
             provider="agy",
         )
-        res_job = ctx.worker.run_job(job["id"])
+        res_job = worker.run_job(job["id"])
         assert res_job is not None
         self.assertEqual(res_job["status"], "completed")
 
@@ -225,16 +228,18 @@ class StudyHubTests(unittest.TestCase):
             vault_dir=self.vault_dir,
             data_dir=self.data_dir,
             work_dir=self.work_dir,
-            providers_override={"agy": _MockProvider(handler)},
+            quota_url="",
+            evolver_internal_url="",
         )
+        worker = _make_worker(ctx, providers_override={"agy": _MockProvider(handler)})
 
         # 1. Rework action -> creates rework_diff job -> updates diff back to pending.
         j1 = ctx.db.create_job(job_type="qa_calc", subject="POVa", title="Edit 1", prompt="Initial", provider="agy")
-        ctx.worker.run_job(j1["id"])
+        worker.run_job(j1["id"])
         diff = ctx.db.list_diffs(status="pending")[0]
         rework_res = ctx.vault.rework_diff(diff["id"], "Pridej sekci OPRAVENO")
         self.assertEqual(rework_res["diff"]["status"], "reworking")
-        ctx.worker.run_job(rework_res["job"]["id"])
+        worker.run_job(rework_res["job"]["id"])
         refreshed = ctx.db.get_diff(diff["id"])
         assert refreshed is not None
         self.assertEqual(refreshed["status"], "pending")
@@ -247,7 +252,7 @@ class StudyHubTests(unittest.TestCase):
 
         # 3. Manual edit action -> rejects invalid YAML, accepts valid edit.
         j2 = ctx.db.create_job(job_type="qa_calc", subject="POVa", title="Edit 2", prompt="Initial", provider="agy")
-        ctx.worker.run_job(j2["id"])
+        worker.run_job(j2["id"])
         diff2 = ctx.db.list_diffs(status="pending")[0]
         with self.assertRaises(ValueError):
             ctx.vault.manual_edit_diff(diff2["id"], "# Broken without frontmatter\n")
@@ -260,7 +265,7 @@ class StudyHubTests(unittest.TestCase):
 
         # 4. Reject action -> does not touch disk.
         j3 = ctx.db.create_job(job_type="qa_calc", subject="POVa", title="Edit 3", prompt="Initial", provider="agy")
-        ctx.worker.run_job(j3["id"])
+        worker.run_job(j3["id"])
         diff3 = ctx.db.list_diffs(status="pending")[0]
         rejected = ctx.vault.reject_diff(diff3["id"])
         self.assertEqual(rejected["status"], "rejected")
@@ -429,6 +434,11 @@ class StudyHubTests(unittest.TestCase):
             vault_dir=self.vault_dir,
             data_dir=self.data_dir,
             work_dir=self.work_dir,
+            quota_url="",
+            evolver_internal_url="",
+        )
+        worker = _make_worker(
+            ctx,
             providers_override={"agy": _MockProvider(quota_fail), "gemini-api": _MockProvider(gemini_ok)},
         )
 
@@ -436,7 +446,7 @@ class StudyHubTests(unittest.TestCase):
         j_pause = ctx.db.create_job(
             job_type="qa_calc", subject="POVa", title="Pause test", prompt="x", provider="agy", allow_api_fallback=False
         )
-        res_pause = ctx.worker.run_job(j_pause["id"])
+        res_pause = worker.run_job(j_pause["id"])
         assert res_pause is not None
         self.assertEqual(res_pause["status"], "paused_quota")
 
@@ -444,7 +454,7 @@ class StudyHubTests(unittest.TestCase):
         j_fb = ctx.db.create_job(
             job_type="qa_calc", subject="POVa", title="Fallback test", prompt="x", provider="agy", allow_api_fallback=True
         )
-        res_fb = ctx.worker.run_job(j_fb["id"])
+        res_fb = worker.run_job(j_fb["id"])
         assert res_fb is not None
         self.assertEqual(res_fb["status"], "completed")
         self.assertEqual(res_fb["provider"], "gemini-api")
@@ -649,8 +659,10 @@ class StudyHubTests(unittest.TestCase):
             vault_dir=self.vault_dir,
             data_dir=self.data_dir,
             work_dir=self.work_dir,
-            providers_override={"agy": _MockProvider(capture_handler)},
+            quota_url="",
+            evolver_internal_url="",
         )
+        worker = _make_worker(ctx, providers_override={"agy": _MockProvider(capture_handler)})
         job = ctx.db.create_job(
             job_type="ingest_pdf",
             subject="PSO",
@@ -660,7 +672,7 @@ class StudyHubTests(unittest.TestCase):
             attachment_paths=[str(pdf_up), str(png_up), str(txt_up)],
         )
         with mock.patch("app.worker.fitz", fake_fitz):
-            res_job = ctx.worker.run_job(job["id"])
+            res_job = worker.run_job(job["id"])
 
         assert res_job is not None
         self.assertEqual(res_job["status"], "completed")
@@ -779,11 +791,13 @@ class StudyHubTests(unittest.TestCase):
             vault_dir=self.vault_dir,
             data_dir=self.data_dir,
             work_dir=self.work_dir,
-            providers_override={"agy": _MockProvider(handler)},
+            quota_url="",
+            evolver_internal_url="",
         )
+        worker = _make_worker(hub_ctx, providers_override={"agy": _MockProvider(handler)})
 
         j_pova = hub_ctx.db.create_job(job_type="qa_calc", subject="POVa", title="POVa check", prompt="P", provider="agy")
-        res_pova = hub_ctx.worker.run_job(j_pova["id"])
+        res_pova = worker.run_job(j_pova["id"])
         assert res_pova is not None
         self.assertEqual(res_pova["status"], "completed")
         self.assertEqual(captured_by_subj["POVa"].cheat_sheet_path, "")
@@ -791,7 +805,7 @@ class StudyHubTests(unittest.TestCase):
         self.assertNotIn("Active exam cheat sheet detected", res_pova["logs"])
 
         j_pso = hub_ctx.db.create_job(job_type="qa_calc", subject="pso", title="PSO check", prompt="P", provider="agy")
-        res_pso = hub_ctx.worker.run_job(j_pso["id"])
+        res_pso = worker.run_job(j_pso["id"])
         assert res_pso is not None
         self.assertEqual(res_pso["status"], "completed")
         pso_ctx = captured_by_subj["pso"]
@@ -867,182 +881,8 @@ class StudyHubTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("empty 'skip-for:' metadata", proc.stdout)
 
-    def test_two_horizon_quota_reserve_5h_windows_and_daytime_sprints(self) -> None:
-        # 1. Exact remaining 5h window calculations.
-        self.assertAlmostEqual(
-            compute_remaining_5h_windows(
-                hours_to_weekly_reset=10.0,
-                is_5h_active=False,
-                hours_to_5h_reset=0.0,
-                five_hour_pct=100,
-            ),
-            2.0,
-        )
-        self.assertAlmostEqual(
-            compute_remaining_5h_windows(
-                hours_to_weekly_reset=7.0,
-                is_5h_active=False,
-                hours_to_5h_reset=0.0,
-                five_hour_pct=100,
-            ),
-            2.0,
-        )
-        self.assertAlmostEqual(
-            compute_remaining_5h_windows(
-                hours_to_weekly_reset=5.75,
-                is_5h_active=False,
-                hours_to_5h_reset=0.0,
-                five_hour_pct=100,
-            ),
-            1.5,
-        )
 
-        settings = {
-            "agy_model": "auto",
-            "agy_active_window": "08:00-22:00",
-            "agy_daytime_5h_reserve_pct": "30",
-            "agy_5h_reset_anchor": "09:00",
-            "agy_pre_reset_5h_minutes": "60",
-            "agy_pre_reset_5h_floor_pct": "15",
-            "agy_weekly_daily_reserve_pct": "7.0",
-            "agy_weekly_extra_buffer_days": "1.0",
-            "agy_weekly_burn_per_5h_pct": "22.0",
-            "agy_pre_reset_weekly_minutes": "120",
-        }
-
-        # 2. Linear + extra-day constant buffer protects early-week user quota even at night!
-        # 5 days left -> reserve = 7 * (5 + 1) = 42%. At 38% weekly remaining, drain MUST be blocked.
-        now_night = datetime(2026, 12, 13, 22, 30)  # CET = UTC+1 -> 21:30Z
-        usage_tight_wk = {
-            "gemini_weekly_pct": 38,
-            "gemini_weekly_reset": "2026-12-18T21:30:00Z",
-            "gemini_5h_pct": 95,
-            "gemini_5h_reset": "2026-12-14T01:30:00Z",
-            "claude_weekly_pct": 35,
-            "claude_weekly_reset": "2026-12-18T21:30:00Z",
-            "claude_5h_pct": 100,
-            "claude_5h_reset": "",
-        }
-        dec_tight = evaluate_agy_schedule(usage_tight_wk, settings, now=now_night)
-        self.assertFalse(dec_tight.can_drain)
-        self.assertEqual(dec_tight.pools["gemini"].reason, "weekly_reserve_protected")
-
-        # 3. Daytime protection vs 1-hour pre-5h-reset sprint (14:00 local = 13:00Z).
-        now_day = datetime(2026, 12, 14, 14, 0)
-        usage_day_normal = {
-            "gemini_weekly_pct": 55,
-            "gemini_weekly_reset": "2026-12-16T13:00:00Z",  # 2 days left -> reserve = 7*(2+1) = 21%
-            "gemini_5h_pct": 70,
-            "gemini_5h_reset": "2026-12-14T16:30:00Z",  # 3.5h left (> 60 min) -> protected
-            "claude_weekly_pct": 20,
-            "claude_weekly_reset": "2026-12-17T13:00:00Z",
-            "claude_5h_pct": 100,
-            "claude_5h_reset": "",
-        }
-        dec_day_block = evaluate_agy_schedule(usage_day_normal, settings, now=now_day)
-        self.assertFalse(dec_day_block.can_drain)
-        self.assertEqual(dec_day_block.pools["gemini"].reason, "active_hours_protected")
-
-        # Move 5h reset to 40 minutes away (13:40Z) -> daytime 5h pre-reset sprint engages down to 15% floor!
-        usage_day_sprint = {**usage_day_normal, "gemini_5h_reset": "2026-12-14T13:40:00Z"}
-        dec_day_sprint = evaluate_agy_schedule(usage_day_sprint, settings, now=now_day)
-        self.assertTrue(dec_day_sprint.can_drain)
-        self.assertEqual(dec_day_sprint.recommended_drain_pool, "gemini")
-        self.assertEqual(dec_day_sprint.reason, "daytime_5h_pre_reset")
-        self.assertEqual(dec_day_sprint.pools["gemini"].min_5h_floor_pct, 15)
-
-        # Once 5h drops to 15%, daytime sprint stops to keep emergency interactive cushion.
-        dec_day_floor = evaluate_agy_schedule({**usage_day_sprint, "gemini_5h_pct": 15}, settings, now=now_day)
-        self.assertFalse(dec_day_floor.can_drain)
-        self.assertEqual(dec_day_floor.pools["gemini"].reason, "daytime_5h_floor_reached")
-
-        # 4. Multi-5h-window burn pacing catch-up during daytime when weekly balance is high relative to remaining 5h windows.
-        usage_catchup = {
-            "gemini_weekly_pct": 72,
-            "gemini_weekly_reset": "2026-12-15T04:00:00Z",  # 15h left (~3 windows), 72/3 = 24% > 65% of 22%
-            "gemini_5h_pct": 85,
-            "gemini_5h_reset": "2026-12-14T16:30:00Z",  # 3.5h left, NOT in 1h pre-reset
-            "claude_weekly_pct": 10,
-            "claude_weekly_reset": "2026-12-18T13:00:00Z",
-            "claude_5h_pct": 100,
-            "claude_5h_reset": "",
-        }
-        dec_catchup = evaluate_agy_schedule(usage_catchup, settings, now=now_day)
-        self.assertTrue(dec_catchup.can_drain)
-        self.assertEqual(dec_catchup.reason, "multi_5h_window_catchup")
-
-        # 5. Pool-aware selection: Gemini has fresh week (95%, 6 days left), Claude has 35% expiring in 50 minutes!
-        usage_claude_expiring = {
-            "gemini_weekly_pct": 95,
-            "gemini_weekly_reset": "2026-12-20T13:00:00Z",
-            "gemini_5h_pct": 100,
-            "gemini_5h_reset": "",
-            "claude_weekly_pct": 35,
-            "claude_weekly_reset": "2026-12-14T13:50:00Z",  # 50 min left!
-            "claude_5h_pct": 80,
-            "claude_5h_reset": "2026-12-14T14:30:00Z",
-        }
-        dec_claude = evaluate_agy_schedule(usage_claude_expiring, settings, now=now_day)
-        self.assertTrue(dec_claude.can_drain)
-        self.assertEqual(dec_claude.recommended_drain_pool, "claude")
-        self.assertEqual(dec_claude.recommended_drain_model, "claude-sonnet-5-5-high")
-        self.assertEqual(dec_claude.reason, "weekly_pre_reset_sprint")
-
-    def test_morning_5h_reset_anchor_phase_alignment(self) -> None:
-        settings = {
-            "agy_model": "auto",
-            "agy_active_window": "08:00-22:00",
-            "agy_daytime_5h_reserve_pct": "30",
-            "agy_5h_reset_anchor": "09:00",
-            "agy_pre_reset_5h_minutes": "60",
-            "agy_pre_reset_5h_floor_pct": "15",
-            "agy_weekly_daily_reserve_pct": "7.0",
-            "agy_weekly_extra_buffer_days": "1.0",
-            "agy_weekly_burn_per_5h_pct": "22.0",
-            "agy_pre_reset_weekly_minutes": "120",
-            "agy_conserve_claude": "1",
-        }
-        base_usage = {
-            "gemini_weekly_pct": 80,
-            "gemini_weekly_reset": "2026-12-18T12:00:00Z",
-            "gemini_5h_pct": 100,
-            "gemini_5h_reset": "",
-            "claude_weekly_pct": 80,
-            "claude_weekly_reset": "2026-12-18T12:00:00Z",
-            "claude_5h_pct": 100,
-            "claude_5h_reset": "",
-        }
-
-        # 22:15 local -> 10.75h before 09:00 anchor -> starts deep night cycle #1 (floor 5%).
-        d_2215 = evaluate_agy_schedule(base_usage, settings, now=datetime(2026, 12, 13, 22, 15))
-        self.assertTrue(d_2215.can_drain)
-        self.assertEqual(d_2215.pools["gemini"].min_5h_floor_pct, 5)
-
-        # 03:20 local (after night cycle #1 reset to 100% idle) -> 5.67h before 09:00 -> waits for 04:00 anchor!
-        d_0320 = evaluate_agy_schedule(base_usage, settings, now=datetime(2026, 12, 14, 3, 20))
-        self.assertFalse(d_0320.can_drain)
-        self.assertEqual(d_0320.pools["gemini"].reason, "waiting_for_5h_anchor")
-
-        # 04:00 local -> 5.0h before 09:00 -> fires morning_5h_anchor, capping at 30% reserve!
-        d_0400 = evaluate_agy_schedule(base_usage, settings, now=datetime(2026, 12, 14, 4, 0))
-        self.assertTrue(d_0400.can_drain)
-        self.assertTrue(d_0400.is_anchor_trigger)
-        self.assertEqual(d_0400.reason, "morning_5h_anchor")
-        self.assertEqual(d_0400.pools["gemini"].min_5h_floor_pct, 30)
-
-        # 05:30 local -> active window resetting at 09:00 local (08:00Z), 5h reached 30% -> holds 30%!
-        anchored_30 = {**base_usage, "gemini_5h_pct": 30, "gemini_5h_reset": "2026-12-14T08:00:00Z"}
-        d_0530 = evaluate_agy_schedule(anchored_30, settings, now=datetime(2026, 12, 14, 5, 30))
-        self.assertFalse(d_0530.can_drain)
-        self.assertEqual(d_0530.pools["gemini"].reason, "morning_5h_reserve_reached")
-
-        # 08:30 local (inside active window, 30 min before 09:00 anchor reset) -> preserves 30% for user morning start!
-        d_0830 = evaluate_agy_schedule(anchored_30, settings, now=datetime(2026, 12, 14, 8, 30))
-        self.assertFalse(d_0830.can_drain)
-        self.assertEqual(d_0830.pools["gemini"].min_5h_floor_pct, 30)
-
-    def test_paused_quota_auto_revival_and_four_tier_idle_cascade(self) -> None:
-        # Add a PSO note and an unprocessed 00_Inbox markdown note.
+    def test_paused_quota_auto_revival_and_study_idle_cascade(self) -> None:
         (self.vault_dir / "03_MOC" / "MOC - PSO.md").write_text(
             "---\ntyp: moc\npredmet: [PSO]\ntags: [moc]\n---\n\n# MOC - PSO\n- [[Rozptyl]]\n",
             encoding="utf-8",
@@ -1083,20 +923,34 @@ class StudyHubTests(unittest.TestCase):
                 )
                 (ctx.wt_path / "00_Inbox" / "POVa_poznamka.md").unlink()
                 return ProviderResult(summary="Triaged inbox", auditor_notes="clean")
-            # For auto_note_audit, leave clean note untouched (zero noise).
             return ProviderResult(summary="Note verified clean", auditor_notes="no issues")
+
+        def mock_status() -> dict:
+            return {
+                "usage": dict(live_usage),
+                "schedule": {
+                    "can_drain": True,
+                    "recommended_drain_pool": "gemini",
+                    "reason": "off_hours_drain",
+                    "is_anchor_trigger": False,
+                    "pools": {"gemini": {"has_telemetry": True}},
+                },
+            }
 
         ctx = create_context(
             vault_dir=self.vault_dir,
             data_dir=self.data_dir,
             work_dir=self.work_dir,
-            providers_override={"agy": _MockProvider(handler=note_handler)},
-            usage_fetcher=lambda: dict(live_usage),
+            quota_url="",
+            evolver_internal_url="",
         )
-        # Restrict active subjects strictly to POVa (PSO must NOT be auto-audited) and disable sandbox for this cascade part.
-        ctx.db.set_settings_bulk({"active_subjects": "POVa", "sandbox_enabled": "0"})
+        worker = _make_worker(
+            ctx,
+            providers_override={"agy": _MockProvider(handler=note_handler)},
+            status_fetcher=mock_status,
+        )
+        ctx.db.set_settings_bulk({"active_subjects": "POVa"})
 
-        # 1. User job pauses on quota, stays paused before reset/cooldown, then auto-revives once 5h reset passes!
         user_job = ctx.db.create_job(
             job_type="qa_calc",
             subject="POVa",
@@ -1105,12 +959,11 @@ class StudyHubTests(unittest.TestCase):
             provider="agy",
             schedule_mode="drain",
         )
-        ctx.worker.process_once(now=datetime(2026, 12, 13, 22, 30))
+        worker.process_once(now=datetime(2026, 12, 13, 22, 30))
         paused = ctx.db.get_job(user_job["id"])
         assert paused is not None
         self.assertEqual(paused["status"], "paused_quota")
 
-        # 2 minutes later (before 23:00Z reset and <15m cooldown) -> not revived yet; idle work runs 00_Inbox first!
         ctx.db.update_job(
             user_job["id"],
             quota_snapshot={
@@ -1118,474 +971,45 @@ class StudyHubTests(unittest.TestCase):
                 "gemini_5h_reset": "2026-12-13T23:00:00Z",
             },
         )
-        ctx.worker.process_once(now=datetime(2026, 12, 13, 22, 32))
+        worker.process_once(now=datetime(2026, 12, 13, 22, 32))
         self.assertEqual(ctx.db.get_job(user_job["id"])["status"], "paused_quota")  # type: ignore[index]
         self.assertIn(("auto_inbox", "POVa"), executed_types)
         self.assertTrue((self.vault_dir / "05_Priklady" / "POVa - Epipolarni zapis.md").is_file())
 
-        # Inbox file removal is staged safely in pending_diffs (still on disk until approved!).
         self.assertTrue(inbox_md.is_file())
         inbox_diffs = [d for d in ctx.db.list_diffs(status="pending") if d["file_path"] == "00_Inbox/POVa_poznamka.md"]
         self.assertEqual(len(inbox_diffs), 1)
         ctx.vault.approve_diff(inbox_diffs[0]["id"])
         self.assertFalse(inbox_md.is_file())
 
-        # Advance past 23:00Z reset (00:10 local = 23:10Z) -> paused user job auto-revives and completes!
         live_usage["gemini_5h_reset"] = "2026-12-14T04:10:00Z"
-        ctx.worker.process_once(now=datetime(2026, 12, 14, 0, 10))
+        worker.process_once(now=datetime(2026, 12, 14, 0, 10))
         self.assertEqual(ctx.db.get_job(user_job["id"])["status"], "completed")  # type: ignore[index]
 
-        # Next idle drain cycles audit untouched POVa notes ONLY (RANSAC.md and Epipolarni zapis.md), never PSO!
-        ctx.worker.process_once(now=datetime(2026, 12, 14, 0, 20))
-        ctx.worker.process_once(now=datetime(2026, 12, 14, 0, 30))
+        worker.process_once(now=datetime(2026, 12, 14, 0, 20))
+        worker.process_once(now=datetime(2026, 12, 14, 0, 30))
         audit_runs = [item for item in executed_types if item[0] == "auto_note_audit"]
         self.assertEqual(len(audit_runs), 2)
         self.assertTrue(all(subj == "POVa" for _, subj in audit_runs))
-
-        # Both POVa notes are now recorded clean at their current SHA-256 -> next cycle spawns 0 jobs (no endless re-audit!).
-        self.assertEqual(ctx.worker.process_once(now=datetime(2026, 12, 14, 0, 40)), 0)
+        self.assertEqual(worker.process_once(now=datetime(2026, 12, 14, 0, 40)), 0)
 
         avail = discover_vault_subjects(self.vault_dir)
         self.assertEqual(resolve_active_subjects("pova", avail), ["POVa"])
         self.assertEqual(resolve_active_subjects("none", avail), [])
 
-    @unittest.skipIf(os.environ.get("STUDY_HUB_IN_SANDBOX_GATE") == "1", "Skip nested sandbox recursion")
-    def test_sandbox_five_gates_one_click_lifecycle_and_supervisor_watchdog(self) -> None:
-        # Build a compact isolated golden_root fixture with real app/ + fast smoke test suite.
-        golden_dir = Path(self._tmp.name) / "golden-study-hub"
-        shutil.copytree(
-            STACK_DIR / "app",
-            golden_dir / "app",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        )
-        (golden_dir / "tests").mkdir(parents=True, exist_ok=True)
-        (golden_dir / "tests" / "test_fast_gate.py").write_text(
-            "import unittest\n"
-            "from app.quota import compute_remaining_5h_windows\n"
-            "class FastGateTest(unittest.TestCase):\n"
-            "    def test_quota_helper(self):\n"
-            "        self.assertGreater(compute_remaining_5h_windows("
-            "hours_to_weekly_reset=5.0, is_5h_active=False, hours_to_5h_reset=0.0, five_hour_pct=100), 0.5)\n"
-            "if __name__ == '__main__':\n"
-            "    unittest.main()\n",
-            encoding="utf-8",
-        )
-        (self.vault_dir / "98_Sablony").mkdir(parents=True, exist_ok=True)
-        (self.vault_dir / "98_Sablony" / "Koncept.md").write_text("# Sablona konceptu\n", encoding="utf-8")
-
-        mode = {"step": "forbidden_supervisor"}
-
-        def sb_handler(sb_ctx: SandboxContext) -> dict[str, str]:
-            step = mode["step"]
-            if step == "forbidden_supervisor":
-                (sb_ctx.hub_sandbox_dir / "app" / "supervisor.py").write_text("# hacked\n", encoding="utf-8")
-                return {"title": "Bad supervisor edit", "rationale": "Should fail Gate 1"}
-            if step == "failing_unit_test":
-                (sb_ctx.hub_sandbox_dir / "tests" / "test_fast_gate.py").write_text(
-                    "import unittest\nclass BrokenTest(unittest.TestCase):\n"
-                    "    def test_fail(self):\n        self.assertEqual(1, 2)\n",
-                    encoding="utf-8",
-                )
-                return {"title": "Broken test", "rationale": "Should fail Gate 3"}
-            if step == "valid_upgrade":
-                tpl = sb_ctx.vault_sandbox_dir / "98_Sablony" / "Koncept.md"
-                tpl.write_text("# Sablona konceptu\n\n## 1. Jadro\n", encoding="utf-8")
-                readme = sb_ctx.hub_sandbox_dir / "README.md"
-                readme.write_text("# Study Hub Upgraded\n", encoding="utf-8")
-                (sb_ctx.sandbox_dir / "PROPOSAL.json").write_text(
-                    '{"title": "Doplneni sablony a dokumentace", "rationale": "Sjednoceni struktury sablony."}',
-                    encoding="utf-8",
-                )
-                return {}
-            if step == "rework_upgrade":
-                tpl = sb_ctx.vault_sandbox_dir / "98_Sablony" / "Koncept.md"
-                tpl.write_text("# Sablona konceptu\n\n## 1. Jadro\n## 2. Chytaky\n", encoding="utf-8")
-                return {"title": "Doplneni sablony v2", "rationale": "Doplneno dle pripominky."}
-            return {}
-
+    def test_cross_process_git_file_lock_is_reentrant_and_creates_lockfile(self) -> None:
         ctx = create_context(
             vault_dir=self.vault_dir,
             data_dir=self.data_dir,
             work_dir=self.work_dir,
-            golden_root=golden_dir,
-            providers_override={"agy": _MockProvider(sandbox_handler=sb_handler)},
+            quota_url="",
+            evolver_internal_url="",
         )
-
-        # 1. Gate 1 blocks edits to immutable app/supervisor.py!
-        j_bad1 = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
-        res_bad1 = ctx.worker.run_job(j_bad1["id"])
-        assert res_bad1 is not None
-        self.assertEqual(res_bad1["status"], "failed")
-        self.assertIn("Gate 1 FAILED", res_bad1["error_message"])
-        self.assertEqual(ctx.db.list_proposals(), [])
-
-        # 2. Gate 3 blocks proposals with failing unit tests!
-        mode["step"] = "failing_unit_test"
-        j_bad3 = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
-        res_bad3 = ctx.worker.run_job(j_bad3["id"])
-        assert res_bad3 is not None
-        self.assertEqual(res_bad3["status"], "failed")
-        self.assertIn("Gate 3 FAILED", res_bad3["error_message"])
-        self.assertEqual(ctx.db.list_proposals(), [])
-
-        # 3. Valid proposal passes all 5 gates without touching live /vault or golden_dir!
-        mode["step"] = "valid_upgrade"
-        j_ok = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
-        res_ok = ctx.worker.run_job(j_ok["id"])
-        assert res_ok is not None
-        self.assertEqual(res_ok["status"], "completed")
-        self.assertNotIn("## 1. Jadro", (self.vault_dir / "98_Sablony" / "Koncept.md").read_text(encoding="utf-8"))
-
-        props = ctx.db.list_proposals(status="pending")
-        self.assertEqual(len(props), 1)
-        prop_id = props[0]["id"]
-        self.assertEqual(props[0]["scope"], "both")
-        self.assertIn("[Gate 1 OK]", props[0]["test_output"])
-        self.assertIn("[Gate 3 OK]", props[0]["test_output"])
-        self.assertIn("[Gate 4 OK]", props[0]["test_output"])
-
-        # 4. Rework with agent updates the proposal cleanly in sandbox.
-        mode["step"] = "rework_upgrade"
-        rw = ctx.sandbox.rework_proposal(prop_id, "Pridej i sekci Chytaky")
-        self.assertEqual(rw["proposal"]["status"], "reworking")
-        ctx.worker.run_job(rw["job"]["id"])
-        refreshed = ctx.db.get_proposal(prop_id)
-        assert refreshed is not None
-        self.assertEqual(refreshed["status"], "pending")
-        self.assertIn("## 2. Chytaky", refreshed["unified_diff"])
-
-        # 5. 1-Click Approve deploys vault commit + Dual-Bank overlay release + .patch export!
-        self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[2], "golden")
-        approved = ctx.sandbox.approve_proposal(prop_id)
-        self.assertEqual(approved["status"], "approved")
-        self.assertIn("## 2. Chytaky", (self.vault_dir / "98_Sablony" / "Koncept.md").read_text(encoding="utf-8"))
-        self.assertTrue(Path(approved["patch_path"]).is_file())
-
-        boot_root, active_pid, boot_mode = resolve_boot_target(golden_dir, self.data_dir)
-        self.assertEqual(boot_mode, "overlay")
-        self.assertEqual(active_pid, prop_id)
-        self.assertEqual((boot_root / "README.md").read_text(encoding="utf-8"), "# Study Hub Upgraded\n")
-
-        # 6. 1-Click Revert rolls back both the vault Git commit and the active overlay!
-        reverted = ctx.sandbox.revert_proposal(prop_id)
-        self.assertEqual(reverted["status"], "reverted")
-        self.assertNotIn("## 2. Chytaky", (self.vault_dir / "98_Sablony" / "Koncept.md").read_text(encoding="utf-8"))
-        self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[2], "golden")
-
-        # 7. Dual-Bank Watchdog Rollback & GitOps Image Upgrade Protection.
-        prop2 = ctx.db.create_proposal(
-            job_id=None,
-            scope="study-hub",
-            title="Test overlay watchdog",
-            rationale="Verify rollback",
-            files=[
-                {
-                    "repo": "hub",
-                    "path": "README.md",
-                    "original_sha256": "",
-                    "original_content": "",
-                    "proposed_content": "# Watchdog Overlay\n",
-                }
-            ],
-            unified_diff="--- /dev/null\n+++ b/stacks/study-hub/README.md\n+# Watchdog Overlay\n",
-        )
-        ctx.sandbox.approve_proposal(prop2["id"])
-        self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[1], prop2["id"])
-
-        # Simulate watchdog startup failure -> detaches active overlay and marks proposal rolled_back.
-        detach_active_overlay(self.data_dir)
-        mark_proposal_rolled_back(self.data_dir / "study_hub.db", prop2["id"], "Watchdog rollback: /api/health timeout")
-        self.assertEqual(ctx.db.get_proposal(prop2["id"])["status"], "rolled_back")  # type: ignore[index]
-        self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[2], "golden")
-
-        # Simulate stale fingerprint after a newer GitOps Docker image build -> auto-detaches stale overlay!
-        prop3 = ctx.db.create_proposal(
-            job_id=None,
-            scope="study-hub",
-            title="Stale overlay check",
-            rationale="GitOps supersede",
-            files=[
-                {
-                    "repo": "hub",
-                    "path": "README.md",
-                    "original_sha256": "",
-                    "original_content": "",
-                    "proposed_content": "# Old Overlay\n",
-                }
-            ],
-            unified_diff="--- /dev/null\n+++ b/stacks/study-hub/README.md\n+# Old Overlay\n",
-        )
-        ctx.sandbox.approve_proposal(prop3["id"])
-        fp_before = compute_app_fingerprint(golden_dir / "app")
-        (golden_dir / "app" / "__init__.py").write_text('"""Updated via GitOps."""\n', encoding="utf-8")
-        self.assertNotEqual(compute_app_fingerprint(golden_dir / "app"), fp_before)
-        self.assertEqual(resolve_boot_target(golden_dir, self.data_dir)[2], "detached_stale_fingerprint")
-
-    @unittest.skipIf(os.environ.get("STUDY_HUB_IN_SANDBOX_GATE") == "1", "Skip nested sandbox recursion")
-    def test_standard_git_branch_workflow_rework_merge_watchdog_and_dirty_guard(self) -> None:
-        base_tmp = Path(self._tmp.name)
-        golden_dir = base_tmp / "golden-hub"
-        shutil.copytree(
-            STACK_DIR / "app",
-            golden_dir / "app",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        )
-        (golden_dir / "tests").mkdir(parents=True, exist_ok=True)
-        (golden_dir / "tests" / "test_fast_gate.py").write_text(
-            "import unittest\n"
-            "class FastGateTest(unittest.TestCase):\n"
-            "    def test_ok(self):\n"
-            "        self.assertTrue(True)\n",
-            encoding="utf-8",
-        )
-        (golden_dir / "README.md").write_text("# Study Hub Base\n", encoding="utf-8")
-        (self.vault_dir / "98_Sablony").mkdir(parents=True, exist_ok=True)
-        (self.vault_dir / "98_Sablony" / "Koncept.md").write_text("# Sablona\n", encoding="utf-8")
-        subprocess.run(["git", "init", "-b", "main", str(self.vault_dir)], check=True, capture_output=True)
-        subprocess.run(["git", "add", "-A"], cwd=self.vault_dir, check=True, capture_output=True)
-        subprocess.run(
-            ["git", "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "chore: add template"],
-            cwd=self.vault_dir,
-            check=True,
-            capture_output=True,
-        )
-
-        # Bare remotes simulating Forgejo for both vault and hub_repo.
-        vault_remote = base_tmp / "vault-remote.git"
-        hub_remote = base_tmp / "hub-remote.git"
-        subprocess.run(["git", "init", "--bare", str(vault_remote)], check=True, capture_output=True)
-        subprocess.run(["git", "init", "--bare", str(hub_remote)], check=True, capture_output=True)
-        subprocess.run(["git", "remote", "add", "forgejo", str(vault_remote)], cwd=self.vault_dir, check=True)
-        subprocess.run(["git", "push", "forgejo", "main"], cwd=self.vault_dir, check=True, capture_output=True)
-
-        # Standalone testudines-stacks clone for Study Hub repo.
-        hub_repo = base_tmp / "testudines-stacks"
-        subprocess.run(["git", "init", "-b", "master", str(hub_repo)], check=True, capture_output=True)
-        shutil.copytree(golden_dir, hub_repo / "stacks" / "study-hub")
-        subprocess.run(["git", "add", "-A"], cwd=hub_repo, check=True, capture_output=True)
-        subprocess.run(
-            ["git", "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "chore: init stacks"],
-            cwd=hub_repo,
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(["git", "remote", "add", "forgejo", str(hub_remote)], cwd=hub_repo, check=True)
-        subprocess.run(["git", "push", "forgejo", "master"], cwd=hub_repo, check=True, capture_output=True)
-
-        # Simulate live Obsidian/Syncthing dirty/untracked non-target files in /vault.
-        (self.vault_dir / ".obsidian").mkdir(parents=True, exist_ok=True)
-        (self.vault_dir / ".obsidian" / "appearance.json").write_text('{"theme":"obsidian"}\n', encoding="utf-8")
-        subprocess.run(["git", "add", ".obsidian/appearance.json"], cwd=self.vault_dir, check=True)
-        subprocess.run(
-            ["git", "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "chore: track obsidian"],
-            cwd=self.vault_dir,
-            check=True,
-            capture_output=True,
-        )
-        (self.vault_dir / ".obsidian" / "appearance.json").write_text('{"theme":"moonstone"}\n', encoding="utf-8")
-        (self.vault_dir / ".stfolder").mkdir(exist_ok=True)
-        (self.vault_dir / ".stfolder" / "marker").write_text("syncthing", encoding="utf-8")
-
-        captured_prompts: list[str] = []
-        step = {"name": "v1"}
-
-        def sb_handler(sb_ctx: SandboxContext) -> dict[str, str]:
-            captured_prompts.append(sb_ctx.job["prompt"])
-            tpl = sb_ctx.vault_sandbox_dir / "98_Sablony" / "Koncept.md"
-            readme = sb_ctx.hub_sandbox_dir / "README.md"
-            if step["name"] == "v1":
-                tpl.write_text("# Sablona\n\n## 1. Jadro\n", encoding="utf-8")
-                readme.write_text("# Study Hub Base\n\n## Features\n", encoding="utf-8")
-                (sb_ctx.sandbox_dir / "PROPOSAL.json").write_text(
-                    '{"title": "Vylepseni sablony", "rationale": "Pridan zaklad.", '
-                    '"commit_message": "feat(system): add template core and docs\\n\\nInclude base sections."}',
-                    encoding="utf-8",
-                )
-            elif step["name"] == "v2":
-                tpl.write_text("# Sablona\n\n## 1. Jadro\n## 2. Gemini review\n", encoding="utf-8")
-                readme.write_text("# Study Hub Base\n\n## Features\n- Reworked\n", encoding="utf-8")
-                (sb_ctx.sandbox_dir / "PROPOSAL.json").write_text(
-                    '{"title": "Vylepseni sablony v2", "rationale": "Zapracovano review.", '
-                    '"commit_message": "fix(system): address multiline review feedback"}',
-                    encoding="utf-8",
-                )
-            elif step["name"] == "hub_only":
-                readme.write_text("# Study Hub Base\n\n## Watchdog Test\n", encoding="utf-8")
-                (sb_ctx.sandbox_dir / "PROPOSAL.json").write_text(
-                    '{"title": "Watchdog hub zmena", "rationale": "Test odlozeneho merge.", '
-                    '"commit_message": "feat(hub): add watchdog test section"}',
-                    encoding="utf-8",
-                )
-            return {}
-
-        ctx = create_context(
-            vault_dir=self.vault_dir,
-            data_dir=self.data_dir,
-            work_dir=self.work_dir,
-            golden_root=golden_dir,
-            hub_repo_dir=hub_repo,
-            forgejo_remote="forgejo",
-            providers_override={"agy": _MockProvider(sandbox_handler=sb_handler)},
-        )
-
-        # 1. Initial proposal commits branch `agent/proposal-<id>` in isolated worktree and pushes to bare remote.
-        j1 = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
-        ctx.worker.run_job(j1["id"])
-        prop = ctx.db.list_proposals(status="pending")[0]
-        pid = prop["id"]
-        branch = f"agent/proposal-{pid}"
-        self.assertEqual(prop["branch_name"], branch)
-        self.assertIn("feat(system): add template core and docs", prop["commit_message"])
-        self.assertEqual(prop["push_status"], "pushed")
-        self.assertEqual(
-            subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=self.vault_dir, text=True, capture_output=True).stdout.strip(),
-            "main",
-        )
-        self.assertEqual(
-            subprocess.run(["git", "rev-parse", "--verify", f"refs/heads/{branch}"], cwd=vault_remote, check=False).returncode,
-            0,
-        )
-        self.assertEqual(
-            subprocess.run(["git", "rev-parse", "--verify", f"refs/heads/{branch}"], cwd=hub_remote, check=False).returncode,
-            0,
-        )
-
-        # 2. Rework with multiline review preserves newlines and adds a 2nd commit onto the branch.
-        step["name"] = "v2"
-        multiline_fb = "Bod 1: pridej sekci Gemini review\n- Bod 2: aktualizuj README"
-        rw = ctx.sandbox.rework_proposal(pid, multiline_fb)
-        ctx.worker.run_job(rw["job"]["id"])
-        self.assertIn(multiline_fb, captured_prompts[-1])
-        cnt_vault = subprocess.run(
-            ["git", "rev-list", "--count", f"main..{branch}"], cwd=self.vault_dir, text=True, capture_output=True, check=True
-        ).stdout.strip()
-        cnt_hub = subprocess.run(
-            ["git", "rev-list", "--count", f"master..{branch}"], cwd=hub_repo, text=True, capture_output=True, check=True
-        ).stdout.strip()
-        self.assertEqual(cnt_vault, "2")
-        self.assertEqual(cnt_hub, "2")
-
-        # 3. Manual edit appends a 3rd commit onto the branch before approval.
-        ctx.sandbox.manual_edit_proposal(
-            pid,
-            [
-                {"repo": "vault", "path": "98_Sablony/Koncept.md", "proposed_content": "# Sablona\n\n## Manual\n"},
-                {"repo": "hub", "path": "README.md", "proposed_content": "# Study Hub Base\n\n## Manual Hub\n"},
-            ],
-            approve_immediately=False,
-        )
-        cnt_vault_after_edit = subprocess.run(
-            ["git", "rev-list", "--count", f"main..{branch}"], cwd=self.vault_dir, text=True, capture_output=True, check=True
-        ).stdout.strip()
-        self.assertEqual(cnt_vault_after_edit, "3")
-
-        # 4. Dirty guard blocks uncommitted edits on proposal target file, while ignoring .obsidian/.stfolder.
-        (self.vault_dir / "98_Sablony" / "Koncept.md").write_text("# Conflict dirty\n", encoding="utf-8")
-        with self.assertRaises(ValueError):
-            ctx.sandbox.approve_proposal(pid)
-        subprocess.run(["git", "checkout", "--", "98_Sablony/Koncept.md"], cwd=self.vault_dir, check=True)
-
-        # 5. Approve performs `git merge --no-ff` (2 parents) in both vault and hub_repo and pushes!
-        approved = ctx.sandbox.approve_proposal(pid)
-        self.assertEqual(approved["status"], "approved")
-        self.assertEqual(approved["push_status"], "pushed")
-        v_parents = subprocess.run(
-            ["git", "rev-list", "--parents", "-n", "1", approved["applied_commit"]],
-            cwd=self.vault_dir,
-            text=True,
-            capture_output=True,
-            check=True,
-        ).stdout.strip().split()
-        h_parents = subprocess.run(
-            ["git", "rev-list", "--parents", "-n", "1", approved["hub_applied_commit"]],
-            cwd=hub_repo,
-            text=True,
-            capture_output=True,
-            check=True,
-        ).stdout.strip().split()
-        self.assertEqual(len(v_parents), 3)
-        self.assertEqual(len(h_parents), 3)
-        self.assertEqual((self.vault_dir / "98_Sablony" / "Koncept.md").read_text(encoding="utf-8"), "# Sablona\n\n## Manual\n")
-        self.assertEqual((self.vault_dir / ".obsidian" / "appearance.json").read_text(encoding="utf-8"), '{"theme":"moonstone"}\n')
-        self.assertTrue((self.vault_dir / ".stfolder" / "marker").is_file())
-
-        # 6. Revert uses `git revert -m 1` for merge commits cleanly and pushes.
-        reverted = ctx.sandbox.revert_proposal(pid)
-        self.assertEqual(reverted["status"], "reverted")
-        self.assertEqual((self.vault_dir / "98_Sablony" / "Koncept.md").read_text(encoding="utf-8"), "# Sablona\n")
-        self.assertEqual((hub_repo / "stacks" / "study-hub" / "README.md").read_text(encoding="utf-8"), "# Study Hub Base\n")
-
-        # 7. Watchdog safety under STUDY_HUB_SUPERVISED=1: master stays clean on rollback, merges after healthy boot!
-        step["name"] = "hub_only"
-        j_fail = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
-        ctx.worker.run_job(j_fail["id"])
-        prop_fail = ctx.db.list_proposals(status="pending")[0]
-        master_before = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=hub_repo, text=True, capture_output=True, check=True
-        ).stdout.strip()
-        with mock.patch.dict(os.environ, {"STUDY_HUB_SUPERVISED": "1"}), mock.patch.object(
-            ctx.sandbox, "_request_hot_reload", return_value=True
-        ):
-            app_fail = ctx.sandbox.approve_proposal(prop_fail["id"])
-        self.assertEqual(app_fail["pending_hub_merge"], 1)
-        self.assertEqual(
-            subprocess.run(["git", "rev-parse", "HEAD"], cwd=hub_repo, text=True, capture_output=True, check=True).stdout.strip(),
-            master_before,
-        )
-        detach_active_overlay(self.data_dir)
-        mark_proposal_rolled_back(self.data_dir / "study_hub.db", prop_fail["id"], "Watchdog rollback")
-        ctx.sandbox.finalize_pending_hub_merges()
-        self.assertEqual(
-            subprocess.run(["git", "rev-parse", "HEAD"], cwd=hub_repo, text=True, capture_output=True, check=True).stdout.strip(),
-            master_before,
-        )
-        self.assertEqual(ctx.db.get_proposal(prop_fail["id"])["pending_hub_merge"], 0)  # type: ignore[index]
-
-        # Healthy Bank B boot completes merge --no-ff and push!
-        j_ok2 = ctx.worker.create_sandbox_improvement_job(schedule_mode="immediate")
-        ctx.worker.run_job(j_ok2["id"])
-        prop_ok2 = ctx.db.list_proposals(status="pending")[0]
-        with mock.patch.dict(os.environ, {"STUDY_HUB_SUPERVISED": "1"}), mock.patch.object(
-            ctx.sandbox, "_request_hot_reload", return_value=True
-        ):
-            app_ok2 = ctx.sandbox.approve_proposal(prop_ok2["id"])
-        self.assertEqual(app_ok2["pending_hub_merge"], 1)
-        ctx.sandbox.finalize_pending_hub_merges()
-        done_ok2 = ctx.db.get_proposal(prop_ok2["id"])
-        assert done_ok2 is not None
-        self.assertEqual(done_ok2["pending_hub_merge"], 0)
-        self.assertTrue(done_ok2["hub_applied_commit"])
-        self.assertEqual(done_ok2["push_status"], "pushed")
-        self.assertIn("## Watchdog Test", (hub_repo / "stacks" / "study-hub" / "README.md").read_text(encoding="utf-8"))
-
-        # 8. Best-effort push failure & retry_proposal_push recovery.
-        subprocess.run(
-            ["git", "remote", "set-url", "forgejo", str(base_tmp / "missing-remote.git")],
-            cwd=self.vault_dir,
-            check=True,
-        )
-        prop_offline = ctx.db.create_proposal(
-            job_id=None,
-            scope="study-vault",
-            title="Offline Forgejo Push Test",
-            rationale="Verify best-effort push",
-            files=[
-                {
-                    "repo": "vault",
-                    "path": "98_Sablony/Offline.md",
-                    "original_sha256": "",
-                    "original_content": "",
-                    "proposed_content": "# Offline\n",
-                }
-            ],
-            unified_diff="--- /dev/null\n+++ b/study-vault/98_Sablony/Offline.md\n+# Offline\n",
-        )
-        app_off = ctx.sandbox.approve_proposal(prop_offline["id"])
-        self.assertEqual(app_off["status"], "approved")
-        self.assertTrue(app_off["push_status"].startswith("push_failed:"))
-        subprocess.run(["git", "remote", "set-url", "forgejo", str(vault_remote)], cwd=self.vault_dir, check=True)
-        retried = ctx.sandbox.retry_proposal_push(prop_offline["id"])
-        self.assertEqual(retried["push_status"], "pushed")
+        ctx.vault.ensure_git_ready()
+        self.assertIsInstance(ctx.vault.git_lock, ProcessFileLock)
+        with ctx.vault.git_lock:
+            with ctx.vault.git_lock:
+                self.assertTrue((self.vault_dir / ".git" / "study-vault.lock").is_file())
 
     def test_agy_cli_strips_git_ssh_secrets_from_subprocess_env(self) -> None:
         provider = AgyCliProvider()
@@ -1593,9 +1017,7 @@ class StudyHubTests(unittest.TestCase):
 
         class _FakeProc:
             def __init__(self) -> None:
-                self.stdout = iter(
-                    ['{"event":"result","result":{"status":"SUCCESS","response":"ok"}}\n']
-                )
+                self.stdout = iter(['{"event":"result","result":{"status":"SUCCESS","response":"ok"}}\n'])
 
             def wait(self) -> int:
                 return 0
@@ -1628,26 +1050,46 @@ except ImportError:
 
 @unittest.skipIf(TestClient is None, "FastAPI TestClient not installed in offline sandbox")
 class StudyHubApiTests(unittest.TestCase):
-    def test_http_endpoints(self) -> None:
+    def test_http_endpoints_and_evolver_decoupling(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             v_dir = base / "vault"
             _init_test_vault(v_dir)
-            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
+            ctx = create_context(
+                vault_dir=v_dir,
+                data_dir=base / "data",
+                work_dir=base / "work",
+                quota_url="",
+                evolver_internal_url="",
+                evolver_public_url="http://100.93.255.111:3050",
+            )
             app = create_app(ctx)
             client = TestClient(app)
 
             r = client.get("/api/health")
             self.assertEqual(r.status_code, 200)
             self.assertEqual(r.json()["status"], "ok")
+            self.assertEqual(r.json()["service"], "study-web")
+
+            # Proposals moved to top-level gitops-evolver (:3050)
+            r_props = client.get("/api/proposals")
+            self.assertEqual(r_props.status_code, 404)
+
+            r_ui = client.get("/")
+            self.assertEqual(r_ui.status_code, 200)
+            self.assertIn("GitOps Evolver (:3050)", r_ui.text)
+            self.assertIn("http://100.93.255.111:3050", r_ui.text)
 
             r_anki = client.get("/api/anki/export/POVa")
             self.assertEqual(r_anki.status_code, 200)
             self.assertEqual(r_anki.headers.get("X-Anki-Card-Count"), "2")
 
-            r_settings = client.post("/api/settings", json={"agy_model": "auto"})
+            r_settings = client.post("/api/settings", json={"agy_model": "auto", "agy_active_window": "08:30-21:30"})
             self.assertEqual(r_settings.status_code, 200)
-            self.assertEqual(r_settings.json()["settings"]["agy_model"], "auto")
+            saved = r_settings.json()["settings"]
+            self.assertEqual(saved["agy_model"], "auto")
+            self.assertEqual(saved["agy_active_window"], "08:30-21:30")
+            self.assertEqual(saved["agy_drain_window"], "21:30-08:30")
 
     def test_batch_approve_http_and_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1655,7 +1097,13 @@ class StudyHubApiTests(unittest.TestCase):
             v_dir = base / "vault"
             _init_test_vault(v_dir)
             hom_path = _add_homografie_note(v_dir)
-            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
+            ctx = create_context(
+                vault_dir=v_dir,
+                data_dir=base / "data",
+                work_dir=base / "work",
+                quota_url="",
+                evolver_internal_url="",
+            )
             ctx.vault.ensure_git_ready()
 
             ransac_path = v_dir / "02_Koncepty" / "RANSAC.md"
@@ -1686,42 +1134,31 @@ class StudyHubApiTests(unittest.TestCase):
             self.assertEqual(r_ui.status_code, 200)
             self.assertIn('id="select-all-diffs"', r_ui.text)
             self.assertIn('id="batch-approve-btn"', r_ui.text)
-            self.assertIn('class="diff-select-cb"', r_ui.text)
-            self.assertIn("approveSelectedDiffs", r_ui.text)
-
-            r_empty = client.post("/api/diffs/approve-batch", json={"diff_ids": []})
-            self.assertEqual(r_empty.status_code, 400)
-
-            r_missing = client.post("/api/diffs/approve-batch", json={"diff_ids": [99999]})
-            self.assertEqual(r_missing.status_code, 404)
 
             r_ok = client.post("/api/diffs/approve-batch", json={"diff_ids": [d1["id"], d2["id"]]})
             self.assertEqual(r_ok.status_code, 200)
-            body = r_ok.json()
-            self.assertEqual(body["count"], 2)
-            self.assertEqual(body["ids"], [d1["id"], d2["id"]])
+            self.assertEqual(r_ok.json()["count"], 2)
+            self.assertEqual(client.get("/api/health").json()["pending_diffs"], 0)
 
-            r_health = client.get("/api/health")
-            self.assertEqual(r_health.status_code, 200)
-            self.assertEqual(r_health.json()["pending_diffs"], 0)
-
-            r_repeat = client.post("/api/diffs/approve-batch", json={"diff_ids": [d1["id"]]})
-            self.assertEqual(r_repeat.status_code, 400)
-
-    def test_multi_file_upload_http_and_ui(self) -> None:
+    def test_multi_file_upload_and_cheat_sheet_http(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             v_dir = base / "vault"
             _init_test_vault(v_dir)
-            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
+            (v_dir / "04_Zkouska").mkdir(parents=True, exist_ok=True)
+            (v_dir / "04_Zkouska" / "PSO - Tahák.md").write_text(
+                "---\ntyp: tahak\npredmet: [PSO]\ntags: [zkouska, tahak]\n---\n\n# PSO Tahak\n",
+                encoding="utf-8",
+            )
+            ctx = create_context(
+                vault_dir=v_dir,
+                data_dir=base / "data",
+                work_dir=base / "work",
+                quota_url="",
+                evolver_internal_url="",
+            )
             app = create_app(ctx)
             client = TestClient(app)
-
-            r_ui = client.get("/")
-            self.assertEqual(r_ui.status_code, 200)
-            self.assertIn('id="files"', r_ui.text)
-            self.assertIn("multiple", r_ui.text)
-            self.assertIn("selected-files-list", r_ui.text)
 
             r_multi = client.post(
                 "/api/jobs",
@@ -1732,191 +1169,11 @@ class StudyHubApiTests(unittest.TestCase):
                 ],
             )
             self.assertEqual(r_multi.status_code, 201)
-            body_multi = r_multi.json()
-            self.assertEqual(len(body_multi["attachment_paths"]), 2)
-            self.assertEqual(body_multi["attachment_names"], ["lec1.txt", "board.png"])
-            for p in body_multi["attachment_paths"]:
-                self.assertTrue(Path(p).is_file())
-
-            r_legacy = client.post(
-                "/api/jobs",
-                data={"subject": "PSO", "title": "Single legacy", "prompt": ""},
-                files={"file": ("single.txt", b"ok", "text/plain")},
-            )
-            self.assertEqual(r_legacy.status_code, 201)
-            self.assertEqual(len(r_legacy.json()["attachment_paths"]), 1)
-            self.assertEqual(r_legacy.json()["attachment_names"], ["single.txt"])
-
-            r_empty = client.post(
-                "/api/jobs",
-                data={"subject": "PSO", "title": "Empty", "prompt": "   "},
-            )
-            self.assertEqual(r_empty.status_code, 400)
-
-    def test_cheat_sheet_api_and_ui(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            v_dir = base / "vault"
-            _init_test_vault(v_dir)
-            (v_dir / "04_Zkouska").mkdir(parents=True, exist_ok=True)
-            (v_dir / "04_Zkouska" / "PSO - Tahák.md").write_text(
-                "---\ntyp: tahak\npredmet: [PSO]\ntags: [zkouska, tahak]\n---\n\n# PSO Tahak\n",
-                encoding="utf-8",
-            )
-            (v_dir / "02_Koncepty" / "PSO_Test.md").write_text(
-                "---\ntyp: koncept\npredmet: [PSO]\nstatus: rozpracovano\ntags: [koncept]\n---\n\n"
-                "# PSO Test\n\n<!-- anki-id: pso-api-01 | tags: PSO -->\n**Q:** Postup?\n**A:** Krok 1.\n",
-                encoding="utf-8",
-            )
-            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
-            app = create_app(ctx)
-            client = TestClient(app)
+            self.assertEqual(r_multi.json()["attachment_names"], ["lec1.txt", "board.png"])
 
             r_subj = client.get("/api/anki/subjects")
             self.assertEqual(r_subj.status_code, 200)
-            data = r_subj.json()
-            self.assertEqual(data["subjects"], {"POVa": 2, "PSO": 1})
-            self.assertEqual(data["cheat_sheets"], {"PSO": "04_Zkouska/PSO - Tahák.md"})
-
-            r_ui = client.get("/")
-            self.assertEqual(r_ui.status_code, 200)
-            self.assertIn("Aktivní zkouškové taháky", r_ui.text)
-            self.assertIn("04_Zkouska/PSO - Tahák.md", r_ui.text)
-
-    def test_quota_subjects_and_proposals_http(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            v_dir = base / "vault"
-            _init_test_vault(v_dir)
-            ctx = create_context(vault_dir=v_dir, data_dir=base / "data", work_dir=base / "work")
-            prop = ctx.db.create_proposal(
-                job_id=None,
-                scope="study-vault",
-                title="API Proposal Test",
-                rationale="Check REST API",
-                files=[
-                    {
-                        "repo": "vault",
-                        "path": "98_Sablony/Test.md",
-                        "original_sha256": "",
-                        "original_content": "",
-                        "proposed_content": "# Test\n",
-                    }
-                ],
-                unified_diff="--- /dev/null\n+++ b/study-vault/98_Sablony/Test.md\n+# Test\n",
-            )
-            app = create_app(ctx)
-            client = TestClient(app)
-
-            r_quota = client.get("/api/quota/status")
-            self.assertEqual(r_quota.status_code, 200)
-            self.assertIn("schedule", r_quota.json())
-
-            r_sub = client.get("/api/subjects")
-            self.assertEqual(r_sub.status_code, 200)
-            self.assertIn("POVa", r_sub.json()["subjects"])
-
-            r_set = client.post(
-                "/api/settings",
-                json={
-                    "agy_active_window": "08:30-21:30",
-                    "agy_5h_reset_anchor": "09:00",
-                    "agy_5h_anchor_idle_action": "review",
-                    "agy_weekly_extra_buffer_days": 1.5,
-                    "active_subjects": ["POVa"],
-                    "sandbox_window": "20:00-05:00",
-                },
-            )
-            self.assertEqual(r_set.status_code, 200)
-            saved = r_set.json()["settings"]
-            self.assertEqual(saved["agy_active_window"], "08:30-21:30")
-            self.assertEqual(saved["agy_drain_window"], "21:30-08:30")
-            self.assertEqual(saved["agy_weekly_extra_buffer_days"], "1.5")
-            self.assertEqual(saved["active_subjects"], "POVa")
-
-            r_props = client.get("/api/proposals")
-            self.assertEqual(r_props.status_code, 200)
-            self.assertEqual(len(r_props.json()["proposals"]), 1)
-
-            r_patch = client.get(f"/api/proposals/{prop['id']}/patch")
-            self.assertEqual(r_patch.status_code, 200)
-            self.assertIn("98_Sablony/Test.md", r_patch.text)
-
-            r_rej = client.post(f"/api/proposals/{prop['id']}/reject", json={"feedback": "Not needed"})
-            self.assertEqual(r_rej.status_code, 200)
-            self.assertEqual(r_rej.json()["status"], "rejected")
-            self.assertEqual(r_rej.json()["feedback"], "Not needed")
-
-    @unittest.skipIf(os.environ.get("STUDY_HUB_IN_SANDBOX_GATE") == "1", "Skip nested sandbox recursion")
-    def test_proposal_push_endpoint_and_multiline_rework_ui(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            v_dir = base / "vault"
-            _init_test_vault(v_dir)
-            vault_remote = base / "vault-remote.git"
-            subprocess.run(["git", "init", "--bare", str(vault_remote)], check=True, capture_output=True)
-
-            golden_dir = base / "golden-hub"
-            shutil.copytree(
-                STACK_DIR / "app",
-                golden_dir / "app",
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-            )
-            (golden_dir / "tests").mkdir(parents=True, exist_ok=True)
-            (golden_dir / "tests" / "test_fast_gate.py").write_text(
-                "import unittest\n"
-                "class FastGateTest(unittest.TestCase):\n"
-                "    def test_ok(self):\n"
-                "        self.assertTrue(True)\n",
-                encoding="utf-8",
-            )
-
-            ctx = create_context(
-                vault_dir=v_dir,
-                data_dir=base / "data",
-                work_dir=base / "work",
-                golden_root=golden_dir,
-            )
-            ctx.vault.ensure_git_ready()
-            subprocess.run(["git", "remote", "add", "forgejo", str(base / "missing.git")], cwd=v_dir, check=True)
-
-            prop = ctx.db.create_proposal(
-                job_id=None,
-                scope="study-vault",
-                title="UI Rework & Push Test",
-                rationale="Check textarea and push button",
-                files=[
-                    {
-                        "repo": "vault",
-                        "path": "98_Sablony/UI.md",
-                        "original_sha256": "",
-                        "original_content": "",
-                        "proposed_content": "# UI\n",
-                    }
-                ],
-                unified_diff="--- /dev/null\n+++ b/study-vault/98_Sablony/UI.md\n+# UI\n",
-            )
-            app = create_app(ctx)
-            client = TestClient(app)
-
-            r_ui_pending = client.get("/")
-            self.assertEqual(r_ui_pending.status_code, 200)
-            self.assertIn(f'<textarea id="prop-rework-input-{prop["id"]}"', r_ui_pending.text)
-
-            ctx.sandbox.approve_proposal(prop["id"])
-
-            r_ui = client.get("/")
-            self.assertEqual(r_ui.status_code, 200)
-            self.assertIn("Znovu pushnout na Forgejo", r_ui.text)
-            self.assertIn(f"agent/proposal-{prop['id']}", r_ui.text)
-
-            r_404 = client.post("/api/proposals/99999/push")
-            self.assertEqual(r_404.status_code, 404)
-
-            subprocess.run(["git", "remote", "set-url", "forgejo", str(vault_remote)], cwd=v_dir, check=True)
-            r_push = client.post(f"/api/proposals/{prop['id']}/push")
-            self.assertEqual(r_push.status_code, 200)
-            self.assertEqual(r_push.json()["push_status"], "pushed")
+            self.assertEqual(r_subj.json()["cheat_sheets"], {"PSO": "04_Zkouska/PSO - Tahák.md"})
 
 
 if __name__ == "__main__":

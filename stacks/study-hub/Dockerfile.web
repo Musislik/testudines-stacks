@@ -1,0 +1,24 @@
+FROM python:3.11-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements-web.txt /app/requirements-web.txt
+RUN pip install --no-cache-dir -r /app/requirements-web.txt
+
+COPY app /app/app
+
+RUN groupadd -g 1000 studyhub && useradd -u 1000 -g 1000 -M -d /data -s /bin/bash studyhub \
+    && mkdir -p /vault /data /work && chmod 777 /data /work
+
+EXPOSE 3040
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "3040"]

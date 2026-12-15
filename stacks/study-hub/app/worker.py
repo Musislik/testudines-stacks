@@ -1,4 +1,4 @@
-"""Background job queue worker, PDF preprocessing, two-horizon agy quota drain, and 4-tier idle autonomy."""
+"""Background job queue worker, PDF preprocessing, and agy-quota leased study autonomy."""
 
 from __future__ import annotations
 
@@ -8,8 +8,7 @@ import json
 import os
 import re
 import shutil
-import time as time_mod
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,15 +28,14 @@ from app.providers import (
     ProviderContext,
     QuotaOrAuthError,
     build_vault_catalog,
-    parse_agy_usage,
 )
-from app.quota import (
-    ScheduleDecision,
+from app.quota_client import (
+    LeaseKeeper,
+    QuotaClient,
     ensure_prague_dt,
-    evaluate_agy_schedule,
     is_within_time_window,
+    offline_fallback_status,
 )
-from app.sandbox import SandboxManager
 from app.vault import (
     VaultManager,
     discover_vault_subjects,
@@ -61,28 +59,26 @@ def is_within_drain_window(window_str: str, now: datetime | None = None) -> bool
 
 
 class StudyWorker:
-    """Executes queued Study Hub jobs in isolated /work worktrees or /work/dev-sandboxes."""
+    """Executes queued Study Hub jobs in isolated /work worktrees using agy-quota leases."""
 
     def __init__(
         self,
         *,
         db: StudyDatabase,
         vault: VaultManager,
-        sandbox: SandboxManager | None = None,
+        quota_client: QuotaClient | None = None,
         gemini_api_key: str = "",
         anthropic_api_key: str = "",
         providers_override: dict[str, Any] | None = None,
-        usage_fetcher: Callable[[], dict[str, Any]] | None = None,
+        status_fetcher: Callable[[], dict[str, Any]] | None = None,
     ):
         self.db = db
         self.vault = vault
-        self.sandbox = sandbox
+        self.quota_client = quota_client or QuotaClient(base_url="", consumer="study-worker")
         self.gemini_api_key = gemini_api_key.strip()
         self.anthropic_api_key = anthropic_api_key.strip()
         self.providers_override = providers_override or {}
-        self._usage_fetcher = usage_fetcher
-        self._cached_usage: dict[str, Any] | None = None
-        self._cached_usage_ts: float = 0.0
+        self._status_fetcher = status_fetcher
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
 
@@ -93,25 +89,16 @@ class StudyWorker:
         self._stop_event.set()
         self._wake_event.set()
 
-    def invalidate_usage_cache(self) -> None:
-        self._cached_usage = None
-        self._cached_usage_ts = 0.0
-
-    def get_usage(self, *, force_refresh: bool = False) -> dict[str, Any]:
-        if self._usage_fetcher is not None:
-            return self._usage_fetcher()
-        now_mono = time_mod.monotonic()
-        if not force_refresh and self._cached_usage is not None and (now_mono - self._cached_usage_ts) < 30.0:
-            return self._cached_usage
-        usage = parse_agy_usage()
-        self._cached_usage = usage
-        self._cached_usage_ts = now_mono
-        return usage
-
-    def evaluate_schedule(self, now: datetime | None = None, *, force_refresh: bool = False) -> ScheduleDecision:
-        usage = self.get_usage(force_refresh=force_refresh)
+    def get_quota_status(self, now: datetime | None = None, *, force_refresh: bool = False) -> dict[str, Any]:
+        if self._status_fetcher is not None:
+            return self._status_fetcher()
         settings = self.db.get_all_settings()
-        return evaluate_agy_schedule(usage, settings, now=now)
+        if self.quota_client.enabled:
+            try:
+                return self.quota_client.get_status(force_refresh=force_refresh)
+            except Exception as exc:
+                print(f"[study-worker] agy-quota status fallback: {exc}", flush=True)
+        return offline_fallback_status(settings, now=now)
 
     def _get_provider(self, provider_name: str, preferred_pool: str | None = None) -> Any:
         if provider_name in self.providers_override:
@@ -142,11 +129,7 @@ class StudyWorker:
 
     def _prepare_attachments(self, job: dict[str, Any], tmp_job_dir: Path) -> tuple[str, list[Path], list[Path]]:
         """Extract text from uploaded PDFs/text files and stage original attachments under /work/tmp/job-<id>."""
-        raw_paths = [
-            str(p).strip()
-            for p in (job.get("attachment_paths") or [])
-            if str(p).strip()
-        ]
+        raw_paths = [str(p).strip() for p in (job.get("attachment_paths") or []) if str(p).strip()]
         if not raw_paths:
             single = (job.get("attachment_path") or "").strip()
             if single:
@@ -178,9 +161,7 @@ class StudyWorker:
             if suffix == ".pdf":
                 if fitz is None:
                     self.db.append_job_log(job["id"], f"[warn] pymupdf unavailable; staged PDF {display_name}")
-                    sections.append(
-                        f"=== File {idx}: {display_name} (PDF) ===\nPDF file staged at: {staged_path}"
-                    )
+                    sections.append(f"=== File {idx}: {display_name} (PDF) ===\nPDF file staged at: {staged_path}")
                     continue
 
                 pages_text: list[str] = []
@@ -207,15 +188,13 @@ class StudyWorker:
                     f"[prep] Extracted {page_count} PDF page(s) from {display_name} to {slides_file}",
                 )
                 sections.append(
-                    f"=== File {idx}: {display_name} ({page_count} pages) ===\n"
-                    + "\n\n".join(pages_text)
+                    f"=== File {idx}: {display_name} ({page_count} pages) ===\n" + "\n\n".join(pages_text)
                 )
             elif suffix in IMAGE_SUFFIXES:
                 image_paths.append(staged_path)
                 self.db.append_job_log(job["id"], f"[prep] Staged image {staged_path.name}")
                 sections.append(
-                    f"=== File {idx}: {display_name} (Image) ===\n"
-                    f"Uploaded photo/image staged at: {staged_path}"
+                    f"=== File {idx}: {display_name} (Image) ===\nUploaded photo/image staged at: {staged_path}"
                 )
             else:
                 try:
@@ -237,10 +216,11 @@ class StudyWorker:
             return False
         if job["schedule_mode"] != "drain":
             return True
-        return self.evaluate_schedule(now=now).can_drain
+        status = self.get_quota_status(now=now)
+        return bool((status.get("schedule") or {}).get("can_drain"))
 
     def run_job(self, job_id: int, *, preferred_pool: str | None = None) -> dict[str, Any] | None:
-        """Claim and execute a single job synchronously (safe for executor or unit tests)."""
+        """Claim and execute a single study job synchronously (safe for executor or unit tests)."""
         if not self.db.claim_job(job_id):
             return self.db.get_job(job_id)
 
@@ -248,41 +228,10 @@ class StudyWorker:
         assert job is not None
         self.db.append_job_log(
             job_id,
-            f"[worker] Claimed job #{job_id} ({job['job_type']} / {job['provider']}"
+            f"[study-worker] Claimed job #{job_id} ({job['job_type']} / {job['provider']}"
             + (f" / pool={preferred_pool}" if preferred_pool else "")
             + ")",
         )
-
-        # Isolated Dev Sandbox path for autonomous system proposals & proposal reworks.
-        if job["job_type"] in {"auto_system_improve", "rework_proposal"}:
-            if self.sandbox is None:
-                return self.db.update_job(
-                    job_id,
-                    status="failed",
-                    error_message="SandboxManager is not configured on StudyWorker.",
-                )
-            rework_prop_id: int | None = None
-            raw_target = str(job.get("target_path") or "").strip()
-            if job["job_type"] == "rework_proposal" and raw_target.isdigit():
-                rework_prop_id = int(raw_target)
-            try:
-                provider = self._get_provider(job["provider"], preferred_pool=preferred_pool)
-                proposal = self.sandbox.execute_sandbox_job(
-                    job=job,
-                    provider=provider,
-                    on_log=lambda line: self.db.append_job_log(job_id, line),
-                    rework_proposal_id=rework_prop_id,
-                )
-                summary = f"Proposal #{proposal['id']} [{proposal['scope']}]: {proposal['title']}"
-                self.db.append_job_log(job_id, f"[done] {summary}")
-                return self.db.update_job(job_id, status="completed", result_summary=summary)
-            except QuotaOrAuthError as exc:
-                return self._pause_job_on_quota(job_id, exc)
-            except Exception as exc:
-                self.db.append_job_log(job_id, f"[error] {exc}")
-                return self.db.update_job(job_id, status="failed", error_message=str(exc))
-            finally:
-                self.invalidate_usage_cache()
 
         tmp_job_dir = self.vault.work_dir / "tmp" / f"job-{job_id}"
         rework_diff_id: int | None = None
@@ -387,12 +336,13 @@ class StudyWorker:
             self.db.append_job_log(job_id, f"[error] {exc}")
             return self.db.update_job(job_id, status="failed", error_message=str(exc))
         finally:
-            self.invalidate_usage_cache()
+            self.quota_client.invalidate_cache()
             shutil.rmtree(tmp_job_dir, ignore_errors=True)
 
     def _pause_job_on_quota(self, job_id: int, exc: QuotaOrAuthError) -> dict[str, Any] | None:
-        self.invalidate_usage_cache()
-        usage = self.get_usage(force_refresh=True)
+        self.quota_client.invalidate_cache()
+        status = self.get_quota_status(force_refresh=True)
+        usage = status.get("usage") or {}
         snap = {
             "paused_at": utc_now_iso(),
             "gemini_5h_reset": usage.get("gemini_5h_reset", ""),
@@ -409,43 +359,8 @@ class StudyWorker:
         )
 
     # ------------------------------------------------------------------
-    # 4-Tier Autonomous Idle Work Dispatcher
+    # Autonomous Study Idle Work (Tier 2: 00_Inbox & Note Audits)
     # ------------------------------------------------------------------
-    def _can_spawn_sandbox_proposal(
-        self,
-        settings: dict[str, str],
-        decision: ScheduleDecision,
-        now: datetime | None = None,
-        *,
-        ignore_window: bool = False,
-    ) -> bool:
-        if self.sandbox is None or settings.get("sandbox_enabled", "1") != "1":
-            return False
-        try:
-            max_pending = max(1, int(settings.get("sandbox_max_pending", "2")))
-        except ValueError:
-            max_pending = 2
-        open_props = [
-            p for p in self.db.list_proposals(limit=50) if p["status"] in {"pending", "reworking"}
-        ]
-        if len(open_props) >= max_pending:
-            return False
-
-        local_now = ensure_prague_dt(now)
-        utc_now = local_now.astimezone(timezone.utc)
-        try:
-            cooldown_h = max(0.0, float(settings.get("sandbox_cooldown_hours", "18")))
-        except ValueError:
-            cooldown_h = 18.0
-        last_sb = self.db.last_sandbox_job_time()
-        if last_sb is not None and (utc_now - last_sb) < timedelta(hours=cooldown_h):
-            return False
-
-        if ignore_window or decision.reason == "weekly_pre_reset_sprint":
-            return True
-        sb_window = settings.get("sandbox_window", "19:00-06:00")
-        return is_within_time_window(sb_window, now=local_now)
-
     def create_note_audit_job(
         self,
         *,
@@ -484,44 +399,15 @@ class StudyWorker:
             target_path=target_spec,
         )
 
-    def create_sandbox_improvement_job(
-        self,
-        *,
-        schedule_mode: str = "drain",
-        hint: str = "",
-    ) -> dict[str, Any]:
-        prompt = (
-            hint.strip()
-            if hint.strip()
-            else "Autonomous note-system review: propose, implement, and test one high-value upgrade or fix."
-        )
-        return self.db.create_job(
-            job_type="auto_system_improve",
-            subject="System",
-            title="Sandbox revize poznamkoveho systemu",
-            prompt=prompt,
-            provider="agy",
-            schedule_mode=schedule_mode,
-        )
-
-    def spawn_autonomous_idle_job(
-        self,
-        decision: ScheduleDecision,
-        now: datetime | None = None,
-    ) -> dict[str, Any] | None:
-        """
-        Spawn at most ONE autonomous drain task when the user queue is empty:
-        Tier 1: `00_Inbox/` triage
-        Tier 2: Morning 5h anchor preferred action (`review` or `sandbox`) / Evening Sandbox window
-        Tier 3: Random untouched note/section audit of active subjects
-        Tier 4: Fallback Sandbox or stale note re-audit during final Weekly Pre-Reset Sprint
-        """
-        if not decision.can_drain:
+    def spawn_autonomous_idle_job(self, schedule: dict[str, Any]) -> dict[str, Any] | None:
+        """Spawn at most ONE autonomous study task (`00_Inbox/` triage or note audit) when queue is empty."""
+        if not schedule.get("can_drain"):
             return None
         settings = self.db.get_all_settings()
         if settings.get("auto_idle_enabled", "1") != "1":
             return None
-        if not any(p.has_telemetry for p in decision.pools.values()):
+        pools = schedule.get("pools") or {}
+        if not any(bool(p.get("has_telemetry")) for p in pools.values() if isinstance(p, dict)):
             return None
         if self.db.list_active_jobs():
             return None
@@ -547,77 +433,94 @@ class StudyWorker:
                 target_path=rel,
             )
 
-        # Priority 2a: Planned Morning 5h Reset Anchor action when nothing is queued.
-        if decision.is_anchor_trigger:
+        # Anchor trigger check: if user configured anchor action == 'sandbox' or 'none', let evolver-worker take it.
+        if schedule.get("is_anchor_trigger"):
             anchor_act = settings.get("agy_5h_anchor_idle_action", "review").strip().lower()
-            if anchor_act == "none":
+            if anchor_act in {"none", "sandbox"}:
                 return None
-            if anchor_act == "sandbox" and self._can_spawn_sandbox_proposal(
-                settings, decision, now=now, ignore_window=True
-            ):
-                return self.create_sandbox_improvement_job(schedule_mode="drain")
-            job = self.create_note_audit_job(schedule_mode="drain", allow_stale_recheck=True)
-            if job is not None:
-                return job
-            if self._can_spawn_sandbox_proposal(settings, decision, now=now, ignore_window=True):
-                return self.create_sandbox_improvement_job(schedule_mode="drain")
-            return None
 
-        # Priority 2b: Scheduled evening Sandbox window (max 1 per cooldown, e.g. 18h).
-        if self._can_spawn_sandbox_proposal(settings, decision, now=now):
-            return self.create_sandbox_improvement_job(schedule_mode="drain")
-
-        # Priority 3: Random untouched note/section audit across active subjects.
-        audit_job = self.create_note_audit_job(
+        # Priority 2: Random untouched note/section audit across active subjects.
+        return self.create_note_audit_job(
             schedule_mode="drain",
-            allow_stale_recheck=(decision.reason == "weekly_pre_reset_sprint"),
+            allow_stale_recheck=(schedule.get("reason") == "weekly_pre_reset_sprint"),
         )
-        if audit_job is not None:
-            return audit_job
 
-        return None
+    def _run_with_optional_lease(
+        self,
+        job: dict[str, Any],
+        *,
+        tier: int,
+        require_drain: bool,
+        fallback_pool: str | None = None,
+    ) -> bool:
+        if job["provider"] == "agy" and self.quota_client.enabled:
+            try:
+                acq = self.quota_client.acquire_lease(
+                    tier=tier,
+                    job_ref=f"study-job-{job['id']}",
+                    ttl_sec=1200,
+                    require_drain=require_drain,
+                )
+            except Exception as exc:
+                print(f"[study-worker] agy-quota lease error: {exc}", flush=True)
+                return False
+            if not acq.get("granted"):
+                return False
+            lease_id = (acq.get("lease") or {}).get("lease_id")
+            pool = str(acq.get("recommended_pool") or fallback_pool or "gemini")
+            with LeaseKeeper(self.quota_client, lease_id, ttl_sec=1200):
+                self.run_job(job["id"], preferred_pool=pool)
+            return True
+
+        self.run_job(job["id"], preferred_pool=fallback_pool)
+        return True
 
     def process_once(self, now: datetime | None = None) -> int:
-        """Process currently eligible queued jobs (re-checking quota between drain jobs) + 1 idle job if empty."""
+        """Process eligible queued jobs using agy-quota leases + 1 autonomous study idle job if empty."""
         processed = 0
         local_now = ensure_prague_dt(now)
         utc_now = local_now.astimezone(timezone.utc)
 
-        usage = self.get_usage(force_refresh=True)
+        status = self.get_quota_status(now=local_now, force_refresh=True)
+        usage = status.get("usage") or {}
+        schedule = status.get("schedule") or {}
         self.db.revive_paused_quota_jobs(current_usage=usage, now_utc=utc_now)
 
         for job in self.db.list_queued_jobs():
             if job["schedule_mode"] != "drain":
-                decision = self.evaluate_schedule(now=local_now)
-                pref_pool = None
-                if job["provider"] == "agy":
-                    c_low = (decision.pools["gemini"].five_hour_pct or 100) < 5 or (
-                        decision.pools["gemini"].weekly_pct or 100
-                    ) < 5
-                    pref_pool = "claude" if c_low else "gemini"
-                self.run_job(job["id"], preferred_pool=pref_pool)
-                processed += 1
+                ran = self._run_with_optional_lease(job, tier=0, require_drain=False, fallback_pool="gemini")
+                if ran:
+                    processed += 1
             else:
-                decision = self.evaluate_schedule(now=local_now, force_refresh=(processed > 0))
-                if decision.can_drain:
-                    pref_pool = decision.recommended_drain_pool if job["provider"] == "agy" else None
-                    self.run_job(job["id"], preferred_pool=pref_pool)
+                if processed > 0:
+                    status = self.get_quota_status(now=local_now, force_refresh=True)
+                    schedule = status.get("schedule") or {}
+                if schedule.get("can_drain"):
+                    pref_pool = str(schedule.get("recommended_drain_pool") or "gemini")
+                    ran = self._run_with_optional_lease(job, tier=1, require_drain=True, fallback_pool=pref_pool)
+                    if ran:
+                        processed += 1
+
+        if processed == 0:
+            status = self.get_quota_status(now=local_now)
+            schedule = status.get("schedule") or {}
+            idle_job = self.spawn_autonomous_idle_job(schedule)
+            if idle_job is not None:
+                pref_pool = str(schedule.get("recommended_drain_pool") or "gemini")
+                ran = self._run_with_optional_lease(idle_job, tier=2, require_drain=True, fallback_pool=pref_pool)
+                if ran:
                     processed += 1
 
-        # If no user jobs ran (or queue is now drained) and drain budget is open, dispatch 1 autonomous idle task.
-        if processed == 0:
-            decision = self.evaluate_schedule(now=local_now)
-            idle_job = self.spawn_autonomous_idle_job(decision, now=local_now)
-            if idle_job is not None:
-                self.run_job(idle_job["id"], preferred_pool=decision.recommended_drain_pool)
-                processed += 1
-
-        # Reset manual one-shot drain flag after queue drain cycle finishes.
         if self.db.get_setting("drain_trigger_requested", "0") == "1":
             self.db.set_setting("drain_trigger_requested", "0")
+            if self.quota_client.enabled:
+                try:
+                    self.quota_client.update_settings({"drain_trigger_requested": False})
+                except Exception:
+                    pass
         return processed
 
-    async def run_forever(self, poll_seconds: float = 10.0) -> None:
+    async def run_forever(self, poll_seconds: float = 5.0) -> None:
         while not self._stop_event.is_set():
             try:
                 await asyncio.to_thread(self.process_once)

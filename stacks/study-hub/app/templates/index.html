@@ -183,17 +183,17 @@
       <span class="pill {% if pending_count > 0 %}warn{% else %}ok{% endif %}">
         Diffy poznámek: <strong id="hdr-pending">{{ pending_count }}</strong>
       </span>
-      <span class="pill {% if pending_proposals_count > 0 %}warn{% else %}ok{% endif %}">
-        Systémové návrhy: <strong>{{ pending_proposals_count }}</strong>
-      </span>
-      {% if active_overlay_proposal %}
-      <span class="pill info">Live overlay: <strong>#{{ active_overlay_proposal }}</strong></span>
+      <a class="pill {% if evolver_pending_count > 0 %}warn{% else %}info{% endif %}" href="{{ evolver_url }}" style="text-decoration:none;">
+        GitOps Evolver (:3050): <strong>{{ evolver_pending_count }}</strong>
+      </a>
+      {% if active_lease %}
+      <span class="pill warn">Lease: <strong>{{ active_lease.consumer }} (T{{ active_lease.tier }})</strong></span>
       {% endif %}
       <span class="pill {% if agy.installed and agy.has_auth_state %}ok{% else %}warn{% endif %}">
-        agy CLI:
+        agy-quota:
         {% if agy.installed and agy.has_auth_state %}Přihlášeno
         {% elif agy.installed %}Nutné SSH OAuth přihlášení
-        {% else %}Není v PATH
+        {% else %}Offline / Odpojeno
         {% endif %}
       </span>
       {% if agy.usage and (agy.usage.gemini_5h_pct is not none or agy.usage.claude_5h_pct is not none) %}
@@ -215,7 +215,6 @@
   <nav class="tabs">
     <button class="active" data-tab="upload">Nahrát / Zadání</button>
     <button data-tab="review">Diffy poznámek ({{ pending_count }})</button>
-    <button data-tab="proposals">Systémové návrhy ({{ pending_proposals_count }})</button>
     <button data-tab="queue">Fronta, Kvóta &amp; Nastavení</button>
     <button data-tab="anki">Anki &amp; Výpočty</button>
   </nav>
@@ -362,110 +361,7 @@
       {% endfor %}
     </section>
 
-    <!-- TAB 3: SANDBOXED SYSTEM PROPOSALS -->
-    <section id="tab-proposals" class="tab-panel">
-      <div class="card">
-        <h2>Izolovaný Sandbox: Revize a vylepšení poznámkového systému</h2>
-        <p class="muted">
-          Vývoj i automatické testy běží mimo produkci v <code>/work/dev-sandboxes/</code> (5stupňová brána: whitelist cest, <code>py_compile</code>, <code>pytest/unittest</code>, validace všech poznámek vaultu a HTTP smoke test).
-          Úpravy Study Hubu nasazuje Dual-Bank bootloader (<code>app/supervisor.py</code>) s automatickým watchdog rollbackem na zlatý obraz <code>/app</code>, takže produkci nelze shodit.
-        </p>
-        <label for="sandbox-hint">Volitelný tip / směr pro příští sandbox revizi (nepovinné):</label>
-        <input id="sandbox-hint" type="text" placeholder="Např. Přidej filtrování diffů podle předmětu nebo vylepši kontrolu LaTeX závorek ve validátoru..." />
-        <div class="btn-row">
-          <button type="button" class="btn btn-primary" onclick="triggerSandbox('drain')">Naplánovat sandbox na večer (Drain)</button>
-          <button type="button" class="btn btn-amber" onclick="triggerSandbox('immediate')">Spustit sandbox revizi hned</button>
-        </div>
-      </div>
-
-      {% for prop in proposals %}
-      <div class="card" id="proposal-card-{{ prop.id }}">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <div>
-            <strong>#{{ prop.id }} [{{ prop.scope }}] — {{ prop.title }}</strong>
-            <div class="muted">
-              {{ prop.created_at }}
-              {% if prop.branch_name %}| větev: <code>{{ prop.branch_name }}</code>{% endif %}
-              {% if prop.overlay_release_id %}| release: {{ prop.overlay_release_id }}{% endif %}
-              {% if prop.applied_commit %}| vault: <code>{{ prop.applied_commit[:8] }}</code>{% endif %}
-              {% if prop.hub_applied_commit %}| hub: <code>{{ prop.hub_applied_commit[:8] }}</code>{% endif %}
-              {% if prop.push_status %}| Forgejo: <strong>{{ prop.push_status }}</strong>{% endif %}
-            </div>
-            {% if prop.commit_message %}
-            <div class="muted" style="margin-top:4px;">Commit: <code>{{ prop.commit_message.splitlines()[0] }}</code></div>
-            {% endif %}
-          </div>
-          <span class="status-badge status-{{ prop.status }}">{{ prop.status }}</span>
-        </div>
-
-        {% if prop.rationale %}
-        <p style="margin:10px 0;">{{ prop.rationale }}</p>
-        {% endif %}
-
-        {% if prop.feedback %}
-        <p class="muted">Zpětná vazba / poznámka: <em>{{ prop.feedback }}</em></p>
-        {% endif %}
-
-        {% if prop.test_output %}
-        <details style="margin-bottom:10px;">
-          <summary class="muted" style="cursor:pointer;">Výsledek 5stupňové testovací brány v sandboxu</summary>
-          <pre class="diff-box">{{ prop.test_output }}</pre>
-        </details>
-        {% endif %}
-
-        <pre id="diff-view-prop-{{ prop.id }}" class="diff-box">{{ prop.unified_diff }}</pre>
-
-        <div class="btn-row">
-          {% if prop.status in ['pending', 'reworking'] %}
-          <button type="button" class="btn btn-green" onclick="approveProposal({{ prop.id }})">Schválit a nasadit (1 klik)</button>
-          <button type="button" class="btn btn-amber" onclick="toggleBox('prop-rework-box-{{ prop.id }}')">Přepracovat agentem</button>
-          <button type="button" class="btn btn-purple" onclick="toggleBox('prop-edit-box-{{ prop.id }}')">Upravit ručně</button>
-          <button type="button" class="btn btn-red" onclick="toggleBox('prop-reject-box-{{ prop.id }}')">Zamítnout</button>
-          {% endif %}
-          <a class="btn btn-ghost" href="/api/proposals/{{ prop.id }}/patch">Stáhnout Git .patch</a>
-          {% set ps = prop.push_status or '' %}
-          {% if prop.branch_name and (ps.startswith('push_failed') or ps in ['local_only', 'hub_repo_out_of_sync']) %}
-          <button type="button" class="btn btn-primary" onclick="retryProposalPush({{ prop.id }})">Znovu pushnout na Forgejo</button>
-          {% endif %}
-          {% if prop.status == 'approved' %}
-          <button type="button" class="btn btn-red" onclick="revertProposal({{ prop.id }})">Vrátit zpět (Revert)</button>
-          {% endif %}
-        </div>
-
-        {% if prop.status in ['pending', 'reworking'] %}
-        <div id="prop-rework-box-{{ prop.id }}" class="hidden" style="margin-top:10px;">
-          <label for="prop-rework-input-{{ prop.id }}">Pokyn pro přepracování v sandboxu:</label>
-          <textarea id="prop-rework-input-{{ prop.id }}" rows="5" placeholder="Vlož připomínky nebo víceřádkové review (např. z Gemini)..."></textarea>
-          <div class="btn-row">
-            <button type="button" class="btn btn-amber" onclick="submitProposalRework({{ prop.id }})">Odeslat do sandboxu</button>
-          </div>
-        </div>
-
-        <div id="prop-reject-box-{{ prop.id }}" class="hidden" style="margin-top:10px;">
-          <label for="prop-reject-input-{{ prop.id }}">Volitelný důvod zamítnutí (agent už stejný nápad nebude opakovat):</label>
-          <input id="prop-reject-input-{{ prop.id }}" type="text" placeholder="Např. Tuto funkci v UI nepotřebuji" />
-          <div class="btn-row">
-            <button type="button" class="btn btn-red" onclick="rejectProposal({{ prop.id }})">Potvrdit zamítnutí</button>
-          </div>
-        </div>
-
-        <div id="prop-edit-box-{{ prop.id }}" class="hidden" style="margin-top:10px;">
-          {% for f in prop.files %}
-          <label>[{{ f.repo }}] <code>{{ f.path }}</code></label>
-          <textarea class="prop-file-editor-{{ prop.id }}" data-repo="{{ f.repo }}" data-path="{{ f.path }}" style="min-height:200px;">{{ f.proposed_content }}</textarea>
-          {% endfor %}
-          <div class="btn-row">
-            <button type="button" class="btn btn-purple" onclick="submitProposalManualEdit({{ prop.id }})">Otestovat v sandboxu a nasadit</button>
-          </div>
-        </div>
-        {% endif %}
-      </div>
-      {% else %}
-      <div class="card"><p class="muted">Zatím zde nejsou žádné systémové návrhy ze sandboxu.</p></div>
-      {% endfor %}
-    </section>
-
-    <!-- TAB 4: QUEUE, QUOTA REGULATOR & SETTINGS -->
+    <!-- TAB 3: QUEUE, QUOTA REGULATOR & SETTINGS -->
     <section id="tab-queue" class="tab-panel">
       <div class="card">
         <h2>Dvouvrstvý regulátor agy kvóty (5h + Týdenní limit)</h2>
@@ -598,35 +494,19 @@
             </div>
           </div>
 
-          <h3 style="margin-top:18px;">4. Plánování večerního Sandboxu &amp; Autonomie</h3>
-          <div class="grid-3">
-            <div>
-              <label for="sandbox_window">Okno pro Sandbox revize (HH:MM-HH:MM)</label>
-              <input id="sandbox_window" name="sandbox_window" type="text" value="{{ settings.sandbox_window }}" />
-            </div>
-            <div>
-              <label for="sandbox_cooldown_hours">Min. rozestup Sandbox návrhů (h)</label>
-              <input id="sandbox_cooldown_hours" name="sandbox_cooldown_hours" type="number" step="1" min="0" max="168" value="{{ settings.sandbox_cooldown_hours }}" />
-            </div>
-            <div>
-              <label for="sandbox_max_pending">Max. čekajících Sandbox návrhů</label>
-              <input id="sandbox_max_pending" name="sandbox_max_pending" type="number" min="1" max="10" value="{{ settings.sandbox_max_pending }}" />
-            </div>
-          </div>
-
-          <div style="display:flex; flex-direction:column; gap:10px; margin-top:14px;">
+          <h3 style="margin-top:18px;">4. Autonomie studijního workeru</h3>
+          <div style="display:flex; flex-direction:column; gap:10px; margin-top:10px;">
             <label class="check-label">
               <input type="checkbox" id="auto_idle_enabled" {% if settings.auto_idle_enabled == '1' %}checked{% endif %} />
-              <span>Povolit autonomní práci při volné kvótě (<code>00_Inbox/</code> &rarr; náhodná nedotčená sekce aktivních předmětů &rarr; večerní Sandbox)</span>
-            </label>
-            <label class="check-label">
-              <input type="checkbox" id="sandbox_enabled" {% if settings.sandbox_enabled == '1' %}checked{% endif %} />
-              <span>Povolit autonomní Sandbox revize poznámkového systému</span>
+              <span>Povolit autonomní práci při volné kvótě (<code>00_Inbox/</code> &rarr; náhodná nedotčená sekce aktivních předmětů)</span>
             </label>
             <label class="check-label">
               <input type="checkbox" id="agy_conserve_claude" {% if settings.agy_conserve_claude == '1' %}checked{% endif %} />
               <span>Šetřit Claude pool primárně na ruční práci (dočerpávat Claude až v posledních 24 h před jeho týdenním resetem)</span>
             </label>
+            <p class="muted" style="margin:0;">
+              Systémové návrhy (Tier 3 sandbox &amp; GitOps deploy) se nyní spravují v nadřazeném <a href="{{ evolver_url }}" style="color:#38bdf8;">GitOps Evolveru (:3050)</a>.
+            </p>
           </div>
 
           <input type="hidden" id="agy_drain_window" value="{{ settings.agy_drain_window }}" />
@@ -860,11 +740,7 @@
         agy_weekly_extra_buffer_days: document.getElementById("agy_weekly_extra_buffer_days").value,
         agy_weekly_burn_per_5h_pct: document.getElementById("agy_weekly_burn_per_5h_pct").value,
         agy_pre_reset_weekly_minutes: document.getElementById("agy_pre_reset_weekly_minutes").value,
-        sandbox_window: document.getElementById("sandbox_window").value,
-        sandbox_cooldown_hours: document.getElementById("sandbox_cooldown_hours").value,
-        sandbox_max_pending: document.getElementById("sandbox_max_pending").value,
         auto_idle_enabled: document.getElementById("auto_idle_enabled").checked,
-        sandbox_enabled: document.getElementById("sandbox_enabled").checked,
         agy_conserve_claude: document.getElementById("agy_conserve_claude").checked,
         default_provider: document.getElementById("default_provider").value,
         agy_model: document.getElementById("agy_model").value
@@ -989,89 +865,6 @@
     async function rejectDiff(id) {
       const res = await fetch("/api/diffs/" + id + "/reject", { method: "POST" });
       if (res.ok) location.reload();
-    }
-
-    async function approveProposal(id) {
-      showFlash("Ověřuji 5stupňovou bránu a nasazuji návrh #" + id + "...");
-      const res = await fetch("/api/proposals/" + id + "/approve", { method: "POST" });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return showFlash("Nasazení návrhu selhalo: " + (data.detail || res.statusText));
-      showFlash("Návrh #" + id + " schválen a nasazen.");
-      setTimeout(() => location.reload(), 1100);
-    }
-
-    async function submitProposalRework(id) {
-      const feedback = document.getElementById("prop-rework-input-" + id).value;
-      const res = await fetch("/api/proposals/" + id + "/rework", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ feedback })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return showFlash("Chyba: " + (data.detail || res.statusText));
-      showFlash("Návrh #" + id + " zařazen k přepracování v sandboxu.");
-      setTimeout(() => location.reload(), 700);
-    }
-
-    async function submitProposalManualEdit(id) {
-      const editors = Array.from(document.querySelectorAll(".prop-file-editor-" + id));
-      const files = editors.map((ta) => ({
-        repo: ta.dataset.repo,
-        path: ta.dataset.path,
-        proposed_content: ta.value
-      }));
-      showFlash("Spouštím testy v sandboxu pro ruční úpravu návrhu #" + id + "...");
-      const res = await fetch("/api/proposals/" + id + "/manual-edit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ files, approve_immediately: true })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return showFlash("Sandbox testy selhaly: " + (data.detail || res.statusText));
-      showFlash("Upravený návrh #" + id + " prošel testy a byl nasazen.");
-      setTimeout(() => location.reload(), 1100);
-    }
-
-    async function rejectProposal(id) {
-      const inp = document.getElementById("prop-reject-input-" + id);
-      const feedback = inp ? inp.value : "";
-      const res = await fetch("/api/proposals/" + id + "/reject", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ feedback })
-      });
-      if (res.ok) location.reload();
-    }
-
-    async function revertProposal(id) {
-      const res = await fetch("/api/proposals/" + id + "/revert", { method: "POST" });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return showFlash("Revert selhal: " + (data.detail || res.statusText));
-      showFlash("Návrh #" + id + " byl vrácen zpět.");
-      setTimeout(() => location.reload(), 1100);
-    }
-
-    async function retryProposalPush(id) {
-      showFlash("Odesílám větev návrhu #" + id + " na Forgejo...");
-      const res = await fetch("/api/proposals/" + id + "/push", { method: "POST" });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return showFlash("Push selhal: " + (data.detail || res.statusText));
-      showFlash("Forgejo stav návrhu #" + id + ": " + (data.push_status || "ok"));
-      setTimeout(() => location.reload(), 1100);
-    }
-
-    async function triggerSandbox(mode) {
-      const hintEl = document.getElementById("sandbox-hint");
-      const hint = hintEl ? hintEl.value : "";
-      const res = await fetch("/api/sandbox/trigger", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ schedule_mode: mode, hint })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return showFlash("Chyba: " + (data.detail || res.statusText));
-      showFlash("Sandbox revize #" + data.id + " zařazena (" + mode + ").");
-      setTimeout(() => location.reload(), 700);
     }
 
     async function triggerNoteReview(mode) {

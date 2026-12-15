@@ -1,34 +1,29 @@
-"""FastAPI web application and REST API for Study Hub."""
+"""Lightweight FastAPI Web UI and REST API for `study-web` (zero agy CLI, zero SSH, zero docker.sock)."""
 
 from __future__ import annotations
 
-import asyncio
 import os
 import re
-import shutil
 import uuid
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import httpx
+
 from app.anki import export_subject_apkg, summarize_anki_subjects
 from app.db import StudyDatabase
-from app.providers import check_agy_status
-from app.quota import evaluate_agy_schedule
-from app.sandbox import SandboxManager
-from app.supervisor import resolve_boot_target
+from app.quota_client import QuotaClient, is_within_time_window, offline_fallback_status
 from app.vault import (
     VaultManager,
     discover_cheat_sheets,
     discover_vault_subjects,
     resolve_active_subjects,
 )
-from app.worker import StudyWorker, is_within_drain_window
 
 try:
     from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
     from fastapi.templating import Jinja2Templates
     from pydantic import BaseModel
 except ImportError:
@@ -36,6 +31,22 @@ except ImportError:
     BaseModel = object  # type: ignore[assignment,misc]
 
 _WINDOW_PARSE_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
+
+QUOTA_SETTING_FIELDS = (
+    "agy_active_window",
+    "agy_drain_window",
+    "agy_daytime_5h_reserve_pct",
+    "agy_5h_reset_anchor",
+    "agy_5h_anchor_idle_action",
+    "agy_pre_reset_5h_minutes",
+    "agy_pre_reset_5h_floor_pct",
+    "agy_weekly_daily_reserve_pct",
+    "agy_weekly_extra_buffer_days",
+    "agy_weekly_burn_per_5h_pct",
+    "agy_pre_reset_weekly_minutes",
+    "agy_conserve_claude",
+    "agy_model",
+)
 
 
 def _invert_window(win: str) -> str | None:
@@ -45,8 +56,28 @@ def _invert_window(win: str) -> str | None:
     return f"{int(m.group(3)) % 24:02d}:{int(m.group(4)) % 60:02d}-{int(m.group(1)) % 24:02d}:{int(m.group(2)) % 60:02d}"
 
 
+def _bool_setting_str(val: bool | str) -> str:
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    return "1" if str(val).strip().lower() in {"1", "true", "yes", "on"} else "0"
+
+
+def extract_katex_macros(vault_dir: Path) -> dict[str, str]:
+    """Parse \\def\\name{...} macros from LaTeX Makra.md for browser KaTeX rendering."""
+    macros: dict[str, str] = {}
+    macros_file = vault_dir / "LaTeX Makra.md"
+    if not macros_file.is_file():
+        return macros
+    text = macros_file.read_text(encoding="utf-8")
+    for line in text.splitlines():
+        m = re.match(r"^\s*\\def(\\[A-Za-z]+)(?:#1)?\{(.+)\}\s*$", line)
+        if m:
+            macros[m.group(1)] = m.group(2)
+    return macros
+
+
 # ----------------------------------------------------------------------
-# Module-scope Pydantic request models (Pitfall #19: never inside create_app)
+# Module-scope Pydantic request models
 # ----------------------------------------------------------------------
 class ReworkBody(BaseModel):
     feedback: str
@@ -76,10 +107,6 @@ class SettingsBody(BaseModel):
     agy_conserve_claude: bool | str | None = None
     auto_idle_enabled: bool | str | None = None
     active_subjects: str | list[str] | None = None
-    sandbox_enabled: bool | str | None = None
-    sandbox_window: str | None = None
-    sandbox_cooldown_hours: float | str | None = None
-    sandbox_max_pending: int | str | None = None
     default_provider: str | None = None
     agy_model: str | None = None
     gemini_model: str | None = None
@@ -101,31 +128,6 @@ class DistillBody(BaseModel):
     force_diff: bool = False
 
 
-class ProposalReworkBody(BaseModel):
-    feedback: str
-    provider: str | None = None
-
-
-class ProposalEditedFilePayload(BaseModel):
-    repo: str
-    path: str
-    proposed_content: str
-
-
-class ProposalManualEditBody(BaseModel):
-    files: list[ProposalEditedFilePayload]
-    approve_immediately: bool = True
-
-
-class ProposalRejectBody(BaseModel):
-    feedback: str = ""
-
-
-class SandboxTriggerBody(BaseModel):
-    schedule_mode: str = "drain"
-    hint: str = ""
-
-
 class NoteAuditTriggerBody(BaseModel):
     schedule_mode: str = "immediate"
 
@@ -135,69 +137,12 @@ class StudyHubContext:
     vault_dir: Path
     data_dir: Path
     work_dir: Path
-    home_dir: Path
     db: StudyDatabase
     vault: VaultManager
-    sandbox: SandboxManager
-    worker: StudyWorker
-
-
-AGY_RUNTIME_SUBDIRS = ("brain", "cache", "conversations", "crashes", "log")
-
-
-def ensure_agy_nosync_links(home_dir: Path, work_dir: Path) -> list[str]:
-    """Ensure heavy agy runtime dirs live on data-nosync (/work/agy-runtime) via symlinks."""
-    cli_dir = home_dir / ".gemini" / "antigravity-cli"
-    runtime_dir = work_dir / "agy-runtime"
-    cli_dir.mkdir(parents=True, exist_ok=True)
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-
-    linked: list[str] = []
-    for name in AGY_RUNTIME_SUBDIRS:
-        dst = runtime_dir / name
-        dst.mkdir(parents=True, exist_ok=True)
-        src = cli_dir / name
-        if src.is_symlink():
-            if os.readlink(src) == str(dst):
-                continue
-            src.unlink()
-        elif src.is_dir():
-            for item in src.iterdir():
-                target = dst / item.name
-                if target.exists():
-                    if target.is_dir() and not target.is_symlink():
-                        shutil.copytree(item, target, dirs_exist_ok=True)
-                        shutil.rmtree(item, ignore_errors=True)
-                    else:
-                        shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
-                else:
-                    shutil.move(str(item), str(target))
-            shutil.rmtree(src, ignore_errors=True)
-        elif src.exists():
-            src.unlink()
-        src.symlink_to(dst)
-        linked.append(name)
-    return linked
-
-
-def extract_katex_macros(vault_dir: Path) -> dict[str, str]:
-    """Parse \\def\\name{...} macros from LaTeX Makra.md for browser KaTeX rendering."""
-    macros: dict[str, str] = {}
-    macros_file = vault_dir / "LaTeX Makra.md"
-    if not macros_file.is_file():
-        return macros
-    text = macros_file.read_text(encoding="utf-8")
-    for line in text.splitlines():
-        m = re.match(r"^\s*\\def(\\[A-Za-z]+)(?:#1)?\{(.+)\}\s*$", line)
-        if m:
-            macros[m.group(1)] = m.group(2)
-    return macros
-
-
-def _bool_setting_str(val: bool | str) -> str:
-    if isinstance(val, bool):
-        return "1" if val else "0"
-    return "1" if str(val).strip().lower() in {"1", "true", "yes", "on"} else "0"
+    quota_client: QuotaClient
+    evolver_internal_url: str = ""
+    evolver_public_url: str = ""
+    status_fetcher: Callable[[], dict[str, Any]] | None = None
 
 
 def create_context(
@@ -205,64 +150,45 @@ def create_context(
     vault_dir: Path | str | None = None,
     data_dir: Path | str | None = None,
     work_dir: Path | str | None = None,
-    home_dir: Path | str | None = None,
-    golden_root: Path | str | None = None,
-    hub_repo_dir: Path | str | None = None,
-    forgejo_remote: str | None = None,
-    ssh_key_path: Path | str | None = None,
-    known_hosts_path: Path | str | None = None,
-    providers_override: dict[str, Any] | None = None,
-    usage_fetcher: Callable[[], dict[str, Any]] | None = None,
+    quota_url: str | None = None,
+    evolver_internal_url: str | None = None,
+    evolver_public_url: str | None = None,
+    status_fetcher: Callable[[], dict[str, Any]] | None = None,
 ) -> StudyHubContext:
     v_dir = Path(vault_dir or os.environ.get("STUDY_VAULT_DIR", "/vault"))
     d_dir = Path(data_dir or os.environ.get("STUDY_HUB_DATA_DIR", "/data"))
     w_dir = Path(work_dir or os.environ.get("STUDY_HUB_WORK_DIR", "/work"))
-    h_dir = Path(home_dir or os.environ.get("STUDY_HUB_HOME_DIR") or str(d_dir / "home"))
-    g_root = Path(golden_root or os.environ.get("STUDY_HUB_GOLDEN_ROOT") or Path(__file__).resolve().parents[1])
-
     d_dir.mkdir(parents=True, exist_ok=True)
     w_dir.mkdir(parents=True, exist_ok=True)
-    h_dir.mkdir(parents=True, exist_ok=True)
-    ensure_agy_nosync_links(h_dir, w_dir)
-
-    default_provider = os.environ.get("DEFAULT_PROVIDER", "agy")
-    drain_window = os.environ.get("AGY_DRAIN_WINDOW", "22:00-08:00")
 
     db = StudyDatabase(
         d_dir / "study_hub.db",
-        default_provider=default_provider,
-        default_drain_window=drain_window,
+        default_provider=os.environ.get("DEFAULT_PROVIDER", "agy"),
+        default_drain_window=os.environ.get("AGY_DRAIN_WINDOW", "22:00-08:00"),
     )
     vault = VaultManager(v_dir, w_dir, db)
-    sandbox = SandboxManager(
-        db=db,
-        vault=vault,
-        data_dir=d_dir,
-        work_dir=w_dir,
-        golden_root=g_root,
-        hub_repo_dir=hub_repo_dir,
-        forgejo_remote=forgejo_remote,
-        ssh_key_path=ssh_key_path,
-        known_hosts_path=known_hosts_path,
-    )
-    worker = StudyWorker(
-        db=db,
-        vault=vault,
-        sandbox=sandbox,
-        gemini_api_key=os.environ.get("GEMINI_API_KEY", ""),
-        anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
-        providers_override=providers_override,
-        usage_fetcher=usage_fetcher,
-    )
+    q_client = QuotaClient(base_url=quota_url, consumer="study-web")
+    ev_int = (
+        evolver_internal_url
+        if evolver_internal_url is not None
+        else os.environ.get("EVOLVER_INTERNAL_URL", "http://evolver-web:3050")
+    ).strip().rstrip("/")
+    ev_pub = (
+        evolver_public_url
+        if evolver_public_url is not None
+        else os.environ.get("EVOLVER_PUBLIC_URL", "")
+    ).strip().rstrip("/")
+
     return StudyHubContext(
         vault_dir=v_dir,
         data_dir=d_dir,
         work_dir=w_dir,
-        home_dir=h_dir,
         db=db,
         vault=vault,
-        sandbox=sandbox,
-        worker=worker,
+        quota_client=q_client,
+        evolver_internal_url=ev_int,
+        evolver_public_url=ev_pub,
+        status_fetcher=status_fetcher,
     )
 
 
@@ -272,29 +198,75 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
 
     hub = ctx or create_context()
     templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
-
-    @asynccontextmanager
-    async def lifespan(_app: Any):
-        await asyncio.to_thread(hub.sandbox.finalize_pending_hub_merges)
-        task = asyncio.create_task(hub.worker.run_forever(poll_seconds=10.0))
-        try:
-            yield
-        finally:
-            hub.worker.stop()
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-    app = FastAPI(title="Study Hub", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="Study Hub Web", version="2.0.0")
     app.state.hub = hub
+
+    def _get_quota_bundle() -> dict[str, Any]:
+        settings = hub.db.get_all_settings()
+        if hub.status_fetcher is not None:
+            return hub.status_fetcher()
+        if hub.quota_client.enabled:
+            try:
+                bundle = hub.quota_client.get_status()
+                merged = {**settings, **(bundle.get("settings") or {})}
+                bundle["settings"] = merged
+                return bundle
+            except Exception:
+                pass
+        return offline_fallback_status(settings)
+
+    def _get_evolver_summary() -> dict[str, Any]:
+        if not hub.evolver_internal_url:
+            return {"pending": 0, "reworking": 0, "reachable": False}
+        try:
+            with httpx.Client(timeout=1.2) as client:
+                resp = client.get(f"{hub.evolver_internal_url}/api/proposals/summary")
+                if resp.status_code == 200:
+                    data = resp.json()
+                    data["reachable"] = True
+                    return data
+        except Exception:
+            pass
+        return {"pending": 0, "reworking": 0, "reachable": False}
+
+    def _create_note_audit_job(schedule_mode: str) -> dict[str, Any] | None:
+        settings = hub.db.get_all_settings()
+        avail_subjects = discover_vault_subjects(hub.vault_dir)
+        active_subjects = resolve_active_subjects(settings.get("active_subjects", "*"), avail_subjects)
+        target = hub.vault.select_untouched_note_target(active_subjects, allow_stale_recheck=True)
+        if not target:
+            return None
+        rel_file = target["file_path"]
+        sec = target["section_heading"]
+        target_spec = f"{rel_file}#{sec}" if sec else rel_file
+        sec_label = f" (sekce: {sec})" if sec else ""
+        prompt = (
+            f"Proved hloubkovou kontrolu poznamky `{rel_file}`{sec_label} pro aktualni predmet `{target['subject']}`.\n"
+            "- Zkontroluj matematickou a fyzikalni spravnost vzorcu, jednotek a predpokladu.\n"
+            "- Pokud obsahuje netrivialni vypocet bez skriptu, vytvor a spust overovaci Python skript v `99_Prilohy/"
+            f"{target['subject']}_Calc/` a propoj ho.\n"
+            "- Zkontroluj wikilinky na `02_Koncepty/` a `03_MOC/` a kvalitu Anki karticek (vcetne pravidel pro Tahak.md).\n"
+            "- Pokud je poznamka/sekce uz zcela vecne spravna a cista, NEPROVADEJ kosmeticke zmeny a ponech soubor beze zmeny."
+        )
+        return hub.db.create_job(
+            job_type="auto_note_audit",
+            subject=target["subject"],
+            title=f"Kontrola poznamky: {Path(rel_file).stem}{sec_label}",
+            prompt=prompt,
+            provider="agy",
+            schedule_mode=schedule_mode,
+            target_path=target_spec,
+        )
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request):
-        agy_info = check_agy_status(home_dir=hub.home_dir)
-        settings = hub.db.get_all_settings()
-        quota_decision = evaluate_agy_schedule(agy_info.get("usage", {}), settings)
+        bundle = _get_quota_bundle()
+        agy_info = bundle.get("agy") or {}
+        settings = bundle.get("settings") or hub.db.get_all_settings()
+        quota_sched = bundle.get("schedule") or {}
+        active_lease = bundle.get("active_lease")
+        evolver_summary = _get_evolver_summary()
+
         try:
             anki_subjects = summarize_anki_subjects(hub.vault_dir) if hub.vault_dir.is_dir() else {}
         except Exception:
@@ -305,17 +277,13 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
 
         vault_subjects = discover_vault_subjects(hub.vault_dir) if hub.vault_dir.is_dir() else {}
         active_subjects = resolve_active_subjects(settings.get("active_subjects", "*"), vault_subjects)
-        audit_progress = hub.vault.summarize_note_audit_progress(active_subjects) if hub.vault_dir.is_dir() else {
-            "total_targets": 0,
-            "audited_targets": 0,
-            "untouched_targets": 0,
-            "per_subject": {},
-        }
-
+        audit_progress = (
+            hub.vault.summarize_note_audit_progress(active_subjects)
+            if hub.vault_dir.is_dir()
+            else {"total_targets": 0, "audited_targets": 0, "untouched_targets": 0, "per_subject": {}}
+        )
         diffs = hub.db.list_diffs(status=None, limit=50)
-        proposals = hub.db.list_proposals(status=None, limit=40)
-        pending_proposals_count = sum(1 for p in proposals if p["status"] in {"pending", "reworking"})
-        _boot_root, active_prop_id, boot_mode = resolve_boot_target(hub.sandbox.golden_root, hub.data_dir)
+        evolver_url = hub.evolver_public_url or f"http://{request.url.hostname or '127.0.0.1'}:3050"
 
         return templates.TemplateResponse(
             request,
@@ -323,15 +291,17 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             {
                 "agy": agy_info,
                 "settings": settings,
-                "quota": quota_decision.to_dict(),
-                "in_drain_window": quota_decision.can_drain,
+                "quota": quota_sched,
+                "active_lease": active_lease,
+                "in_drain_window": bool(quota_sched.get("can_drain")),
                 "jobs": hub.db.list_jobs(limit=50),
                 "diffs": diffs,
                 "approvable_count": sum(1 for d in diffs if d["status"] in {"pending", "reworking"}),
                 "pending_count": len(hub.db.list_diffs(status="pending")),
-                "proposals": proposals,
-                "pending_proposals_count": pending_proposals_count,
-                "active_overlay_proposal": active_prop_id if boot_mode == "overlay" else None,
+                "evolver_pending_count": int(evolver_summary.get("pending", 0))
+                + int(evolver_summary.get("reworking", 0)),
+                "evolver_reachable": bool(evolver_summary.get("reachable")),
+                "evolver_url": evolver_url,
                 "vault_subjects": vault_subjects,
                 "active_subjects": active_subjects,
                 "active_subjects_lower": {s.lower() for s in active_subjects},
@@ -347,40 +317,40 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
 
     @app.get("/api/health")
     async def health():
-        settings = hub.db.get_all_settings()
-        agy_info = check_agy_status(home_dir=hub.home_dir)
-        quota_decision = evaluate_agy_schedule(agy_info.get("usage", {}), settings)
+        bundle = _get_quota_bundle()
+        settings = bundle.get("settings") or hub.db.get_all_settings()
+        agy_info = bundle.get("agy") or {}
+        quota_sched = bundle.get("schedule") or {}
         vault_ok = hub.vault_dir.is_dir()
-        _boot_root, active_prop_id, boot_mode = resolve_boot_target(hub.sandbox.golden_root, hub.data_dir)
         return {
             "status": "ok",
+            "service": "study-web",
             "vault_exists": vault_ok,
             "vault_notes": hub.vault.count_notes() if vault_ok else 0,
             "pending_diffs": len(hub.db.list_diffs(status="pending")),
-            "pending_proposals": len(hub.db.list_proposals(status="pending")),
-            "active_overlay_proposal": active_prop_id if boot_mode == "overlay" else None,
             "queued_jobs": len(hub.db.list_queued_jobs()),
-            "agy_installed": agy_info["installed"],
-            "agy_has_auth_state": agy_info["has_auth_state"],
-            "agy_usage": agy_info.get("usage", {}),
+            "agy_installed": bool(agy_info.get("installed")),
+            "agy_has_auth_state": bool(agy_info.get("has_auth_state")),
+            "agy_usage": bundle.get("usage") or agy_info.get("usage", {}),
             "agy_model": settings.get("agy_model", "auto"),
             "agy_active_window": settings.get("agy_active_window", "08:00-22:00"),
             "agy_drain_window": settings.get("agy_drain_window", "22:00-08:00"),
-            "in_drain_window": is_within_drain_window(settings.get("agy_drain_window", "22:00-08:00")),
-            "can_drain_now": quota_decision.can_drain,
-            "quota_schedule": quota_decision.to_dict(),
+            "in_drain_window": is_within_time_window(settings.get("agy_drain_window", "22:00-08:00")),
+            "can_drain_now": bool(quota_sched.get("can_drain")),
+            "quota_schedule": quota_sched,
+            "active_lease": bundle.get("active_lease"),
         }
 
     @app.get("/api/quota/status")
     async def quota_status():
-        settings = hub.db.get_all_settings()
-        agy_info = check_agy_status(home_dir=hub.home_dir)
-        decision = evaluate_agy_schedule(agy_info.get("usage", {}), settings)
+        bundle = _get_quota_bundle()
+        settings = bundle.get("settings") or hub.db.get_all_settings()
         vault_subjects = discover_vault_subjects(hub.vault_dir) if hub.vault_dir.is_dir() else {}
         active_subjects = resolve_active_subjects(settings.get("active_subjects", "*"), vault_subjects)
         progress = hub.vault.summarize_note_audit_progress(active_subjects) if hub.vault_dir.is_dir() else {}
         return {
-            "schedule": decision.to_dict(),
+            "schedule": bundle.get("schedule") or {},
+            "active_lease": bundle.get("active_lease"),
             "settings": settings,
             "vault_subjects": vault_subjects,
             "active_subjects": active_subjects,
@@ -450,7 +420,6 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             attachment_paths=attachment_paths,
             target_path=target_path.strip(),
         )
-        hub.worker.wake()
         return JSONResponse(job, status_code=201)
 
     @app.get("/api/jobs")
@@ -469,14 +438,17 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         job = hub.db.retry_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
-        hub.worker.wake()
         return job
 
     @app.post("/api/queue/trigger-drain")
     async def trigger_drain():
         promoted = hub.db.promote_drain_jobs()
         hub.db.set_setting("drain_trigger_requested", "1")
-        hub.worker.wake()
+        if hub.quota_client.enabled:
+            try:
+                hub.quota_client.update_settings({"drain_trigger_requested": True})
+            except Exception:
+                pass
         return {"promoted": promoted, "status": "triggered"}
 
     @app.post("/api/review/trigger")
@@ -484,23 +456,9 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         mode = (body.schedule_mode if body else "immediate").strip() or "immediate"
         if mode not in {"immediate", "drain"}:
             raise HTTPException(status_code=400, detail="schedule_mode must be 'immediate' or 'drain'")
-        job = hub.worker.create_note_audit_job(schedule_mode=mode, allow_stale_recheck=True)
+        job = _create_note_audit_job(schedule_mode=mode)
         if job is None:
-            raise HTTPException(
-                status_code=400,
-                detail="No eligible notes found for currently active subjects.",
-            )
-        hub.worker.wake()
-        return JSONResponse(job, status_code=201)
-
-    @app.post("/api/sandbox/trigger")
-    async def trigger_sandbox(body: SandboxTriggerBody | None = None):
-        mode = (body.schedule_mode if body else "drain").strip() or "drain"
-        if mode not in {"immediate", "drain"}:
-            raise HTTPException(status_code=400, detail="schedule_mode must be 'immediate' or 'drain'")
-        hint = (body.hint if body else "").strip()
-        job = hub.worker.create_sandbox_improvement_job(schedule_mode=mode, hint=hint)
-        hub.worker.wake()
+            raise HTTPException(status_code=400, detail="No eligible notes found for currently active subjects.")
         return JSONResponse(job, status_code=201)
 
     # ------------------------------------------------------------------
@@ -538,9 +496,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     @app.post("/api/diffs/{diff_id}/rework")
     async def rework_diff(diff_id: int, body: ReworkBody):
         try:
-            res = hub.vault.rework_diff(diff_id, body.feedback, provider=body.provider)
-            hub.worker.wake()
-            return res
+            return hub.vault.rework_diff(diff_id, body.feedback, provider=body.provider)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -561,100 +517,6 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             return hub.vault.reject_diff(diff_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    # ------------------------------------------------------------------
-    # Sandboxed System Proposal Endpoints (1-Click Approve / Rework / Edit / Reject / Revert)
-    # ------------------------------------------------------------------
-    @app.get("/api/proposals")
-    async def list_proposals(status: str | None = None, limit: int = 50):
-        return {"proposals": hub.db.list_proposals(status=status, limit=limit)}
-
-    @app.get("/api/proposals/{proposal_id}")
-    async def get_proposal(proposal_id: int):
-        prop = hub.db.get_proposal(proposal_id)
-        if not prop:
-            raise HTTPException(status_code=404, detail="Proposal not found")
-        return prop
-
-    @app.post("/api/proposals/{proposal_id}/approve")
-    async def approve_proposal(proposal_id: int):
-        try:
-            return hub.sandbox.approve_proposal(proposal_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/proposals/{proposal_id}/rework")
-    async def rework_proposal(proposal_id: int, body: ProposalReworkBody):
-        try:
-            res = hub.sandbox.rework_proposal(proposal_id, body.feedback, provider=body.provider)
-            hub.worker.wake()
-            return res
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/proposals/{proposal_id}/manual-edit")
-    async def manual_edit_proposal(proposal_id: int, body: ProposalManualEditBody):
-        try:
-            files_payload = [
-                {"repo": f.repo, "path": f.path, "proposed_content": f.proposed_content}
-                for f in body.files
-            ]
-            return hub.sandbox.manual_edit_proposal(
-                proposal_id,
-                files_payload,
-                approve_immediately=body.approve_immediately,
-            )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/proposals/{proposal_id}/reject")
-    async def reject_proposal(proposal_id: int, body: ProposalRejectBody | None = None):
-        try:
-            fb = body.feedback if body else ""
-            return hub.sandbox.reject_proposal(proposal_id, feedback=fb)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.post("/api/proposals/{proposal_id}/revert")
-    async def revert_proposal(proposal_id: int):
-        try:
-            return hub.sandbox.revert_proposal(proposal_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/proposals/{proposal_id}/push")
-    async def push_proposal(proposal_id: int):
-        try:
-            return hub.sandbox.retry_proposal_push(proposal_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.get("/api/proposals/{proposal_id}/patch")
-    async def download_proposal_patch(proposal_id: int):
-        prop = hub.db.get_proposal(proposal_id)
-        if not prop:
-            raise HTTPException(status_code=404, detail="Proposal not found")
-        patch_p = str(prop.get("patch_path") or "").strip()
-        if patch_p and Path(patch_p).is_file():
-            return FileResponse(
-                path=patch_p,
-                filename=f"study-hub-proposal-{proposal_id}.patch",
-                media_type="text/x-diff",
-            )
-        return PlainTextResponse(
-            prop.get("unified_diff", ""),
-            headers={"Content-Disposition": f'attachment; filename="proposal-{proposal_id}.patch"'},
-        )
 
     @app.post("/api/distill")
     async def distill(body: DistillBody):
@@ -706,12 +568,12 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
 
     @app.get("/api/settings")
     async def get_settings():
-        settings = hub.db.get_all_settings()
-        agy_info = check_agy_status(home_dir=hub.home_dir)
+        bundle = _get_quota_bundle()
         return {
-            "settings": settings,
-            "agy": agy_info,
-            "schedule": evaluate_agy_schedule(agy_info.get("usage", {}), settings).to_dict(),
+            "settings": bundle.get("settings") or hub.db.get_all_settings(),
+            "agy": bundle.get("agy") or {},
+            "schedule": bundle.get("schedule") or {},
+            "active_lease": bundle.get("active_lease"),
         }
 
     @app.post("/api/settings")
@@ -742,9 +604,6 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             "agy_weekly_extra_buffer_days",
             "agy_weekly_burn_per_5h_pct",
             "agy_pre_reset_weekly_minutes",
-            "sandbox_window",
-            "sandbox_cooldown_hours",
-            "sandbox_max_pending",
             "default_provider",
             "agy_model",
             "gemini_model",
@@ -754,7 +613,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             if val is not None:
                 updates[field_name] = str(val).strip()
 
-        for bool_field in ("agy_conserve_claude", "auto_idle_enabled", "sandbox_enabled"):
+        for bool_field in ("agy_conserve_claude", "auto_idle_enabled"):
             val = getattr(body, bool_field)
             if val is not None:
                 updates[bool_field] = _bool_setting_str(val)
@@ -767,10 +626,15 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
                 updates["active_subjects"] = body.active_subjects.strip() or "none"
 
         hub.db.set_settings_bulk(updates)
-        hub.worker.wake()
+        quota_updates = {k: v for k, v in updates.items() if k in QUOTA_SETTING_FIELDS}
+        if quota_updates and hub.quota_client.enabled:
+            try:
+                hub.quota_client.update_settings(quota_updates)
+            except Exception:
+                pass
         return {"settings": hub.db.get_all_settings()}
 
     return app
 
 
-app = create_app() if FastAPI is not None else None
+app = create_app() if (FastAPI is not None and os.environ.get("STUDY_HUB_SKIP_AUTOCREATE") != "1") else None
