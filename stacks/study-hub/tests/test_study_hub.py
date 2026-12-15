@@ -24,7 +24,7 @@ def _resolve_validator_src() -> Path:
     ]
     resolved_parents = Path(__file__).resolve().parents
     if len(resolved_parents) > 4:
-        candidates.append(resolved_parents[4] / "zaloha" / "Škola" / "scripts" / "validate_notes.py")
+        candidates.append(resolved_parents[4] / "zaloha" / "\u0160kola" / "scripts" / "validate_notes.py")
     for c in candidates:
         if c.is_file():
             return c
@@ -996,6 +996,51 @@ class StudyHubTests(unittest.TestCase):
         avail = discover_vault_subjects(self.vault_dir)
         self.assertEqual(resolve_active_subjects("pova", avail), ["POVa"])
         self.assertEqual(resolve_active_subjects("none", avail), [])
+
+    def test_idle_spawn_skips_when_lease_held_or_quota_anchor_set_to_sandbox(self) -> None:
+        state: dict[str, object] = {
+            "active_lease": {"consumer": "evolver-worker", "tier": 3},
+            "settings": {"agy_5h_anchor_idle_action": "review"},
+            "is_anchor": False,
+        }
+
+        def mock_status() -> dict:
+            return {
+                "usage": {"gemini_weekly_pct": 85, "gemini_5h_pct": 90},
+                "settings": dict(state["settings"]),  # type: ignore[arg-type]
+                "active_lease": state["active_lease"],
+                "schedule": {
+                    "can_drain": True,
+                    "recommended_drain_pool": "gemini",
+                    "reason": "morning_5h_anchor" if state["is_anchor"] else "off_hours_drain",
+                    "is_anchor_trigger": bool(state["is_anchor"]),
+                    "pools": {"gemini": {"has_telemetry": True}},
+                },
+            }
+
+        ctx = create_context(
+            vault_dir=self.vault_dir,
+            data_dir=self.data_dir,
+            work_dir=self.work_dir,
+            quota_url="",
+            evolver_internal_url="",
+        )
+        worker = _make_worker(
+            ctx,
+            providers_override={"agy": _MockProvider(lambda _c: ProviderResult(summary="ok", auditor_notes="ok"))},
+            status_fetcher=mock_status,
+        )
+
+        # 1. Held active_lease suppresses idle job insertion completely.
+        self.assertEqual(worker.process_once(now=datetime(2026, 12, 14, 1, 0)), 0)
+        self.assertEqual(ctx.db.list_jobs(), [])
+
+        # 2. Anchor trigger with agy-quota settings.agy_5h_anchor_idle_action == 'sandbox' yields to evolver-worker.
+        state["active_lease"] = None
+        state["is_anchor"] = True
+        state["settings"] = {"agy_5h_anchor_idle_action": "sandbox"}
+        self.assertEqual(worker.process_once(now=datetime(2026, 12, 14, 4, 0)), 0)
+        self.assertEqual(ctx.db.list_jobs(), [])
 
     def test_cross_process_git_file_lock_is_reentrant_and_creates_lockfile(self) -> None:
         ctx = create_context(

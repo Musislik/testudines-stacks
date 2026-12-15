@@ -28,6 +28,7 @@ from app.providers import (
     ProviderContext,
     QuotaOrAuthError,
     build_vault_catalog,
+    sanitize_cli_text as sanitize_extracted_text,
 )
 from app.quota_client import (
     LeaseKeeper,
@@ -36,21 +37,10 @@ from app.quota_client import (
     is_within_time_window,
     offline_fallback_status,
 )
-from app.vault import (
-    VaultManager,
-    discover_vault_subjects,
-    load_subject_cheat_sheet,
-    resolve_active_subjects,
-)
+from app.vault import VaultManager, load_subject_cheat_sheet
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{10}_")
-
-
-def sanitize_extracted_text(text: str) -> str:
-    """Strip NUL bytes and non-whitespace ASCII control chars (e.g. TeX cmex glyphs)."""
-    return _CONTROL_CHARS_RE.sub("", text or "")
 
 
 def is_within_drain_window(window_str: str, now: datetime | None = None) -> bool:
@@ -367,44 +357,21 @@ class StudyWorker:
         schedule_mode: str = "drain",
         allow_stale_recheck: bool = False,
     ) -> dict[str, Any] | None:
-        settings = self.db.get_all_settings()
-        avail_subjects = discover_vault_subjects(self.vault.vault_dir)
-        active_subjects = resolve_active_subjects(settings.get("active_subjects", "*"), avail_subjects)
-        target = self.vault.select_untouched_note_target(
-            active_subjects,
+        return self.vault.create_note_audit_job(
+            schedule_mode=schedule_mode,
             allow_stale_recheck=allow_stale_recheck,
         )
-        if not target:
-            return None
 
-        rel_file = target["file_path"]
-        sec = target["section_heading"]
-        target_spec = f"{rel_file}#{sec}" if sec else rel_file
-        sec_label = f" (sekce: {sec})" if sec else ""
-        prompt = (
-            f"Proved hloubkovou kontrolu poznamky `{rel_file}`{sec_label} pro aktualni predmet `{target['subject']}`.\n"
-            "- Zkontroluj matematickou a fyzikalni spravnost vzorcu, jednotek a predpokladu.\n"
-            "- Pokud obsahuje netrivialni vypocet bez skriptu, vytvor a spust overovaci Python skript v `99_Prilohy/"
-            f"{target['subject']}_Calc/` a propoj ho.\n"
-            "- Zkontroluj wikilinky na `02_Koncepty/` a `03_MOC/` a kvalitu Anki karticek (vcetne pravidel pro Tahak.md).\n"
-            "- Pokud je poznamka/sekce uz zcela vecne spravna a cista, NEPROVADEJ kosmeticke zmeny a ponech soubor beze zmeny."
-        )
-        return self.db.create_job(
-            job_type="auto_note_audit",
-            subject=target["subject"],
-            title=f"Kontrola poznamky: {Path(rel_file).stem}{sec_label}",
-            prompt=prompt,
-            provider="agy",
-            schedule_mode=schedule_mode,
-            target_path=target_spec,
-        )
-
-    def spawn_autonomous_idle_job(self, schedule: dict[str, Any]) -> dict[str, Any] | None:
-        """Spawn at most ONE autonomous study task (`00_Inbox/` triage or note audit) when queue is empty."""
+    def _plan_autonomous_idle_job(
+        self,
+        schedule: dict[str, Any],
+        quota_settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Select at most ONE autonomous study task (`00_Inbox/` triage or note audit) without DB writes."""
         if not schedule.get("can_drain"):
             return None
-        settings = self.db.get_all_settings()
-        if settings.get("auto_idle_enabled", "1") != "1":
+        settings = {**self.db.get_all_settings(), **(quota_settings or {})}
+        if str(settings.get("auto_idle_enabled", "1")) != "1":
             return None
         pools = schedule.get("pools") or {}
         if not any(bool(p.get("has_telemetry")) for p in pools.values() if isinstance(p, dict)):
@@ -417,33 +384,40 @@ class StudyWorker:
         if inbox_item is not None:
             rel = inbox_item["rel_path"]
             abs_p = inbox_item["abs_path"]
-            subj = inbox_item["subject"]
-            return self.db.create_job(
-                job_type="auto_inbox",
-                subject=subj,
-                title=f"Inbox trideni: {abs_p.name}",
-                prompt=(
+            return {
+                "job_type": "auto_inbox",
+                "subject": inbox_item["subject"],
+                "title": f"Inbox trideni: {abs_p.name}",
+                "prompt": (
                     f"Zpracuj polozku `{rel}` ze slozky `00_Inbox/` do strukturovanych poznamek vaultu "
                     "(`01_Zdroje/`, `02_Koncepty/`, `05_Priklady/`), propoj ji z prislusneho `03_MOC/` a pokud "
                     "jde o `.md` soubor v `00_Inbox/`, po zacleneni jej ve worktree odstran (pujde ke schvaleni do Diff Review)."
                 ),
-                provider="agy",
-                schedule_mode="drain",
-                attachment_paths=[str(abs_p)],
-                target_path=rel,
-            )
+                "provider": "agy",
+                "schedule_mode": "drain",
+                "attachment_paths": [str(abs_p)],
+                "target_path": rel,
+            }
 
         # Anchor trigger check: if user configured anchor action == 'sandbox' or 'none', let evolver-worker take it.
         if schedule.get("is_anchor_trigger"):
-            anchor_act = settings.get("agy_5h_anchor_idle_action", "review").strip().lower()
+            anchor_act = str(settings.get("agy_5h_anchor_idle_action", "review")).strip().lower()
             if anchor_act in {"none", "sandbox"}:
                 return None
 
         # Priority 2: Random untouched note/section audit across active subjects.
-        return self.create_note_audit_job(
+        return self.vault.plan_note_audit_job(
             schedule_mode="drain",
             allow_stale_recheck=(schedule.get("reason") == "weekly_pre_reset_sprint"),
         )
+
+    def spawn_autonomous_idle_job(
+        self,
+        schedule: dict[str, Any],
+        quota_settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        plan = self._plan_autonomous_idle_job(schedule, quota_settings=quota_settings)
+        return self.db.create_job(**plan) if plan else None
 
     def _run_with_optional_lease(
         self,
@@ -489,8 +463,7 @@ class StudyWorker:
         lease_blocked_drain = False
         for job in self.db.list_queued_jobs():
             if job["schedule_mode"] != "drain":
-                ran = self._run_with_optional_lease(job, tier=0, require_drain=False, fallback_pool="gemini")
-                if ran:
+                if self._run_with_optional_lease(job, tier=0, require_drain=False, fallback_pool="gemini"):
                     processed += 1
             else:
                 if processed > 0:
@@ -498,25 +471,45 @@ class StudyWorker:
                     schedule = status.get("schedule") or {}
                 if schedule.get("can_drain"):
                     pref_pool = str(schedule.get("recommended_drain_pool") or "gemini")
-                    ran = self._run_with_optional_lease(job, tier=1, require_drain=True, fallback_pool=pref_pool)
-                    if ran:
+                    if self._run_with_optional_lease(job, tier=1, require_drain=True, fallback_pool=pref_pool):
                         processed += 1
                     else:
                         lease_blocked_drain = True
 
-        if processed == 0:
-            status = self.get_quota_status(now=local_now)
-            schedule = status.get("schedule") or {}
-            idle_job = self.spawn_autonomous_idle_job(schedule)
-            if idle_job is not None:
+        if processed == 0 and not lease_blocked_drain and not status.get("active_lease"):
+            plan = self._plan_autonomous_idle_job(schedule, quota_settings=status.get("settings"))
+            if plan is not None:
                 pref_pool = str(schedule.get("recommended_drain_pool") or "gemini")
-                ran = self._run_with_optional_lease(idle_job, tier=2, require_drain=True, fallback_pool=pref_pool)
-                if ran:
-                    processed += 1
+                if self.quota_client.enabled:
+                    try:
+                        acq = self.quota_client.acquire_lease(
+                            tier=2,
+                            job_ref="study-auto-idle",
+                            ttl_sec=1200,
+                            require_drain=True,
+                        )
+                    except Exception as exc:
+                        print(f"[study-worker] agy-quota lease error: {exc}", flush=True)
+                        acq = {"granted": False}
+                    if acq.get("granted"):
+                        lease_id = (acq.get("lease") or {}).get("lease_id")
+                        pool = str(acq.get("recommended_pool") or pref_pool)
+                        with LeaseKeeper(self.quota_client, lease_id, ttl_sec=1200):
+                            idle_job = self.db.create_job(**plan)
+                            self.run_job(idle_job["id"], preferred_pool=pool)
+                        processed += 1
+                    else:
+                        lease_blocked_drain = True
                 else:
-                    lease_blocked_drain = True
+                    idle_job = self.db.create_job(**plan)
+                    self.run_job(idle_job["id"], preferred_pool=pref_pool)
+                    processed += 1
 
-        if self.db.get_setting("drain_trigger_requested", "0") == "1" and not lease_blocked_drain:
+        trigger_active = (
+            self.db.get_setting("drain_trigger_requested", "0") == "1"
+            or str((status.get("settings") or {}).get("drain_trigger_requested", "0")) == "1"
+        )
+        if trigger_active and not lease_blocked_drain:
             self.db.set_setting("drain_trigger_requested", "0")
             if self.quota_client.enabled:
                 try:

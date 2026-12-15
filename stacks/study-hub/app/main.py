@@ -229,35 +229,6 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             pass
         return {"pending": 0, "reworking": 0, "reachable": False}
 
-    def _create_note_audit_job(schedule_mode: str) -> dict[str, Any] | None:
-        settings = hub.db.get_all_settings()
-        avail_subjects = discover_vault_subjects(hub.vault_dir)
-        active_subjects = resolve_active_subjects(settings.get("active_subjects", "*"), avail_subjects)
-        target = hub.vault.select_untouched_note_target(active_subjects, allow_stale_recheck=True)
-        if not target:
-            return None
-        rel_file = target["file_path"]
-        sec = target["section_heading"]
-        target_spec = f"{rel_file}#{sec}" if sec else rel_file
-        sec_label = f" (sekce: {sec})" if sec else ""
-        prompt = (
-            f"Proved hloubkovou kontrolu poznamky `{rel_file}`{sec_label} pro aktualni predmet `{target['subject']}`.\n"
-            "- Zkontroluj matematickou a fyzikalni spravnost vzorcu, jednotek a predpokladu.\n"
-            "- Pokud obsahuje netrivialni vypocet bez skriptu, vytvor a spust overovaci Python skript v `99_Prilohy/"
-            f"{target['subject']}_Calc/` a propoj ho.\n"
-            "- Zkontroluj wikilinky na `02_Koncepty/` a `03_MOC/` a kvalitu Anki karticek (vcetne pravidel pro Tahak.md).\n"
-            "- Pokud je poznamka/sekce uz zcela vecne spravna a cista, NEPROVADEJ kosmeticke zmeny a ponech soubor beze zmeny."
-        )
-        return hub.db.create_job(
-            job_type="auto_note_audit",
-            subject=target["subject"],
-            title=f"Kontrola poznamky: {Path(rel_file).stem}{sec_label}",
-            prompt=prompt,
-            provider="agy",
-            schedule_mode=schedule_mode,
-            target_path=target_spec,
-        )
-
     @app.get("/", response_class=HTMLResponse)
     def dashboard(request: Request):
         bundle = _get_quota_bundle()
@@ -358,7 +329,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         }
 
     @app.get("/api/subjects")
-    async def list_subjects():
+    def list_subjects():
         settings = hub.db.get_all_settings()
         vault_subjects = discover_vault_subjects(hub.vault_dir) if hub.vault_dir.is_dir() else {}
         active_subjects = resolve_active_subjects(settings.get("active_subjects", "*"), vault_subjects)
@@ -423,18 +394,18 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         return JSONResponse(job, status_code=201)
 
     @app.get("/api/jobs")
-    async def list_jobs(limit: int = 50):
+    def list_jobs(limit: int = 50):
         return {"jobs": hub.db.list_jobs(limit=limit)}
 
     @app.get("/api/jobs/{job_id}")
-    async def get_job(job_id: int):
+    def get_job(job_id: int):
         job = hub.db.get_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
         return job
 
     @app.post("/api/jobs/{job_id}/retry")
-    async def retry_job(job_id: int):
+    def retry_job(job_id: int):
         job = hub.db.retry_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
@@ -452,11 +423,11 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         return {"promoted": promoted, "status": "triggered"}
 
     @app.post("/api/review/trigger")
-    async def trigger_note_review(body: NoteAuditTriggerBody | None = None):
+    def trigger_note_review(body: NoteAuditTriggerBody | None = None):
         mode = (body.schedule_mode if body else "immediate").strip() or "immediate"
         if mode not in {"immediate", "drain"}:
             raise HTTPException(status_code=400, detail="schedule_mode must be 'immediate' or 'drain'")
-        job = _create_note_audit_job(schedule_mode=mode)
+        job = hub.vault.create_note_audit_job(schedule_mode=mode, allow_stale_recheck=True)
         if job is None:
             raise HTTPException(status_code=400, detail="No eligible notes found for currently active subjects.")
         return JSONResponse(job, status_code=201)
@@ -465,11 +436,11 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     # Note Diff Review Endpoints
     # ------------------------------------------------------------------
     @app.get("/api/diffs")
-    async def list_diffs(status: str | None = None, limit: int = 50):
+    def list_diffs(status: str | None = None, limit: int = 50):
         return {"diffs": hub.db.list_diffs(status=status, limit=limit)}
 
     @app.post("/api/diffs/approve-batch")
-    async def approve_diffs_batch(body: BatchApproveBody):
+    def approve_diffs_batch(body: BatchApproveBody):
         try:
             return hub.vault.approve_diffs_batch(body.diff_ids)
         except KeyError as exc:
@@ -478,14 +449,14 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/diffs/{diff_id}")
-    async def get_diff(diff_id: int):
+    def get_diff(diff_id: int):
         diff = hub.db.get_diff(diff_id)
         if not diff:
             raise HTTPException(status_code=404, detail="Diff not found")
         return diff
 
     @app.post("/api/diffs/{diff_id}/approve")
-    async def approve_diff(diff_id: int):
+    def approve_diff(diff_id: int):
         try:
             return hub.vault.approve_diff(diff_id)
         except KeyError as exc:
@@ -494,7 +465,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/diffs/{diff_id}/rework")
-    async def rework_diff(diff_id: int, body: ReworkBody):
+    def rework_diff(diff_id: int, body: ReworkBody):
         try:
             return hub.vault.rework_diff(diff_id, body.feedback, provider=body.provider)
         except KeyError as exc:
@@ -503,7 +474,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/diffs/{diff_id}/manual-edit")
-    async def manual_edit_diff(diff_id: int, body: ManualEditBody):
+    def manual_edit_diff(diff_id: int, body: ManualEditBody):
         try:
             return hub.vault.manual_edit_diff(diff_id, body.content)
         except KeyError as exc:
@@ -512,14 +483,14 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/diffs/{diff_id}/reject")
-    async def reject_diff(diff_id: int):
+    def reject_diff(diff_id: int):
         try:
             return hub.vault.reject_diff(diff_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/distill")
-    async def distill(body: DistillBody):
+    def distill(body: DistillBody):
         try:
             return hub.vault.apply_distill_submission(
                 subject=body.subject,
@@ -534,7 +505,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/anki/subjects")
-    async def anki_subjects():
+    def anki_subjects():
         try:
             cheat_sheets = discover_cheat_sheets(hub.vault_dir) if hub.vault_dir.is_dir() else {}
             return {
@@ -545,7 +516,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/anki/export/{subject}")
-    async def anki_export(subject: str):
+    def anki_export(subject: str):
         try:
             out_path, count = export_subject_apkg(hub.vault_dir, subject, hub.work_dir / "exports")
         except ValueError as exc:
@@ -558,11 +529,11 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         )
 
     @app.get("/api/calc")
-    async def list_calc():
+    def list_calc():
         return {"scripts": hub.vault.list_calc_scripts()}
 
     @app.post("/api/calc/verify")
-    async def verify_calc():
+    def verify_calc():
         ok, output = hub.vault.run_validator(root=hub.vault_dir, verify_calc=True)
         return {"ok": ok, "output": output}
 

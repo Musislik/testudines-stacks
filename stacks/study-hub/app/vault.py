@@ -779,6 +779,51 @@ class VaultManager:
         pool_size = max(1, min(len(candidates), 6))
         return chooser.choice(candidates[:pool_size])
 
+    def plan_note_audit_job(
+        self,
+        *,
+        schedule_mode: str = "drain",
+        allow_stale_recheck: bool = False,
+    ) -> dict[str, Any] | None:
+        """Select an eligible note/section audit target and build job creation kwargs without writing to DB."""
+        settings = self.db.get_all_settings()
+        avail_subjects = discover_vault_subjects(self.vault_dir)
+        active_subjects = resolve_active_subjects(settings.get("active_subjects", "*"), avail_subjects)
+        target = self.select_untouched_note_target(active_subjects, allow_stale_recheck=allow_stale_recheck)
+        if not target:
+            return None
+
+        rel_file = target["file_path"]
+        sec = target["section_heading"]
+        target_spec = f"{rel_file}#{sec}" if sec else rel_file
+        sec_label = f" (sekce: {sec})" if sec else ""
+        prompt = (
+            f"Proved hloubkovou kontrolu poznamky `{rel_file}`{sec_label} pro aktualni predmet `{target['subject']}`.\n"
+            "- Zkontroluj matematickou a fyzikalni spravnost vzorcu, jednotek a predpokladu.\n"
+            "- Pokud obsahuje netrivialni vypocet bez skriptu, vytvor a spust overovaci Python skript v `99_Prilohy/"
+            f"{target['subject']}_Calc/` a propoj ho.\n"
+            "- Zkontroluj wikilinky na `02_Koncepty/` a `03_MOC/` a kvalitu Anki karticek (vcetne pravidel pro Tahak.md).\n"
+            "- Pokud je poznamka/sekce uz zcela vecne spravna a cista, NEPROVADEJ kosmeticke zmeny a ponech soubor beze zmeny."
+        )
+        return {
+            "job_type": "auto_note_audit",
+            "subject": target["subject"],
+            "title": f"Kontrola poznamky: {Path(rel_file).stem}{sec_label}",
+            "prompt": prompt,
+            "provider": "agy",
+            "schedule_mode": schedule_mode,
+            "target_path": target_spec,
+        }
+
+    def create_note_audit_job(
+        self,
+        *,
+        schedule_mode: str = "drain",
+        allow_stale_recheck: bool = False,
+    ) -> dict[str, Any] | None:
+        plan = self.plan_note_audit_job(schedule_mode=schedule_mode, allow_stale_recheck=allow_stale_recheck)
+        return self.db.create_job(**plan) if plan else None
+
     def apply_distill_submission(
         self,
         *,

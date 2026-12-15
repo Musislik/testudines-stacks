@@ -369,7 +369,7 @@
           Regulátor chrání tvou denní dostupnost v okně <strong>{{ settings.agy_active_window }}</strong>, lineární týdenní rezervu s konstantou <strong>+{{ settings.agy_weekly_extra_buffer_days }} dne navíc</strong>,
           plánovaně kotví ranní reset <code>5h</code> okna na <strong>{{ settings.agy_5h_reset_anchor or 'vypnuto' }}</strong> (s rezervou {{ settings.agy_daytime_5h_reserve_pct }} %) a přepočítává zbývající počet <code>5h</code> oken do týdenního resetu.
           {% if not agy.has_auth_state %}
-          <br />Pro první přihlášení spusť přes SSH: <code>docker exec -it study-hub agy</code> a dokonči OAuth v prohlížeči.
+          <br />Pro první přihlášení spusť přes SSH: <code>docker exec -it study-worker agy</code> a dokonči OAuth v prohlížeči.
           {% endif %}
         </p>
 
@@ -398,7 +398,7 @@
         <div class="btn-row">
           <button type="button" class="btn btn-primary" onclick="triggerDrain()">Spustit drain frontu teď</button>
           <button type="button" class="btn btn-ghost" onclick="triggerNoteReview('immediate')">Zkontrolovat náhodnou poznámku teď</button>
-          <button type="button" class="btn btn-ghost" onclick="triggerSandbox('drain')">Zařadit večerní Sandbox revizi</button>
+          <a class="btn btn-ghost" href="{{ evolver_url }}">Systémové návrhy v GitOps Evolveru (:3050)</a>
         </div>
       </div>
 
