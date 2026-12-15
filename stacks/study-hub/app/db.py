@@ -1,4 +1,4 @@
-"""SQLite WAL storage for Study Hub jobs, pending diffs, note audits, system proposals, and settings."""
+"""SQLite WAL storage for Study Hub jobs, pending diffs, note audits, and settings."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def _parse_utc_iso(raw: str) -> datetime | None:
 
 
 class StudyDatabase:
-    """Thread-safe SQLite store (WAL mode) for jobs, diffs, audits, system proposals, and settings."""
+    """Thread-safe SQLite store (WAL mode) for jobs, diffs, audits, and settings."""
 
     def __init__(
         self,
@@ -128,32 +128,6 @@ class StudyDatabase:
                     job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL
                 );
 
-                CREATE TABLE IF NOT EXISTS system_proposals (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    scope TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    rationale TEXT NOT NULL DEFAULT '',
-                    files_json TEXT NOT NULL,
-                    unified_diff TEXT NOT NULL,
-                    test_output TEXT NOT NULL DEFAULT '',
-                    feedback TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    applied_commit TEXT NOT NULL DEFAULT '',
-                    overlay_release_id TEXT NOT NULL DEFAULT '',
-                    patch_path TEXT NOT NULL DEFAULT '',
-                    branch_name TEXT NOT NULL DEFAULT '',
-                    commit_message TEXT NOT NULL DEFAULT '',
-                    push_status TEXT NOT NULL DEFAULT '',
-                    hub_applied_commit TEXT NOT NULL DEFAULT '',
-                    pending_hub_merge INTEGER NOT NULL DEFAULT 0
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_proposals_status_created
-                    ON system_proposals(status, created_at);
-
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
@@ -166,17 +140,6 @@ class StudyDatabase:
                 conn.execute("ALTER TABLE jobs ADD COLUMN attachment_paths_json TEXT NOT NULL DEFAULT '[]'")
             if "quota_snapshot_json" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN quota_snapshot_json TEXT NOT NULL DEFAULT '{}'")
-
-            prop_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(system_proposals)").fetchall()}
-            for col_name, ddl in (
-                ("branch_name", "TEXT NOT NULL DEFAULT ''"),
-                ("commit_message", "TEXT NOT NULL DEFAULT ''"),
-                ("push_status", "TEXT NOT NULL DEFAULT ''"),
-                ("hub_applied_commit", "TEXT NOT NULL DEFAULT ''"),
-                ("pending_hub_merge", "INTEGER NOT NULL DEFAULT 0"),
-            ):
-                if col_name not in prop_cols:
-                    conn.execute(f"ALTER TABLE system_proposals ADD COLUMN {col_name} {ddl}")
 
             defaults = {
                 "default_provider": self.default_provider,
@@ -195,10 +158,6 @@ class StudyDatabase:
                 "agy_conserve_claude": "0",
                 "auto_idle_enabled": "1",
                 "active_subjects": "*",
-                "sandbox_enabled": "1",
-                "sandbox_window": "19:00-06:00",
-                "sandbox_cooldown_hours": "18",
-                "sandbox_max_pending": "2",
                 "gemini_model": "gemini-2.5-pro",
                 "claude_model": "claude-3-7-sonnet-latest",
                 "drain_trigger_requested": "0",
@@ -224,11 +183,6 @@ class StudyDatabase:
                 d["quota_snapshot"] = json.loads(d["quota_snapshot_json"])
             except json.JSONDecodeError:
                 d["quota_snapshot"] = {}
-        if "files_json" in d:
-            try:
-                d["files"] = json.loads(d["files_json"])
-            except json.JSONDecodeError:
-                d["files"] = []
         if "attachment_paths_json" in d or "attachment_path" in d:
             att_list: list[str] = []
             raw_json = d.get("attachment_paths_json", "[]")
@@ -255,15 +209,7 @@ class StudyDatabase:
             return str(row["value"]) if row else default
 
     def set_setting(self, key: str, value: str) -> None:
-        now = utc_now_iso()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                """,
-                (key, value, now),
-            )
+        self.set_settings_bulk({key: value})
 
     def set_settings_bulk(self, updates: dict[str, str]) -> None:
         if not updates:
@@ -564,172 +510,6 @@ class StudyDatabase:
         with self._connect() as conn:
             rows = conn.execute("SELECT file_path, file_sha256 FROM inbox_triages").fetchall()
             return {str(r["file_path"]): str(r["file_sha256"]) for r in rows}
-
-    # ------------------------------------------------------------------
-    # System Proposals (Sandboxed Note-System Improvements)
-    # ------------------------------------------------------------------
-    def create_proposal(
-        self,
-        *,
-        job_id: int | None,
-        scope: str,
-        title: str,
-        rationale: str,
-        files: list[dict[str, Any]],
-        unified_diff: str,
-        test_output: str = "",
-        status: str = "pending",
-        branch_name: str = "",
-        commit_message: str = "",
-        push_status: str = "",
-        hub_applied_commit: str = "",
-        pending_hub_merge: int | bool = 0,
-    ) -> dict[str, Any]:
-        now = utc_now_iso()
-        with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO system_proposals(
-                    job_id, created_at, updated_at, scope, title, rationale,
-                    files_json, unified_diff, test_output, status,
-                    branch_name, commit_message, push_status, hub_applied_commit, pending_hub_merge
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    job_id,
-                    now,
-                    now,
-                    scope,
-                    title.strip(),
-                    rationale.strip(),
-                    json.dumps(files, ensure_ascii=False),
-                    unified_diff,
-                    test_output,
-                    status,
-                    branch_name.strip(),
-                    commit_message.strip(),
-                    push_status.strip(),
-                    hub_applied_commit.strip(),
-                    int(bool(pending_hub_merge)),
-                ),
-            )
-            prop_id = int(cur.lastrowid)
-        prop = self.get_proposal(prop_id)
-        assert prop is not None
-        return prop
-
-    def get_proposal(self, proposal_id: int) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM system_proposals WHERE id = ?", (proposal_id,)).fetchone()
-            return self._row_to_dict(row)
-
-    def list_proposals(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            if status:
-                rows = conn.execute(
-                    "SELECT * FROM system_proposals WHERE status = ? ORDER BY id DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM system_proposals ORDER BY id DESC LIMIT ?", (limit,)
-                ).fetchall()
-            return [d for r in rows if (d := self._row_to_dict(r)) is not None]
-
-    def update_proposal(
-        self,
-        proposal_id: int,
-        *,
-        job_id: int | None = None,
-        scope: str | None = None,
-        title: str | None = None,
-        rationale: str | None = None,
-        files: list[dict[str, Any]] | None = None,
-        unified_diff: str | None = None,
-        test_output: str | None = None,
-        feedback: str | None = None,
-        status: str | None = None,
-        applied_commit: str | None = None,
-        overlay_release_id: str | None = None,
-        patch_path: str | None = None,
-        branch_name: str | None = None,
-        commit_message: str | None = None,
-        push_status: str | None = None,
-        hub_applied_commit: str | None = None,
-        pending_hub_merge: int | bool | None = None,
-    ) -> dict[str, Any] | None:
-        fields: list[str] = ["updated_at = ?"]
-        params: list[Any] = [utc_now_iso()]
-        if job_id is not None:
-            fields.append("job_id = ?")
-            params.append(job_id)
-        if scope is not None:
-            fields.append("scope = ?")
-            params.append(scope)
-        if title is not None:
-            fields.append("title = ?")
-            params.append(title)
-        if rationale is not None:
-            fields.append("rationale = ?")
-            params.append(rationale)
-        if files is not None:
-            fields.append("files_json = ?")
-            params.append(json.dumps(files, ensure_ascii=False))
-        if unified_diff is not None:
-            fields.append("unified_diff = ?")
-            params.append(unified_diff)
-        if test_output is not None:
-            fields.append("test_output = ?")
-            params.append(test_output)
-        if feedback is not None:
-            fields.append("feedback = ?")
-            params.append(feedback)
-        if status is not None:
-            fields.append("status = ?")
-            params.append(status)
-        if applied_commit is not None:
-            fields.append("applied_commit = ?")
-            params.append(applied_commit)
-        if overlay_release_id is not None:
-            fields.append("overlay_release_id = ?")
-            params.append(overlay_release_id)
-        if patch_path is not None:
-            fields.append("patch_path = ?")
-            params.append(patch_path)
-        if branch_name is not None:
-            fields.append("branch_name = ?")
-            params.append(branch_name)
-        if commit_message is not None:
-            fields.append("commit_message = ?")
-            params.append(commit_message)
-        if push_status is not None:
-            fields.append("push_status = ?")
-            params.append(push_status)
-        if hub_applied_commit is not None:
-            fields.append("hub_applied_commit = ?")
-            params.append(hub_applied_commit)
-        if pending_hub_merge is not None:
-            fields.append("pending_hub_merge = ?")
-            params.append(int(bool(pending_hub_merge)))
-        params.append(proposal_id)
-
-        with self._connect() as conn:
-            conn.execute(f"UPDATE system_proposals SET {', '.join(fields)} WHERE id = ?", params)
-        return self.get_proposal(proposal_id)
-
-    def last_sandbox_job_time(self) -> datetime | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT created_at FROM jobs
-                WHERE job_type = 'auto_system_improve'
-                ORDER BY id DESC LIMIT 1
-                """
-            ).fetchone()
-            if not row:
-                return None
-            return _parse_utc_iso(str(row["created_at"]))
 
     # ------------------------------------------------------------------
     # Pending Diffs

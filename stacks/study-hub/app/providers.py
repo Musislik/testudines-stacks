@@ -164,37 +164,6 @@ def select_agy_model(
     return "gemini-4-neon-high"
 
 
-def check_agy_status(home_dir: Path | str | None = None, include_usage: bool = True) -> dict[str, Any]:
-    """Check whether the agy binary is installed, inspect credentials, and optionally query usage."""
-    agy_bin = shutil.which("agy")
-    version = ""
-    if agy_bin:
-        try:
-            proc = subprocess.run(
-                [agy_bin, "--version"], capture_output=True, text=True, timeout=5, check=False
-            )
-            version = (proc.stdout or proc.stderr).strip().splitlines()[0] if (proc.stdout or proc.stderr).strip() else ""
-        except Exception:
-            version = ""
-
-    home = Path(home_dir) if home_dir else Path(os.environ.get("HOME", "/data/home"))
-    auth_dirs = [
-        home / ".gemini" / "antigravity-cli",
-        home / ".gemini" / "antigravity",
-        home / ".config" / "Antigravity",
-    ]
-    has_auth_state = any(p.exists() and any(p.iterdir()) for p in auth_dirs if p.is_dir())
-    usage = parse_agy_usage() if (include_usage and agy_bin and has_auth_state) else parse_agy_usage("")
-    return {
-        "installed": bool(agy_bin),
-        "binary_path": agy_bin or "",
-        "version": version,
-        "home_dir": str(home),
-        "has_auth_state": has_auth_state,
-        "usage": usage,
-    }
-
-
 def build_vault_catalog(wt_path: Path) -> str:
     """Build a compact list of existing MOCs, concepts, and sources to prevent duplicates."""
     lines: list[str] = []
