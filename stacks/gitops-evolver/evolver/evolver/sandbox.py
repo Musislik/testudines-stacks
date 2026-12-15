@@ -134,6 +134,18 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _safe_join(root: Path, rel_path: str) -> Path:
+    """Resolve `root / rel_path` and reject path traversal outside `root`."""
+    rel = (rel_path or "").strip().lstrip("/")
+    if not rel or ".." in Path(rel).parts:
+        raise ValueError(f"Unsafe relative path: '{rel_path}'")
+    root_resolved = root.resolve()
+    dst = (root_resolved / rel).resolve()
+    if not dst.is_relative_to(root_resolved):
+        raise ValueError(f"Path '{rel_path}' escapes root '{root_resolved}'")
+    return dst
+
+
 def _unified_repo_diff(repo_prefix: str, rel_path: str, orig: str, prop: str) -> str:
     a_name = "/dev/null" if orig == "" else f"a/{repo_prefix}/{rel_path}"
     b_name = "/dev/null" if prop == "" else f"b/{repo_prefix}/{rel_path}"
@@ -678,7 +690,7 @@ class SandboxManager:
                     rel = str(entry.get("path") or "").lstrip("/")
                     if target_root is None or not rel:
                         continue
-                    dst = target_root / rel
+                    dst = _safe_join(target_root, rel)
                     prop_text = str(entry.get("proposed_content") or "")
                     if prop_text == "" and dst.is_file():
                         dst.unlink()
@@ -761,7 +773,7 @@ class SandboxManager:
                 prop_id,
                 branch_name=branch_name,
                 commit_message=commit_msg,
-                push_status=proposal.get("push_status") or "pending_branch_sync",
+                push_status="pending_branch_sync",
             )
             assert updated is not None
             return updated
@@ -796,7 +808,7 @@ class SandboxManager:
                     rel = str(e["path"]).lstrip("/")
                     repo_rel = f"{prefix}/{rel}" if prefix else rel
                     target_paths.add(repo_rel)
-                    dst = wt_dir / repo_rel
+                    dst = _safe_join(wt_dir, repo_rel)
                     new_text = str(e.get("proposed_content") or "")
                     if new_text == "":
                         dst.unlink(missing_ok=True)
@@ -911,6 +923,18 @@ class SandboxManager:
             raise ValueError("Proposal contains no file changes.")
 
         target = get_target(str(prop.get("target") or "study-hub"), allowed_stacks=self.allowed_stacks)
+        vault_entries = [e for e in files if e.get("repo") == "vault"]
+        stack_entries = [e for e in files if e.get("repo") in {"stack", "hub"}]
+
+        # Pre-flight repo readiness & sync before sandbox verification
+        if vault_entries and (self.vault_dir is None or not (self.vault_dir / ".git").exists()):
+            raise ValueError("Study vault Git repository is not mounted.")
+        stacks_repo: Path | None = None
+        if stack_entries:
+            stacks_repo = self._stacks_repo_ready()
+            if stacks_repo is None:
+                raise ValueError("testudines-stacks Git repository is not configured for Evolver.")
+            self._sync_stacks_repo(stacks_repo)
 
         # 1. Fresh 5-gate verification against current live state
         sb_dir, vault_sb, stack_sb = self._prepare_sandbox_workspace(f"approve-{proposal_id}", target)
@@ -931,7 +955,7 @@ class SandboxManager:
                 target_root = vault_sb if repo == "vault" else stack_sb
                 if target_root is None:
                     raise ValueError(f"Missing target sandbox root for repo '{repo}'")
-                dst = target_root / rel
+                dst = _safe_join(target_root, rel)
                 new_text = str(entry.get("proposed_content") or "")
                 if new_text == "":
                     dst.unlink(missing_ok=True)
@@ -955,20 +979,24 @@ class SandboxManager:
         )
         merge_header = commit_msg.splitlines()[0]
 
-        vault_entries = [e for e in files if e.get("repo") == "vault"]
-        stack_entries = [e for e in files if e.get("repo") in {"stack", "hub"}]
         vault_commit = ""
         stacks_commit = ""
         push_statuses: list[str] = []
         deploy_status = "not_needed"
         deploy_logs = ""
 
-        # 2. Merge vault changes under cross-process flock
+        def _rollback_vault_if_applied() -> None:
+            if vault_commit and self.vault_dir is not None and (self.vault_dir / ".git").exists():
+                try:
+                    self._revert_commit(self.vault_dir, "study-vault.lock", vault_commit)
+                    self._best_effort_push(self.vault_dir, [self._current_branch(self.vault_dir)])
+                except Exception:
+                    pass
+
+        # 2. Commit latest proposal content & merge vault changes under cross-process flock
         if vault_entries:
-            if self.vault_dir is None or not (self.vault_dir / ".git").exists():
-                raise ValueError("Study vault Git repository is not mounted.")
-            if not self._branch_exists(self.vault_dir, branch_name):
-                self._commit_proposal_branch(self.vault_dir, "study-vault.lock", branch_name, vault_entries, commit_msg)
+            assert self.vault_dir is not None
+            self._commit_proposal_branch(self.vault_dir, "study-vault.lock", branch_name, vault_entries, commit_msg)
             vault_rels = [str(e["path"]).lstrip("/") for e in vault_entries]
             vault_commit = self._merge_proposal_branch(
                 self.vault_dir,
@@ -981,65 +1009,40 @@ class SandboxManager:
             st_v, _ = self._best_effort_push(self.vault_dir, [cur_v, branch_name])
             push_statuses.append(st_v)
 
-        # 3. Merge stack changes into testudines-stacks repo, push to Forgejo, and deploy via gitops-deployer
+        # 3. Commit latest proposal content, merge into testudines-stacks, push to Forgejo, and deploy
         final_status = "approved"
         if stack_entries:
-            stacks_repo = self._stacks_repo_ready()
-            if stacks_repo is None:
-                raise ValueError("testudines-stacks Git repository is not configured for Evolver.")
-            self._sync_stacks_repo(stacks_repo)
-            if not self._branch_exists(stacks_repo, branch_name):
-                self._commit_proposal_branch(
-                    stacks_repo,
-                    "stacks-repo.lock",
-                    branch_name,
-                    stack_entries,
-                    commit_msg,
-                    path_prefix=target.stack_dir,
-                )
-            touched_s = [f"{target.stack_dir}/{str(e['path']).lstrip('/')}" for e in stack_entries]
-            stacks_commit = self._merge_proposal_branch(
+            assert stacks_repo is not None
+            self._commit_proposal_branch(
                 stacks_repo,
                 "stacks-repo.lock",
                 branch_name,
-                touched_s,
-                f"merge: {merge_header} (#{proposal_id})",
+                stack_entries,
+                commit_msg,
+                path_prefix=target.stack_dir,
             )
+            touched_s = [f"{target.stack_dir}/{str(e['path']).lstrip('/')}" for e in stack_entries]
+            try:
+                stacks_commit = self._merge_proposal_branch(
+                    stacks_repo,
+                    "stacks-repo.lock",
+                    branch_name,
+                    touched_s,
+                    f"merge: {merge_header} (#{proposal_id})",
+                )
+            except Exception:
+                _rollback_vault_if_applied()
+                raise
             cur_s = self._current_branch(stacks_repo)
-            st_s, _ = self._best_effort_push(stacks_repo, [cur_s, branch_name])
+            st_s, push_err = self._best_effort_push(stacks_repo, [cur_s, branch_name])
             push_statuses.append(st_s)
 
             if self.deployer is not None and self.deployer.token:
-                try:
-                    dep_res = self.deployer.deploy(
-                        stack=target.name,
-                        remote=self.forgejo_remote,
-                        branch=cur_s,
-                        expected_commit=stacks_commit,
-                        health_url=target.health_url,
-                    )
-                    deploy_status = str(dep_res.get("status") or "unknown")
-                    deploy_logs = str(dep_res.get("logs") or "")
-                    self.db.record_deploy(
-                        proposal_id=proposal_id,
-                        stack=target.name,
-                        action="deploy",
-                        status=deploy_status,
-                        previous_commit=str(dep_res.get("previous_commit") or ""),
-                        deployed_commit=str(dep_res.get("deployed_commit") or ""),
-                        reason=str(dep_res.get("reason") or ""),
-                        logs=deploy_logs,
-                    )
-                    if deploy_status != "deployed":
-                        # Auto-revert stacks merge commit so Forgejo matches rolled-back host state
-                        self._revert_commit(stacks_repo, "stacks-repo.lock", stacks_commit)
-                        self._best_effort_push(stacks_repo, [cur_s])
-                        final_status = "rolled_back"
-                except Exception as exc:
-                    deploy_status = f"deploy_error: {str(exc)[:180]}"
-                    deploy_logs = str(exc)
+                if st_s.startswith("push_failed:"):
+                    deploy_status = f"push_failed_before_deploy: {push_err[:160]}"
+                    deploy_logs = push_err
                     self._revert_commit(stacks_repo, "stacks-repo.lock", stacks_commit)
-                    self._best_effort_push(stacks_repo, [cur_s])
+                    _rollback_vault_if_applied()
                     final_status = "rolled_back"
                     self.db.record_deploy(
                         proposal_id=proposal_id,
@@ -1048,9 +1051,53 @@ class SandboxManager:
                         status="rolled_back",
                         previous_commit="",
                         deployed_commit="",
-                        reason=str(exc)[:200],
+                        reason=f"Skipped deploy because Forgejo push failed: {push_err[:180]}",
                         logs=deploy_logs,
                     )
+                else:
+                    try:
+                        dep_res = self.deployer.deploy(
+                            stack=target.name,
+                            remote=self.forgejo_remote,
+                            branch=cur_s,
+                            expected_commit=stacks_commit,
+                            health_url=target.health_url,
+                        )
+                        deploy_status = str(dep_res.get("status") or "unknown")
+                        deploy_logs = str(dep_res.get("logs") or "")
+                        self.db.record_deploy(
+                            proposal_id=proposal_id,
+                            stack=target.name,
+                            action="deploy",
+                            status=deploy_status,
+                            previous_commit=str(dep_res.get("previous_commit") or ""),
+                            deployed_commit=str(dep_res.get("deployed_commit") or ""),
+                            reason=str(dep_res.get("reason") or ""),
+                            logs=deploy_logs,
+                        )
+                        if deploy_status != "deployed":
+                            # Auto-revert stacks merge commit (and vault commit if any) so Forgejo matches rolled-back host state
+                            self._revert_commit(stacks_repo, "stacks-repo.lock", stacks_commit)
+                            self._best_effort_push(stacks_repo, [cur_s])
+                            _rollback_vault_if_applied()
+                            final_status = "rolled_back"
+                    except Exception as exc:
+                        deploy_status = f"deploy_error: {str(exc)[:180]}"
+                        deploy_logs = str(exc)
+                        self._revert_commit(stacks_repo, "stacks-repo.lock", stacks_commit)
+                        self._best_effort_push(stacks_repo, [cur_s])
+                        _rollback_vault_if_applied()
+                        final_status = "rolled_back"
+                        self.db.record_deploy(
+                            proposal_id=proposal_id,
+                            stack=target.name,
+                            action="deploy",
+                            status="rolled_back",
+                            previous_commit="",
+                            deployed_commit="",
+                            reason=str(exc)[:200],
+                            logs=deploy_logs,
+                        )
             else:
                 deploy_status = "git_merged_only"
 
@@ -1122,7 +1169,7 @@ class SandboxManager:
                 target_root = vault_sb if entry.get("repo") == "vault" else stack_sb
                 if target_root is None:
                     continue
-                dst = target_root / str(entry["path"]).lstrip("/")
+                dst = _safe_join(target_root, str(entry["path"]).lstrip("/"))
                 text = str(entry.get("proposed_content") or "")
                 if text == "":
                     dst.unlink(missing_ok=True)
@@ -1190,28 +1237,42 @@ class SandboxManager:
         if s_sha and stacks_repo is not None:
             rev_sha = self._revert_commit(stacks_repo, "stacks-repo.lock", s_sha)
             cur_s = self._current_branch(stacks_repo)
-            st_s, _ = self._best_effort_push(stacks_repo, [cur_s])
+            st_s, push_err = self._best_effort_push(stacks_repo, [cur_s])
             push_statuses.append(st_s)
             if self.deployer is not None and self.deployer.token:
-                dep_res = self.deployer.deploy(
-                    stack=target.name,
-                    remote=self.forgejo_remote,
-                    branch=cur_s,
-                    expected_commit=rev_sha,
-                    health_url=target.health_url,
-                )
-                deploy_status = f"reverted:{dep_res.get('status', 'ok')}"
-                deploy_logs = str(dep_res.get("logs") or "")
-                self.db.record_deploy(
-                    proposal_id=proposal_id,
-                    stack=target.name,
-                    action="revert",
-                    status=str(dep_res.get("status") or "rolled_back"),
-                    previous_commit=s_sha,
-                    deployed_commit=rev_sha,
-                    reason=f"User reverted proposal #{proposal_id}",
-                    logs=deploy_logs,
-                )
+                if st_s.startswith("push_failed:"):
+                    deploy_status = f"revert_push_failed: {push_err[:160]}"
+                    deploy_logs = push_err
+                    self.db.record_deploy(
+                        proposal_id=proposal_id,
+                        stack=target.name,
+                        action="revert",
+                        status="failed",
+                        previous_commit=s_sha,
+                        deployed_commit=s_sha,
+                        reason=f"Skipped revert deploy because Forgejo push failed: {push_err[:180]}",
+                        logs=deploy_logs,
+                    )
+                else:
+                    dep_res = self.deployer.deploy(
+                        stack=target.name,
+                        remote=self.forgejo_remote,
+                        branch=cur_s,
+                        expected_commit=rev_sha,
+                        health_url=target.health_url,
+                    )
+                    deploy_status = f"reverted:{dep_res.get('status', 'ok')}"
+                    deploy_logs = str(dep_res.get("logs") or "")
+                    self.db.record_deploy(
+                        proposal_id=proposal_id,
+                        stack=target.name,
+                        action="revert",
+                        status=str(dep_res.get("status") or "rolled_back"),
+                        previous_commit=s_sha,
+                        deployed_commit=rev_sha,
+                        reason=f"User reverted proposal #{proposal_id}",
+                        logs=deploy_logs,
+                    )
 
         updated = self.db.update_proposal(
             proposal_id,
