@@ -40,6 +40,7 @@ from unittest import mock
 from app.anki import export_subject_apkg, parse_vault_anki_cards, summarize_anki_subjects  # noqa: E402
 from app.db import StudyDatabase  # noqa: E402
 from app.main import create_context  # noqa: E402
+from app.vault import VaultManager  # noqa: E402
 from app.providers import (  # noqa: E402
     AgyCliProvider,
     ProviderContext,
