@@ -1086,8 +1086,10 @@ class StudyHubTests(unittest.TestCase):
         self.assertNotIn("STUDY_HUB_GIT_REPO_DIR", captured_env)
 
     def test_isolated_worktree_snapshots_manual_edits_only(self) -> None:
-        self.vault.ensure_git_ready()
-        note = self.vault_dir / "02_Koncepty" / "PSO - Zaklady.md"
+        db = StudyDatabase(self.data_dir / "study_hub.db")
+        vault = VaultManager(vault_dir=self.vault_dir, db=db, work_dir=self.work_dir)
+        vault.ensure_git_ready()
+        note = self.vault_dir / "02_Koncepty" / "RANSAC.md"
         note.write_text(note.read_text(encoding="utf-8") + "\nManual edit.\n", encoding="utf-8")
         utf8_note = self.vault_dir / "02_Koncepty" / "Pravděpodobnost.md"
         utf8_note.write_text("# Pravděpodobnost\n", encoding="utf-8")
@@ -1098,19 +1100,19 @@ class StudyHubTests(unittest.TestCase):
         (self.vault_dir / ".stfolder" / "marker").write_text("", encoding="utf-8")
         (self.vault_dir / ".stignore").write_text(".git\n", encoding="utf-8")
 
-        with self.vault.isolated_worktree("snap-1") as wt_path:
-            self.assertIn("Manual edit.", (wt_path / "02_Koncepty" / "PSO - Zaklady.md").read_text(encoding="utf-8"))
+        with vault.isolated_worktree("snap-1") as wt_path:
+            self.assertIn("Manual edit.", (wt_path / "02_Koncepty" / "RANSAC.md").read_text(encoding="utf-8"))
             self.assertEqual((wt_path / "02_Koncepty" / "Pravděpodobnost.md").read_text(encoding="utf-8"), "# Pravděpodobnost\n")
             self.assertFalse((wt_path / ".stignore").exists())
 
-        last_msg = self.vault._run_git(["log", "-1", "--pretty=%s"]).stdout.strip()
+        last_msg = vault._run_git(["log", "-1", "--pretty=%s"]).stdout.strip()
         self.assertEqual(last_msg, "chore(vault): snapshot manual edits before agent run")
-        committed = self.vault._run_git(["show", "--name-only", "--pretty=", "HEAD"]).stdout.splitlines()
-        self.assertIn("02_Koncepty/PSO - Zaklady.md", committed)
+        committed = vault._run_git(["show", "--name-only", "--pretty=", "HEAD"]).stdout.splitlines()
+        self.assertIn("02_Koncepty/RANSAC.md", committed)
         self.assertIn("02_Koncepty/Pravděpodobnost.md", committed)
         self.assertNotIn(".stignore", committed)
         self.assertNotIn(".obsidian/appearance.json", committed)
-        status_after = self.vault._run_git(["status", "--porcelain"]).stdout
+        status_after = vault._run_git(["status", "--porcelain"]).stdout
         self.assertIn(".stignore", status_after)
         self.assertIn(".obsidian/appearance.json", status_after)
 
