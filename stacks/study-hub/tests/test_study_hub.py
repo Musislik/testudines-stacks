@@ -1113,7 +1113,7 @@ class StudyHubTests(unittest.TestCase):
         self.assertIn("02_Koncepty/Pravděpodobnost.md", committed)
         self.assertNotIn(".stignore", committed)
         self.assertNotIn(".obsidian/appearance.json", committed)
-        status_after = vault._run_git(["status", "--porcelain"]).stdout
+        status_after = vault._run_git(["status", "--porcelain", "-uall"]).stdout
         self.assertIn(".stignore", status_after)
         self.assertIn(".obsidian/appearance.json", status_after)
 
