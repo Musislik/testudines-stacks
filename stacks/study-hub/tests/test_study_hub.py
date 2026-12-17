@@ -1108,7 +1108,7 @@ class StudyHubTests(unittest.TestCase):
 
         last_msg = vault._run_git(["log", "-1", "--pretty=%s"]).stdout.strip()
         self.assertEqual(last_msg, "chore(vault): snapshot manual edits before agent run")
-        committed = vault._run_git(["show", "--name-only", "--pretty=", "HEAD"]).stdout.splitlines()
+        committed = vault._run_git(["show", "-z", "--name-only", "--pretty=", "HEAD"]).stdout.split("\0")
         self.assertIn("02_Koncepty/RANSAC.md", committed)
         self.assertIn("02_Koncepty/Pravděpodobnost.md", committed)
         self.assertNotIn(".stignore", committed)
