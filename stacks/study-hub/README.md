@@ -11,6 +11,11 @@ Three single-purpose Docker containers for the VUT FEKT Obsidian/Markdown knowle
 - **Git File Lock:** `VaultManager` serializes Git operations across `study-web`, `study-worker`, and `evolver-web` via `fcntl.flock` on `/vault/.git/study-vault.lock`.
 - **System Proposals & Deploy:** Handled above this stack by `stacks/gitops-evolver/` (`evolver-web` on `:3050`, `agy-quota`, `evolver-worker`, and `gitops-deployer`).
 
+## Existing Data & Access
+- Existing vault, Study Hub database, Syncthing configuration, uploads, and exports remain on their existing bind-mounted host paths. The refactor does not drop tables from an existing `study_hub.db`; legacy `system_proposals` rows remain in that database but are no longer shown by Study Hub.
+- `AGY_HOME_DIR` defaults to the existing `/mnt/data-sync/study-hub/home` so existing `agy` OAuth state remains available. If the data directory was customized, set `AGY_HOME_DIR` to its existing `home` directory consistently for both stacks; do not point it at a new empty directory.
+- Keep `TAILSCALE_IP` set in this stack's `.env`: Study Hub and Syncthing continue binding their existing ports directly to the host's Tailscale IP, alongside their localhost bindings. Configure the same Tailscale IP for `evolver-web` in `stacks/gitops-evolver/.env` to expose its port `3050`.
+
 ## Running Tests
 ```bash
 PYTHONPATH=. pytest tests/test_study_hub.py -v

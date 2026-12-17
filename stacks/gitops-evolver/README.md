@@ -2,6 +2,13 @@
 
 Top-level homelab GitOps evolution platform for `testudines-stacks` and `study-vault`.
 
+## Host Setup
+
+- Set `TAILSCALE_IP` in this stack's `.env` to the host's Tailscale IPv4 address. `evolver-web` binds only to `127.0.0.1:3050` and `${TAILSCALE_IP}:3050`; it does not bind to every host interface.
+- Keep `AGY_HOME_DIR` pointed at the existing `agy` home used by Study Hub (default: `/mnt/data-sync/study-hub/home`) in both stacks, preserving OAuth state.
+- Set a private `DEPLOYER_INTERNAL_TOKEN` in this stack's untracked `.env`.
+- The external Docker networks `agent-bus` and `forgejo-net` must exist before starting this stack. The Study Hub and GitOps Evolver services use `agent-bus` for internal API calls.
+
 ## Architecture (4 Single-Purpose Containers)
 
 1. **`agy-quota` (`:8090`, internal `agent-bus`):** Single owner of Antigravity CLI (`agy`) 2-horizon (5h + Weekly) scheduling, daytime reserve protection, morning 5h reset anchoring, and TTL mutual-exclusion leases across `study-worker` and `evolver-worker`.

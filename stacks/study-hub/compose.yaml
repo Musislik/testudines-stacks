@@ -72,7 +72,7 @@ services:
       - ${STUDY_VAULT_DIR:-/mnt/data-sync/study-vault}:/vault
       - ${STUDY_HUB_DATA_DIR:-/mnt/data-sync/study-hub}:/data
       - ${STUDY_HUB_WORK_DIR:-/mnt/data-nosync/study-hub-work}:/work
-      - ${AGY_HOME_DIR:-/mnt/data-sync/agy-home}:/agy-home
+      - ${AGY_HOME_DIR:-/mnt/data-sync/study-hub/home}:/agy-home
     environment:
       - TZ=Europe/Prague
       - HOME=/agy-home
