@@ -385,18 +385,53 @@ class VaultManager:
             hashes[rel.as_posix()] = hashlib.sha256(path.read_bytes()).digest()
         return hashes
 
+    def _snapshot_manual_edits(self) -> bool:
+        """Commit non-hidden manual vault edits before branching a worktree."""
+        status_proc = self._run_git(["status", "--porcelain", "-z", "-uall"], check=False)
+        tokens = status_proc.stdout.split("\0")
+        manual_paths: list[str] = []
+        idx = 0
+        while idx < len(tokens):
+            entry = tokens[idx]
+            idx += 1
+            if len(entry) < 4:
+                continue
+            xy = entry[:2]
+            rel = entry[3:]
+            if xy[0] in ("R", "C") and idx < len(tokens):
+                # Rename/copy emits new_path\0old_path\0; also stage old_path if non-hidden.
+                old_rel = tokens[idx]
+                idx += 1
+                if old_rel and not any(part.startswith(".") for part in Path(old_rel).parts):
+                    manual_paths.append(old_rel)
+            if rel and not any(part.startswith(".") for part in Path(rel).parts):
+                manual_paths.append(rel)
+
+        if not manual_paths:
+            return False
+
+        unique_paths = list(dict.fromkeys(manual_paths))
+        for start in range(0, len(unique_paths), 200):
+            self._run_git(["add", "-A", "--", *unique_paths[start : start + 200]])
+
+        staged = self._run_git(["diff", "--cached", "--name-only"], check=False).stdout.strip()
+        if not staged:
+            return False
+        self._run_git(["commit", "-m", "chore(vault): snapshot manual edits before agent run"])
+        return True
+
     @contextmanager
     def isolated_worktree(self, job_id: int | str) -> Iterator[Path]:
         """Create a detached Git worktree inside /work/worktrees/job-<id> (on data-nosync)."""
         with self.git_lock:
             self.ensure_git_ready()
+            self._snapshot_manual_edits()
             wt_path = self.work_dir / "worktrees" / f"job-{job_id}"
             if wt_path.exists():
                 self._run_git(["worktree", "remove", "--force", str(wt_path)], check=False)
                 shutil.rmtree(wt_path, ignore_errors=True)
             self._run_git(["worktree", "prune"], check=False)
             self._run_git(["worktree", "add", "--detach", str(wt_path), "HEAD"])
-            status_proc = self._run_git(["status", "--porcelain", "-uall"], check=False)
 
         for std_dir in ("00_Inbox", "01_Zdroje", "02_Koncepty", "03_MOC", "04_Zkouska", "05_Priklady", "99_Prilohy"):
             (wt_path / std_dir).mkdir(parents=True, exist_ok=True)
@@ -405,19 +440,6 @@ class VaultManager:
             for child in att_root.iterdir():
                 if child.is_dir():
                     (wt_path / "99_Prilohy" / child.name).mkdir(parents=True, exist_ok=True)
-
-        # Overlay any uncommitted local edits/notes (e.g. recently synced via Syncthing) into the worktree.
-        for line in status_proc.stdout.splitlines():
-            if len(line) < 4:
-                continue
-            rel = line[3:].strip().strip('"')
-            if " -> " in rel:
-                rel = rel.split(" -> ", 1)[1].strip()
-            src = self.vault_dir / rel
-            dst = wt_path / rel
-            if src.is_file() and not rel.endswith(".pdf"):
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
 
         try:
             yield wt_path
