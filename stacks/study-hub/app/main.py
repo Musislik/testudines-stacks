@@ -14,6 +14,16 @@ import httpx
 from app.anki import export_subject_apkg, summarize_anki_subjects
 from app.db import StudyDatabase
 from app.quota_client import QuotaClient, is_within_time_window, offline_fallback_status
+from app.validation import (
+    NUMERIC_SETTING_LIMITS,
+    VALID_IDLE_ACTIONS,
+    VALID_PROVIDERS,
+    VALID_SCHEDULE_MODES,
+    validate_choice,
+    validate_clock,
+    validate_numeric_setting,
+    validate_time_window,
+)
 from app.vault import (
     VaultManager,
     discover_cheat_sheets,
@@ -353,6 +363,12 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         files: list[UploadFile] | None = File(None),
         file: UploadFile | None = File(None),
     ):
+        try:
+            provider = validate_choice("provider", provider, VALID_PROVIDERS)
+            schedule_mode = validate_choice("schedule_mode", schedule_mode, VALID_SCHEDULE_MODES)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         incoming_files = [*(files or []), *([file] if file is not None else [])]
         attachment_paths: list[str] = []
         uploads_dir = hub.work_dir / "uploads"
@@ -551,38 +567,48 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     def update_settings(body: SettingsBody):
         updates: dict[str, str] = {}
 
-        if body.agy_active_window is not None:
-            aw = body.agy_active_window.strip()
-            updates["agy_active_window"] = aw
-            inv = _invert_window(aw)
-            if inv and body.agy_drain_window is None:
-                updates["agy_drain_window"] = inv
+        try:
+            if body.agy_active_window is not None:
+                aw = validate_time_window(body.agy_active_window, "agy_active_window")
+                updates["agy_active_window"] = aw
+                inv = _invert_window(aw)
+                if inv and body.agy_drain_window is None:
+                    updates["agy_drain_window"] = inv
 
-        if body.agy_drain_window is not None:
-            dw = body.agy_drain_window.strip()
-            updates["agy_drain_window"] = dw
-            inv = _invert_window(dw)
-            if inv and body.agy_active_window is None:
-                updates["agy_active_window"] = inv
+            if body.agy_drain_window is not None:
+                dw = validate_time_window(body.agy_drain_window, "agy_drain_window")
+                updates["agy_drain_window"] = dw
+                inv = _invert_window(dw)
+                if inv and body.agy_active_window is None:
+                    updates["agy_active_window"] = inv
 
-        for field_name in (
-            "agy_daytime_5h_reserve_pct",
-            "agy_5h_reset_anchor",
-            "agy_5h_anchor_idle_action",
-            "agy_pre_reset_5h_minutes",
-            "agy_pre_reset_5h_floor_pct",
-            "agy_weekly_daily_reserve_pct",
-            "agy_weekly_extra_buffer_days",
-            "agy_weekly_burn_per_5h_pct",
-            "agy_pre_reset_weekly_minutes",
-            "default_provider",
-            "agy_model",
-            "gemini_model",
-            "claude_model",
-        ):
-            val = getattr(body, field_name)
-            if val is not None:
-                updates[field_name] = str(val).strip()
+            if body.agy_5h_reset_anchor is not None:
+                updates["agy_5h_reset_anchor"] = validate_clock(
+                    body.agy_5h_reset_anchor, "agy_5h_reset_anchor", allow_empty=True
+                )
+            if body.agy_5h_anchor_idle_action is not None:
+                updates["agy_5h_anchor_idle_action"] = validate_choice(
+                    "agy_5h_anchor_idle_action", body.agy_5h_anchor_idle_action, VALID_IDLE_ACTIONS
+                )
+            if body.default_provider is not None:
+                updates["default_provider"] = validate_choice(
+                    "default_provider", body.default_provider, VALID_PROVIDERS
+                )
+
+            for field_name in NUMERIC_SETTING_LIMITS:
+                val = getattr(body, field_name)
+                if val is not None:
+                    updates[field_name] = validate_numeric_setting(field_name, val)
+
+            for field_name in ("agy_model", "gemini_model", "claude_model"):
+                val = getattr(body, field_name)
+                if val is not None:
+                    if not str(val).strip():
+                        raise ValueError(f"{field_name} must not be empty")
+                    updates[field_name] = str(val).strip()
+        except ValueError as exc:
+            # Nothing has been written yet: reject the whole request atomically.
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         for bool_field in ("agy_conserve_claude", "auto_idle_enabled"):
             val = getattr(body, bool_field)
