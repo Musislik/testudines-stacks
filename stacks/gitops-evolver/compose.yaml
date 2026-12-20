@@ -25,6 +25,32 @@ services:
     networks:
       - agent-bus
 
+  agy-quota-evolver:
+    build: ./agy-quota
+    image: testudines-agy-quota:latest
+    container_name: agy-quota-evolver
+    user: "1000:1000"
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    volumes:
+      - ${EVOLVER_AGY_HOME_DIR:-/mnt/data-sync/evolver-agy-home}:/agy-home
+      - ${EVOLVER_AGY_QUOTA_DATA_DIR:-/mnt/data-sync/agy-quota-evolver}:/data
+      - ${EVOLVER_AGY_QUOTA_WORK_DIR:-/mnt/data-nosync/agy-quota-evolver-work}:/work
+    environment:
+      - TZ=Europe/Prague
+      - HOME=/agy-home
+      - AGY_QUOTA_DATA_DIR=/data
+      - AGY_QUOTA_WORK_DIR=/work
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - agent-bus
+
   gitops-deployer:
     build: ./deployer
     image: testudines-gitops-deployer:latest
@@ -82,7 +108,7 @@ services:
       - EVOLVER_GIT_SSH_KEY=/data/ssh/id_ed25519_agent
       - EVOLVER_GIT_KNOWN_HOSTS=/data/ssh/known_hosts
       - EVOLVER_ALLOWED_STACKS=${EVOLVER_ALLOWED_STACKS:-study-hub}
-      - AGY_QUOTA_URL=http://agy-quota:8090
+      - AGY_QUOTA_URL=${EVOLVER_AGY_QUOTA_URL:-http://agy-quota-evolver:8090}
       - DEPLOYER_URL=http://gitops-deployer:8095
       - DEPLOYER_INTERNAL_TOKEN=${DEPLOYER_INTERNAL_TOKEN}
       - STUDY_HUB_PUBLIC_URL=http://${TAILSCALE_IP}:3040
@@ -93,7 +119,7 @@ services:
       timeout: 5s
       retries: 3
     depends_on:
-      - agy-quota
+      - agy-quota-evolver
       - gitops-deployer
     networks:
       - agent-bus
@@ -113,7 +139,7 @@ services:
       - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/db:/data/db
       - ${GITOPS_EVOLVER_WORK_DIR:-/mnt/data-nosync/gitops-evolver-work}:/work
       - ${STUDY_VAULT_DIR:-/mnt/data-sync/study-vault}:/vault:ro
-      - ${AGY_HOME_DIR:-/mnt/data-sync/study-hub/home}:/agy-home
+      - ${EVOLVER_AGY_HOME_DIR:-/mnt/data-sync/evolver-agy-home}:/agy-home
       - /opt/testudines-stacks:/stacks-src:ro
     environment:
       - TZ=Europe/Prague
@@ -123,12 +149,12 @@ services:
       - STUDY_VAULT_DIR=/vault
       - EVOLVER_STACKS_SRC_DIR=/stacks-src
       - EVOLVER_ALLOWED_STACKS=${EVOLVER_ALLOWED_STACKS:-study-hub}
-      - AGY_QUOTA_URL=http://agy-quota:8090
+      - AGY_QUOTA_URL=${EVOLVER_AGY_QUOTA_URL:-http://agy-quota-evolver:8090}
       - DEFAULT_PROVIDER=${EVOLVER_DEFAULT_PROVIDER:-agy}
       - GEMINI_API_KEY=${EVOLVER_GEMINI_API_KEY:-}
       - ANTHROPIC_API_KEY=${EVOLVER_ANTHROPIC_API_KEY:-}
     depends_on:
-      - agy-quota
+      - agy-quota-evolver
     networks:
       - agent-bus
 
