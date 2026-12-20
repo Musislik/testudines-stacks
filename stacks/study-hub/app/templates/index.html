@@ -486,6 +486,9 @@
               <label for="agy_model">Model pro agy CLI</label>
               <select id="agy_model" name="agy_model">
                 <option value="auto" {% if settings.agy_model == 'auto' %}selected{% endif %}>auto (podle urgence expirace Gemini / Claude)</option>
+                <option value="gemini-helium-xhigh" {% if settings.agy_model == 'gemini-helium-xhigh' %}selected{% endif %}>gemini-helium-xhigh</option>
+                <option value="gemini-helium-high" {% if settings.agy_model == 'gemini-helium-high' %}selected{% endif %}>gemini-helium-high</option>
+                <option value="gemini-helium-medium" {% if settings.agy_model == 'gemini-helium-medium' %}selected{% endif %}>gemini-helium-medium</option>
                 <option value="gemini-4-neon-high" {% if settings.agy_model == 'gemini-4-neon-high' %}selected{% endif %}>gemini-4-neon-high</option>
                 <option value="gemini-4-hydrogen-high" {% if settings.agy_model == 'gemini-4-hydrogen-high' %}selected{% endif %}>gemini-4-hydrogen-high</option>
                 <option value="claude-sonnet-5-5-high" {% if settings.agy_model == 'claude-sonnet-5-5-high' %}selected{% endif %}>claude-sonnet-5-5-high</option>
