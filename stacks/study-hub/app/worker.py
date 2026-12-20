@@ -518,7 +518,22 @@ class StudyWorker:
                     pass
         return processed
 
+    def recover_orphaned_jobs(self) -> dict[str, list[int]]:
+        """Re-queue jobs stranded in `running` by a previous worker process (startup only)."""
+        result = self.db.recover_orphaned_running_jobs()
+        if result["requeued"] or result["failed"]:
+            print(
+                f"[study-worker] recovered orphaned jobs: requeued={result['requeued']} "
+                f"failed={result['failed']}",
+                flush=True,
+            )
+        return result
+
     async def run_forever(self, poll_seconds: float = 5.0) -> None:
+        try:
+            await asyncio.to_thread(self.recover_orphaned_jobs)
+        except Exception as exc:
+            print(f"[study-worker] orphan recovery failed: {exc}", flush=True)
         while not self._stop_event.is_set():
             try:
                 await asyncio.to_thread(self.process_once)
