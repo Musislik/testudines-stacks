@@ -12,6 +12,9 @@ from typing import Any, Iterator
 
 _UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{10}_")
 
+RECOVERY_REQUEUE_MARKER = "[recovery] requeued:"
+RECOVERY_FAIL_MARKER = "[recovery] failed:"
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -443,6 +446,57 @@ class StudyDatabase:
                     )
                     revived += 1
             return revived
+
+    def recover_orphaned_running_jobs(
+        self,
+        *,
+        max_recoveries: int = 2,
+        skip_job_types: tuple[str, ...] = ("chat_distill",),
+    ) -> dict[str, list[int]]:
+        """
+        Recover jobs left in `running` state by a crashed or restarted worker.
+
+        Must be called only when no job can legitimately be running in this
+        process (worker startup). Orphans are re-queued, unless they were
+        already recovered `max_recoveries` times (likely a crash-looping job),
+        in which case they are marked `failed`. Job types executed in the web
+        process (`skip_job_types`) are never touched.
+
+        Returns {"requeued": [ids], "failed": [ids]}.
+        """
+        now = utc_now_iso()
+        result: dict[str, list[int]] = {"requeued": [], "failed": []}
+        limit = max(0, int(max_recoveries))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, job_type, logs FROM jobs WHERE status = 'running' ORDER BY id ASC"
+            ).fetchall()
+            for row in rows:
+                if str(row["job_type"]) in skip_job_types:
+                    continue
+                job_id = int(row["id"])
+                prior = str(row["logs"] or "").count(RECOVERY_REQUEUE_MARKER)
+                if prior >= limit:
+                    msg = f"Interrupted {prior + 1} times by worker restarts; giving up."
+                    conn.execute(
+                        "UPDATE jobs SET status = 'failed', error_message = ?, "
+                        "logs = logs || ?, updated_at = ? WHERE id = ?",
+                        (msg, f"{RECOVERY_FAIL_MARKER} {msg}\n", now, job_id),
+                    )
+                    result["failed"].append(job_id)
+                else:
+                    conn.execute(
+                        "UPDATE jobs SET status = 'queued', error_message = '', "
+                        "logs = logs || ?, updated_at = ? WHERE id = ?",
+                        (
+                            f"{RECOVERY_REQUEUE_MARKER} Worker restarted while job was running; "
+                            f"re-queued (attempt {prior + 1}/{limit}).\n",
+                            now,
+                            job_id,
+                        ),
+                    )
+                    result["requeued"].append(job_id)
+        return result
 
     def retry_job(self, job_id: int) -> dict[str, Any] | None:
         now = utc_now_iso()
