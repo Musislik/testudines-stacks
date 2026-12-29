@@ -14,6 +14,7 @@ _UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{10}_")
 
 RECOVERY_REQUEUE_MARKER = "[recovery] requeued:"
 RECOVERY_FAIL_MARKER = "[recovery] failed:"
+MANUAL_RETRY_MARKER = "[retry] manual retry requested; recovery counter reset."
 
 
 def utc_now_iso() -> str:
@@ -42,7 +43,7 @@ class StudyDatabase:
         self,
         db_path: Path | str,
         default_provider: str = "agy",
-        default_drain_window: str = "22:00-08:00",
+        default_drain_window: str = "22:00-07:00",
     ):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,6 +148,19 @@ class StudyDatabase:
             defaults = {
                 "default_provider": self.default_provider,
                 "agy_night_window": self.default_drain_window,
+                "agy_pool_mode": "auto",
+                "agy_gemini_model": "gemini-helium-high",
+                "agy_gemini_day_protect_5h": "1",
+                "agy_gemini_day_5h_reserve_pct": "30",
+                "agy_gemini_night_drain_enabled": "1",
+                "agy_gemini_weekly_pct_per_day": "20",
+                "agy_gemini_weekly_anchor_time": "",
+                "agy_claude_model": "claude-sonnet-5-5-high",
+                "agy_claude_day_protect_5h": "1",
+                "agy_claude_day_5h_reserve_pct": "30",
+                "agy_claude_night_drain_enabled": "1",
+                "agy_claude_weekly_pct_per_day": "20",
+                "agy_claude_weekly_anchor_time": "",
                 "auto_idle_enabled": "1",
                 "active_subjects": "*",
                 "gemini_model": "gemini-2.5-pro",
@@ -463,27 +477,21 @@ class StudyDatabase:
                 if str(row["job_type"]) in skip_job_types:
                     continue
                 job_id = int(row["id"])
-                logs_text = str(row["logs"] or "")
-                last_fail_idx = logs_text.rfind(RECOVERY_FAIL_MARKER)
-                recent_logs = (
-                    logs_text[last_fail_idx + len(RECOVERY_FAIL_MARKER) :]
-                    if last_fail_idx != -1
-                    else logs_text
-                )
+                raw_logs = str(row["logs"] or "")
+                recent_logs = raw_logs.rsplit(MANUAL_RETRY_MARKER, 1)[-1]
                 prior = recent_logs.count(RECOVERY_REQUEUE_MARKER)
                 if prior >= limit:
                     msg = f"Interrupted {prior + 1} times by worker restarts; giving up."
-                    cur = conn.execute(
+                    conn.execute(
                         "UPDATE jobs SET status = 'failed', error_message = ?, "
-                        "logs = logs || ?, updated_at = ? WHERE id = ? AND status = 'running'",
+                        "logs = logs || ?, updated_at = ? WHERE id = ?",
                         (msg, f"{RECOVERY_FAIL_MARKER} {msg}\n", now, job_id),
                     )
-                    if cur.rowcount == 1:
-                        result["failed"].append(job_id)
+                    result["failed"].append(job_id)
                 else:
-                    cur = conn.execute(
+                    conn.execute(
                         "UPDATE jobs SET status = 'queued', error_message = '', "
-                        "logs = logs || ?, updated_at = ? WHERE id = ? AND status = 'running'",
+                        "logs = logs || ?, updated_at = ? WHERE id = ?",
                         (
                             f"{RECOVERY_REQUEUE_MARKER} Worker restarted while job was running; "
                             f"re-queued (attempt {prior + 1}/{limit}).\n",
@@ -491,8 +499,7 @@ class StudyDatabase:
                             job_id,
                         ),
                     )
-                    if cur.rowcount == 1:
-                        result["requeued"].append(job_id)
+                    result["requeued"].append(job_id)
         return result
 
     def retry_job(self, job_id: int) -> dict[str, Any] | None:
@@ -501,10 +508,11 @@ class StudyDatabase:
             conn.execute(
                 """
                 UPDATE jobs
-                SET status = 'queued', schedule_mode = 'immediate', error_message = '', updated_at = ?
+                SET status = 'queued', schedule_mode = 'immediate', error_message = '',
+                    logs = logs || ?, updated_at = ?
                 WHERE id = ? AND status IN ('paused_quota', 'failed')
                 """,
-                (now, job_id),
+                (f"{MANUAL_RETRY_MARKER}\n", now, job_id),
             )
         return self.get_job(job_id)
 
@@ -627,6 +635,7 @@ class StudyDatabase:
         diff_id: int,
         *,
         status: str | None = None,
+        original_content: str | None = None,
         proposed_content: str | None = None,
         unified_diff: str | None = None,
         auditor_notes: str | None = None,
@@ -638,6 +647,9 @@ class StudyDatabase:
         if status is not None:
             fields.append("status = ?")
             params.append(status)
+        if original_content is not None:
+            fields.append("original_content = ?")
+            params.append(original_content)
         if proposed_content is not None:
             fields.append("proposed_content = ?")
             params.append(proposed_content)

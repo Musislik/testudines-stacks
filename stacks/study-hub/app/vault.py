@@ -35,6 +35,14 @@ INBOX_SUPPORTED_SUFFIXES = {".md", ".txt", ".pdf", ".png", ".jpg", ".jpeg", ".we
 _H2_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
 
 
+class DiffConflictError(ValueError):
+    """Raised when approving a diff whose underlying vault file changed since generation."""
+
+    def __init__(self, message: str, *, conflicts: list[dict[str, Any]] | None = None):
+        super().__init__(message)
+        self.conflicts = conflicts or []
+
+
 def is_allowed_auto_new_path(rel_path: str) -> bool:
     rel = rel_path.lstrip("/")
     if rel.startswith(ALLOWED_NOTE_PREFIXES) and rel.lower().endswith(".md"):
@@ -449,6 +457,13 @@ class VaultManager:
                 shutil.rmtree(wt_path, ignore_errors=True)
                 self._run_git(["worktree", "prune"], check=False)
 
+    def _read_worktree_base_text(self, wt_path: Path, rel: str) -> str:
+        """Read the base commit content for a file from the worktree HEAD, falling back to vault disk."""
+        proc = self._run_git(["show", f"HEAD:{rel}"], cwd=wt_path, check=False)
+        if proc.returncode == 0:
+            return proc.stdout
+        return (self.vault_dir / rel).read_text(encoding="utf-8")
+
     def apply_worktree_outputs(
         self,
         *,
@@ -481,6 +496,8 @@ class VaultManager:
         ]
 
         if not changed_paths and not deleted_inbox_md:
+            if rework_diff_id is not None:
+                self._restore_unchanged_rework_diff(rework_diff_id, job_id=job_id, auditor_notes=auditor_notes)
             return {"committed_files": [], "staged_diffs": [], "ignored_files": []}
 
         new_files: list[str] = []
@@ -531,8 +548,9 @@ class VaultManager:
                 committed_files = list(new_files)
 
         staged_diffs: list[dict[str, Any]] = []
+        rework_updated = False
         for rel in modified_md_files:
-            orig_text = (self.vault_dir / rel).read_text(encoding="utf-8")
+            orig_text = self._read_worktree_base_text(wt_path, rel)
             prop_text = (wt_path / rel).read_text(encoding="utf-8")
             if orig_text == prop_text:
                 continue
@@ -544,6 +562,7 @@ class VaultManager:
                     updated = self.db.update_diff(
                         rework_diff_id,
                         job_id=job_id,
+                        original_content=orig_text,
                         proposed_content=prop_text,
                         unified_diff=unified,
                         auditor_notes=auditor_notes or existing.get("auditor_notes", ""),
@@ -551,6 +570,7 @@ class VaultManager:
                     )
                     if updated:
                         staged_diffs.append(updated)
+                        rework_updated = True
                         continue
 
             created = self.db.create_diff(
@@ -565,8 +585,26 @@ class VaultManager:
             staged_diffs.append(created)
 
         for rel in deleted_inbox_md:
-            orig_text = (self.vault_dir / rel).read_text(encoding="utf-8")
+            orig_text = self._read_worktree_base_text(wt_path, rel)
             unified = compute_unified_diff(rel, orig_text, "")
+            if rework_diff_id is not None:
+                existing = self.db.get_diff(rework_diff_id)
+                if existing and existing["file_path"] == rel:
+                    updated = self.db.update_diff(
+                        rework_diff_id,
+                        job_id=job_id,
+                        original_content=orig_text,
+                        proposed_content="",
+                        unified_diff=unified,
+                        auditor_notes=f"[Inbox cleanup] {auditor_notes}".strip()
+                        or existing.get("auditor_notes", ""),
+                        status="pending",
+                    )
+                    if updated:
+                        staged_diffs.append(updated)
+                        rework_updated = True
+                        continue
+
             created = self.db.create_diff(
                 job_id=job_id,
                 file_path=rel,
@@ -578,11 +616,34 @@ class VaultManager:
             )
             staged_diffs.append(created)
 
+        if rework_diff_id is not None and not rework_updated:
+            self._restore_unchanged_rework_diff(rework_diff_id, job_id=job_id, auditor_notes=auditor_notes)
+
         return {
             "committed_files": committed_files,
             "staged_diffs": staged_diffs,
             "ignored_files": ignored_files,
         }
+
+    def _restore_unchanged_rework_diff(
+        self,
+        rework_diff_id: int,
+        *,
+        job_id: int,
+        auditor_notes: str = "",
+    ) -> None:
+        existing = self.db.get_diff(rework_diff_id)
+        if not existing or existing["status"] != "reworking":
+            return
+        suffix = "[Rework completed without modifying target file]"
+        base_notes = (auditor_notes or existing.get("auditor_notes", "")).strip()
+        merged_notes = f"{base_notes}\n{suffix}".strip() if suffix not in base_notes else base_notes
+        self.db.update_diff(
+            rework_diff_id,
+            job_id=job_id,
+            auditor_notes=merged_notes,
+            status="pending",
+        )
 
     # ------------------------------------------------------------------
     # Autonomous Inbox & Untouched Active-Subject Note Selection
@@ -863,6 +924,7 @@ class VaultManager:
         if not clean_target:
             slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", title.strip()) or "distilled_note"
             clean_target = f"05_Priklady/{subject.strip()} - {slug}.md"
+        self._resolve_vault_target(clean_target)
 
         job = self.db.create_job(
             job_type="chat_distill",
@@ -929,22 +991,142 @@ class VaultManager:
             raise
 
     # ------------------------------------------------------------------
-    # 4 Diff Review Actions
+    # 4 Diff Review Actions & Conflict Detection
     # ------------------------------------------------------------------
+    def _resolve_vault_target(self, rel_path: str) -> Path:
+        cleaned = (rel_path or "").strip()
+        if not cleaned or cleaned.startswith("/") or "\\" in cleaned:
+            raise ValueError(f"Invalid relative vault path: '{rel_path}'")
+        vault_root = self.vault_dir.resolve()
+        target = (vault_root / cleaned).resolve()
+        try:
+            target.relative_to(vault_root)
+        except ValueError as exc:
+            raise ValueError(f"Path escapes vault root: '{rel_path}'") from exc
+        if target == vault_root:
+            raise ValueError(f"Invalid relative vault path: '{rel_path}'")
+        return target
+
+    @staticmethod
+    def _check_snapshot_conflict(
+        diff: dict[str, Any],
+        existed: bool,
+        prev_content: str | None,
+    ) -> tuple[bool, str, str]:
+        """Compare a staged diff's original snapshot against current on-disk state."""
+        rel = str(diff.get("file_path") or "")
+        diff_id = diff.get("id")
+        orig = str(diff.get("original_content", ""))
+        proposed = str(diff.get("proposed_content", ""))
+        is_inbox_delete = rel.startswith("00_Inbox/") and proposed == ""
+
+        if orig == "":
+            if existed and prev_content:
+                return (
+                    True,
+                    "created_externally",
+                    f"Conflict on '{rel}' (diff #{diff_id}): file did not exist when diff was generated, "
+                    "but now exists in the vault. Use 'Rework with Agent' to rebase or 'Edit Manually'.",
+                )
+            return False, "", ""
+
+        if not existed:
+            if is_inbox_delete:
+                return False, "", ""
+            return (
+                True,
+                "deleted_externally",
+                f"Conflict on '{rel}' (diff #{diff_id}): underlying file was removed from the vault "
+                "since diff was generated. Use 'Rework with Agent' or 'Reject'.",
+            )
+
+        if prev_content != orig:
+            return (
+                True,
+                "modified_externally",
+                f"Conflict on '{rel}' (diff #{diff_id}): underlying file changed since diff was generated. "
+                "Use 'Rework with Agent' to rebase cleanly or 'Edit Manually'.",
+            )
+        return False, "", ""
+
+    def describe_diff_conflict(
+        self,
+        diff: dict[str, Any],
+        *,
+        include_current_content: bool = False,
+    ) -> dict[str, Any]:
+        """Check whether a pending/reworking diff conflicts with the current vault file on disk."""
+        result: dict[str, Any] = {
+            "has_conflict": False,
+            "conflict_code": "",
+            "conflict_reason": "",
+        }
+        if include_current_content:
+            result["current_content"] = None
+        if diff.get("status") not in {"pending", "reworking"}:
+            return result
+        try:
+            target = self._resolve_vault_target(str(diff.get("file_path") or ""))
+        except ValueError as exc:
+            result["has_conflict"] = True
+            result["conflict_code"] = "invalid_path"
+            result["conflict_reason"] = str(exc)
+            return result
+
+        existed = target.is_file()
+        prev_content = target.read_text(encoding="utf-8") if existed else None
+        has_conflict, code, reason = self._check_snapshot_conflict(diff, existed, prev_content)
+        result["has_conflict"] = has_conflict
+        result["conflict_code"] = code
+        result["conflict_reason"] = reason
+        if include_current_content and has_conflict:
+            result["current_content"] = prev_content
+        return result
+
+    def _filter_stageable_git_paths(self, rel_paths: list[str]) -> list[str]:
+        """Return only paths that either exist on disk or are tracked in the Git index."""
+        stageable: list[str] = []
+        for rel in rel_paths:
+            target = self._resolve_vault_target(rel)
+            if target.exists():
+                stageable.append(rel)
+                continue
+            if self._run_git(["ls-files", "--error-unmatch", "--", rel], check=False).returncode == 0:
+                stageable.append(rel)
+        return stageable
+
     def _write_and_commit_diff_content(
         self,
         diff: dict[str, Any],
         new_content: str,
         commit_msg: str,
-    ) -> None:
+        *,
+        check_conflict: bool = True,
+    ) -> str:
         with self.git_lock:
             self.ensure_git_ready()
-            rel = diff["file_path"]
-            target = self.vault_dir / rel
-            existed = target.exists()
+            rel = str(diff["file_path"])
+            target = self._resolve_vault_target(rel)
+            if target.is_dir():
+                raise ValueError(f"Target path is a directory: '{rel}'")
+            existed = target.is_file()
             prev_content = target.read_text(encoding="utf-8") if existed else None
-            is_inbox_delete = rel.startswith("00_Inbox/") and new_content == ""
+            if check_conflict:
+                has_conflict, code, reason = self._check_snapshot_conflict(diff, existed, prev_content)
+                if has_conflict:
+                    raise DiffConflictError(
+                        reason,
+                        conflicts=[
+                            {
+                                "diff_id": diff.get("id"),
+                                "file_path": rel,
+                                "code": code,
+                                "reason": reason,
+                            }
+                        ],
+                    )
 
+            is_inbox_delete = rel.startswith("00_Inbox/") and new_content == ""
             if is_inbox_delete:
                 if target.exists():
                     target.unlink()
@@ -961,26 +1143,31 @@ class VaultManager:
                     target.unlink()
                 raise ValueError(f"Validation failed:\n{val_output}")
 
-            self._run_git(["add", "-A", "--", rel])
-            staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
-            if staged:
-                self._run_git(["commit", "-m", commit_msg])
+            stageable = self._filter_stageable_git_paths([rel])
+            if stageable:
+                self._run_git(["add", "-A", "--", *stageable])
+                staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
+                if staged:
+                    self._run_git(["commit", "-m", commit_msg])
+            return prev_content if prev_content is not None else ""
 
     def approve_diff(self, diff_id: int) -> dict[str, Any]:
-        diff = self.db.get_diff(diff_id)
-        if not diff:
-            raise KeyError(f"Diff #{diff_id} not found")
-        if diff["status"] not in {"pending", "reworking"}:
-            raise ValueError(f"Diff #{diff_id} is already '{diff['status']}'")
+        with self.git_lock:
+            diff = self.db.get_diff(diff_id)
+            if not diff:
+                raise KeyError(f"Diff #{diff_id} not found")
+            if diff["status"] not in {"pending", "reworking"}:
+                raise ValueError(f"Diff #{diff_id} is already '{diff['status']}'")
 
-        self._write_and_commit_diff_content(
-            diff,
-            diff["proposed_content"],
-            f"docs(notes): approve study hub diff #{diff_id}",
-        )
-        updated = self.db.update_diff(diff_id, status="approved")
-        assert updated is not None
-        return updated
+            self._write_and_commit_diff_content(
+                diff,
+                diff["proposed_content"],
+                f"docs(notes): approve study hub diff #{diff_id}",
+                check_conflict=True,
+            )
+            updated = self.db.update_diff(diff_id, status="approved")
+            assert updated is not None
+            return updated
 
     def approve_diffs_batch(self, diff_ids: list[int]) -> dict[str, Any]:
         """Validate, apply, and commit multiple pending or reworking diffs in one batch."""
@@ -988,39 +1175,63 @@ class VaultManager:
         if not unique_ids:
             raise ValueError("No diff IDs provided")
 
-        diffs: list[dict[str, Any]] = []
-        seen_paths: dict[str, int] = {}
-        for diff_id in unique_ids:
-            diff = self.db.get_diff(diff_id)
-            if not diff:
-                raise KeyError(f"Diff #{diff_id} not found")
-            if diff["status"] not in {"pending", "reworking"}:
-                raise ValueError(f"Diff #{diff_id} is already '{diff['status']}'")
-            rel = diff["file_path"]
-            if rel in seen_paths:
-                raise ValueError(
-                    f"Multiple selected diffs target the same file '{rel}' "
-                    f"(#{seen_paths[rel]}, #{diff_id}); approve them individually."
-                )
-            seen_paths[rel] = diff_id
-            diffs.append(diff)
-
         with self.git_lock:
+            diffs: list[dict[str, Any]] = []
+            seen_paths: dict[str, int] = {}
+            for diff_id in unique_ids:
+                diff = self.db.get_diff(diff_id)
+                if not diff:
+                    raise KeyError(f"Diff #{diff_id} not found")
+                if diff["status"] not in {"pending", "reworking"}:
+                    raise ValueError(f"Diff #{diff_id} is already '{diff['status']}'")
+                rel = str(diff["file_path"])
+                self._resolve_vault_target(rel)
+                if rel in seen_paths:
+                    raise ValueError(
+                        f"Multiple selected diffs target the same file '{rel}' "
+                        f"(#{seen_paths[rel]}, #{diff_id}); approve them individually."
+                    )
+                seen_paths[rel] = diff_id
+                diffs.append(diff)
+
             self.ensure_git_ready()
 
-            rel_paths = [d["file_path"] for d in diffs]
-            snapshots: list[tuple[str, bool, str | None]] = []
-            for rel in rel_paths:
-                target = self.vault_dir / rel
-                existed = target.exists()
+            rel_paths = [str(d["file_path"]) for d in diffs]
+            snapshots: list[tuple[str, Path, bool, str | None]] = []
+            conflict_items: list[dict[str, Any]] = []
+            for diff in diffs:
+                rel = str(diff["file_path"])
+                target = self._resolve_vault_target(rel)
+                if target.is_dir():
+                    raise ValueError(f"Target path is a directory: '{rel}'")
+                existed = target.is_file()
                 prev_content = target.read_text(encoding="utf-8") if existed else None
-                snapshots.append((rel, existed, prev_content))
+                snapshots.append((rel, target, existed, prev_content))
+                has_conflict, code, reason = self._check_snapshot_conflict(diff, existed, prev_content)
+                if has_conflict:
+                    conflict_items.append(
+                        {
+                            "diff_id": diff.get("id"),
+                            "file_path": rel,
+                            "code": code,
+                            "reason": reason,
+                        }
+                    )
 
+            if conflict_items:
+                if len(conflict_items) == 1:
+                    msg = conflict_items[0]["reason"]
+                else:
+                    msg = "Conflicts detected in batch approval: " + "; ".join(
+                        item["reason"] for item in conflict_items
+                    )
+                raise DiffConflictError(msg, conflicts=conflict_items)
+
+            stageable_paths: list[str] = []
             git_staged = False
             try:
-                for diff in diffs:
-                    rel = diff["file_path"]
-                    target = self.vault_dir / rel
+                for diff, (_, target, _, _) in zip(diffs, snapshots):
+                    rel = str(diff["file_path"])
                     if rel.startswith("00_Inbox/") and diff["proposed_content"] == "":
                         if target.exists():
                             target.unlink()
@@ -1032,38 +1243,39 @@ class VaultManager:
                 if not val_ok:
                     raise ValueError(f"Validation failed:\n{val_output}")
 
-                git_staged = True
-                self._run_git(["add", "-A", "--", *rel_paths])
-                staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
-                if staged:
-                    if len(unique_ids) == 1:
-                        commit_msg = f"docs(notes): approve study hub diff #{unique_ids[0]}"
-                    elif len(unique_ids) <= 5:
-                        ids_str = ", ".join(f"#{i}" for i in unique_ids)
-                        commit_msg = f"docs(notes): approve {len(unique_ids)} study hub diffs ({ids_str})"
-                    else:
-                        commit_msg = (
-                            f"docs(notes): approve {len(unique_ids)} study hub diffs "
-                            f"(#{unique_ids[0]}..#{unique_ids[-1]})"
-                        )
-                    self._run_git(["commit", "-m", commit_msg])
+                stageable_paths = self._filter_stageable_git_paths(rel_paths)
+                if stageable_paths:
+                    git_staged = True
+                    self._run_git(["add", "-A", "--", *stageable_paths])
+                    staged = self._run_git(["diff", "--cached", "--name-only"]).stdout.strip()
+                    if staged:
+                        if len(unique_ids) == 1:
+                            commit_msg = f"docs(notes): approve study hub diff #{unique_ids[0]}"
+                        elif len(unique_ids) <= 5:
+                            ids_str = ", ".join(f"#{i}" for i in unique_ids)
+                            commit_msg = f"docs(notes): approve {len(unique_ids)} study hub diffs ({ids_str})"
+                        else:
+                            commit_msg = (
+                                f"docs(notes): approve {len(unique_ids)} study hub diffs "
+                                f"(#{unique_ids[0]}..#{unique_ids[-1]})"
+                            )
+                        self._run_git(["commit", "-m", commit_msg])
             except Exception:
-                for rel, existed, prev_content in snapshots:
-                    target = self.vault_dir / rel
+                for _, target, existed, prev_content in snapshots:
                     if existed and prev_content is not None:
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_text(prev_content, encoding="utf-8")
                     elif target.exists():
                         target.unlink()
-                if git_staged:
-                    self._run_git(["reset", "HEAD", "--", *rel_paths], check=False)
+                if git_staged and stageable_paths:
+                    self._run_git(["reset", "HEAD", "--", *stageable_paths], check=False)
                 raise
 
-        updated_diffs: list[dict[str, Any]] = []
-        for diff_id in unique_ids:
-            updated = self.db.update_diff(diff_id, status="approved")
-            assert updated is not None
-            updated_diffs.append(updated)
+            updated_diffs: list[dict[str, Any]] = []
+            for diff_id in unique_ids:
+                updated = self.db.update_diff(diff_id, status="approved")
+                assert updated is not None
+                updated_diffs.append(updated)
 
         return {
             "approved": updated_diffs,
@@ -1078,14 +1290,16 @@ class VaultManager:
         if diff["status"] not in {"pending", "reworking"}:
             raise ValueError(f"Diff #{diff_id} is already '{diff['status']}'")
 
-        self._write_and_commit_diff_content(
+        prev_base = self._write_and_commit_diff_content(
             diff,
             edited_content,
             f"docs(notes): apply manually edited diff #{diff_id}",
+            check_conflict=False,
         )
-        new_unified = compute_unified_diff(diff["file_path"], diff["original_content"], edited_content)
+        new_unified = compute_unified_diff(diff["file_path"], prev_base, edited_content)
         updated = self.db.update_diff(
             diff_id,
+            original_content=prev_base,
             proposed_content=edited_content,
             unified_diff=new_unified,
             status="approved",
@@ -1099,6 +1313,7 @@ class VaultManager:
             raise KeyError(f"Diff #{diff_id} not found")
         if not feedback.strip():
             raise ValueError("Rework feedback cannot be empty")
+        self._resolve_vault_target(str(diff["file_path"]))
 
         orig_job = self.db.get_job(diff["job_id"]) if diff.get("job_id") else None
         chosen_provider = (
@@ -1107,10 +1322,28 @@ class VaultManager:
             or self.db.get_setting("default_provider", "agy")
         )
         subject = (orig_job["subject"] if orig_job else "") or Path(diff["file_path"]).stem
+        conflict = self.describe_diff_conflict(diff, include_current_content=True)
+        conflict_notice = ""
+        if conflict["has_conflict"]:
+            current_disk = conflict.get("current_content")
+            if current_disk is not None:
+                current_block = (
+                    "Current file content on disk (NEWER - preserve these edits):\n"
+                    f"```markdown\n{current_disk}\n```\n\n"
+                )
+            else:
+                current_block = "Current file on disk: (file no longer exists on disk)\n\n"
+            conflict_notice = (
+                "IMPORTANT REBASE NOTICE: The underlying vault file changed on disk since this diff was generated.\n"
+                "Rebase the intent of the previous proposal and the user feedback onto the CURRENT file on disk "
+                "without reverting newer edits.\n\n"
+                f"{current_block}"
+            )
         prompt = (
             f"Rework proposed diff #{diff_id} for `{diff['file_path']}` based on user feedback.\n"
             f"User feedback: {feedback.strip()}\n\n"
-            f"Original file content:\n```markdown\n{diff['original_content']}\n```\n\n"
+            f"{conflict_notice}"
+            f"Original file content (base of previous proposal):\n```markdown\n{diff['original_content']}\n```\n\n"
             f"Previous proposed content:\n```markdown\n{diff['proposed_content']}\n```\n"
         )
         new_job = self.db.create_job(

@@ -168,6 +168,18 @@
     .check-label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; margin: 0; color: var(--text); font-size: 0.93rem; }
     .check-label input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; margin: 0; flex-shrink: 0; }
     .diff-card.selected { border-color: var(--accent); }
+    .diff-card.conflicted { border-color: var(--amber); }
+    .conflict-banner {
+      margin: 10px 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      border-left: 4px solid var(--amber);
+      background: rgba(146, 64, 14, 0.22);
+      color: #fef3c7;
+      font-size: 0.88rem;
+    }
+    .status-conflict { background: #b45309; color: #fef3c7; }
     .file-chips, .subject-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
     .file-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: #0f172a; border: 1px solid var(--border); font-size: 0.85rem; }
     .file-chip button { background: transparent; border: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 1rem; line-height: 1; }
@@ -187,7 +199,7 @@
         GitOps Evolver (:3050): <strong>{{ evolver_pending_count }}</strong>
       </a>
       {% if active_lease %}
-      <span class="pill warn">Lease: <strong>{{ active_lease.consumer }} ({{ active_lease.pool }}{% if active_lease.model %} / {{ active_lease.model }}{% endif %})</strong></span>
+      <span class="pill warn">Lease: <strong>{{ active_lease.consumer }} (T{{ active_lease.tier }})</strong></span>
       {% endif %}
       <span class="pill {% if agy.installed and agy.has_auth_state %}ok{% else %}warn{% endif %}">
         agy-quota:
@@ -207,7 +219,7 @@
       </span>
       {% endif %}
       <span class="pill {% if quota.can_drain %}info{% endif %}">
-        Plánovač: <strong>{% if quota.can_drain %}Drain ({{ quota.recommended_drain_pool }} &rarr; {{ quota.recommended_drain_model }}: {{ quota.reason }}){% else %}Chráněno ({{ quota.reason }}){% endif %}</strong>
+        Plánovač: <strong>{% if quota.can_drain %}Drain ({{ quota.recommended_drain_pool }}: {{ quota.reason }}){% else %}Rezerva (noc {{ settings.agy_night_window }}){% endif %}</strong>
       </span>
     </div>
   </header>
@@ -292,6 +304,13 @@
 
     <!-- TAB 2: DIFF REVIEW QUEUE -->
     <section id="tab-review" class="tab-panel">
+      {% if conflict_count > 0 %}
+      <div class="conflict-banner" id="diff-conflict-summary">
+        <strong>Konflikt ve vaultu ({{ conflict_count }}):</strong>
+        U vyznačených návrhů se cílový soubor od jejich vytvoření změnil (např. ruční úpravou v Obsidianu nebo schválením jiného diffu).
+        Přímé schválení je zablokováno, aby nedošlo k přepsání novějších úprav — použij <strong>Rebase agentem</strong> nebo <strong>Upravit ručně</strong>.
+      </div>
+      {% endif %}
       {% if approvable_count > 0 %}
       <div class="card batch-bar">
         <div style="display:flex; flex-wrap:wrap; align-items:center; gap:12px;">
@@ -303,10 +322,10 @@
       {% endif %}
 
       {% for diff in diffs %}
-      <div class="card diff-card" data-diff-id="{{ diff.id }}">
+      <div class="card diff-card {% if diff.has_conflict %}conflicted{% endif %}" data-diff-id="{{ diff.id }}">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
           <div>
-            {% if diff.status in ['pending', 'reworking'] %}
+            {% if diff.status in ['pending', 'reworking'] and not diff.has_conflict %}
             <label class="check-label" style="align-items: flex-start;">
               <input type="checkbox" class="diff-select-cb" value="{{ diff.id }}" aria-label="Vybrat změnu #{{ diff.id }}" onchange="updateBatchSelectionUI()" />
               <strong>#{{ diff.id }} — {{ diff.file_path }}</strong>
@@ -316,8 +335,25 @@
             {% endif %}
             <div class="muted">{{ diff.created_at }} {% if diff.auditor_notes %}| Auditor: {{ diff.auditor_notes }}{% endif %}</div>
           </div>
-          <span class="status-badge status-{{ diff.status }}">{{ diff.status }}</span>
+          <div style="display:flex; align-items:center; gap:6px;">
+            {% if diff.has_conflict %}
+            <span class="status-badge status-conflict">KONFLIKT</span>
+            {% endif %}
+            <span class="status-badge status-{{ diff.status }}">{{ diff.status }}</span>
+          </div>
         </div>
+
+        {% if diff.has_conflict %}
+        <div class="conflict-banner">
+          {% if diff.conflict_code == 'deleted_externally' %}
+          Soubor <code>{{ diff.file_path }}</code> byl ve vaultu mezitím smazán. Přímé schválení je zablokováno — použij <strong>Přepracovat agentem</strong> nebo <strong>Zahodit</strong>.
+          {% elif diff.conflict_code == 'created_externally' %}
+          Soubor <code>{{ diff.file_path }}</code> mezitím ve vaultu vznikl. Přímé schválení je zablokováno proti přepsání — použij <strong>Rebase agentem</strong> nebo <strong>Upravit ručně</strong>.
+          {% else %}
+          Soubor <code>{{ diff.file_path }}</code> se ve vaultu od vytvoření návrhu změnil. Přímé schválení je zablokováno proti přepsání — použij <strong>Rebase agentem</strong> nebo <strong>Upravit ručně</strong>.
+          {% endif %}
+        </div>
+        {% endif %}
 
         {% if diff.feedback %}
         <p class="muted">Poslední feedback: <em>{{ diff.feedback }}</em></p>
@@ -333,8 +369,14 @@
 
         {% if diff.status in ['pending', 'reworking'] %}
         <div class="btn-row">
+          {% if diff.has_conflict %}
+          <button type="button" class="btn btn-green" disabled title="Soubor se od vytvoření návrhu změnil — proveď rebase nebo ruční úpravu">Schválit</button>
+          <button type="button" class="btn btn-amber" id="rebase-btn-{{ diff.id }}" onclick="rebaseDiff({{ diff.id }})">Rebase agentem</button>
+          <button type="button" class="btn btn-ghost" onclick="toggleBox('rework-box-{{ diff.id }}')">Přepracovat s poznámkou</button>
+          {% else %}
           <button type="button" class="btn btn-green" onclick="approveDiff({{ diff.id }})">Schválit</button>
           <button type="button" class="btn btn-amber" onclick="toggleBox('rework-box-{{ diff.id }}')">Přepracovat agentem</button>
+          {% endif %}
           <button type="button" class="btn btn-purple" onclick="toggleBox('edit-box-{{ diff.id }}')">Upravit ručně</button>
           <button type="button" class="btn btn-red" onclick="rejectDiff({{ diff.id }})">Zahodit</button>
         </div>
@@ -348,6 +390,12 @@
         </div>
 
         <div id="edit-box-{{ diff.id }}" class="hidden" style="margin-top:10px;">
+          {% if diff.has_conflict and diff.current_content is not none %}
+          <details style="margin-bottom:10px;">
+            <summary class="muted" style="cursor:pointer;">Zobrazit aktuální obsah souboru ve vaultu (pro ruční sloučení)</summary>
+            <pre class="diff-box" style="margin-top:6px;">{{ diff.current_content }}</pre>
+          </details>
+          {% endif %}
           <label for="edit-textarea-{{ diff.id }}">Ruční úprava navrženého Markdownu:</label>
           <textarea id="edit-textarea-{{ diff.id }}" style="min-height:240px;">{{ diff.proposed_content }}</textarea>
           <div class="btn-row">
@@ -364,18 +412,17 @@
     <!-- TAB 3: QUEUE, QUOTA REGULATOR & SETTINGS -->
     <section id="tab-queue" class="tab-panel">
       <div class="card">
-        <h2>Dvouvrstvý regulátor agy kvóty (Účet A — oddělené pooly Gemini &amp; Claude)</h2>
+        <h2>Dvouvrstvý regulátor agy kvóty (per-pool Gemini &amp; Claude)</h2>
         <p class="muted">
-          Noční okno: <strong>{{ settings.agy_night_window }}</strong> · Režim poolů: <strong>{{ settings.agy_pool_mode }}</strong>.
-          Přes den chrání volitelnou 5h rezervu zvlášť pro každý pool; v noci rozhoduje podle lineární týdenní rezervy (% / den),
-          při neaktivním 7d okně spustí kotvu ve stanovený čas (pouze s reálnou prací) a poslední noc před resetem limity zruší až na 5 %.
+          Noční drain okno je nastaveno na <strong>{{ settings.agy_night_window }}</strong> (režim poolů: <strong>{{ settings.agy_pool_mode }}</strong>).
+          Každý pool má vlastní ochranu 5h rezervy přes den, noční drain, denní týdenní rezervu a volitelnou týdenní kotvu.
           {% if not agy.has_auth_state %}
           <br />Pro první přihlášení spusť přes SSH: <code>docker exec -it study-worker agy</code> a dokonči OAuth v prohlížeči.
           {% endif %}
         </p>
 
         <div class="grid-2" style="margin:12px 0;">
-          {% for pool_key, p in quota.pools.items() %}
+          {% for pool_key, p in (quota.pools or {}).items() %}
           <div class="subcard">
             <div style="display:flex; justify-content:space-between; align-items:center;">
               <strong>{{ pool_key | upper }} ({{ p.model }})</strong>
@@ -384,12 +431,11 @@
               </span>
             </div>
             <ul class="kv-list">
-              <li><span>Model:</span><code>{{ p.model }}</code></li>
               <li><span>5h limit (podlaha {{ p.min_5h_floor_pct }} %):</span><strong>{{ p.five_hour_pct if p.five_hour_pct is not none else '?' }} % {% if p.is_5h_active %}(reset za {{ p.hours_to_5h_reset }} h){% else %}(neaktivní){% endif %}</strong></li>
               <li><span>Týdenní limit:</span><strong>{{ p.weekly_pct if p.weekly_pct is not none else '?' }} % {% if p.is_weekly_active %}(za {{ p.hours_to_weekly_reset }} h){% else %}(neaktivní){% endif %}</strong></li>
-              <li><span>Týdenní rezerva (efektivní):</span><strong>{{ p.effective_weekly_reserve_pct }} %</strong></li>
+              <li><span>Týdenní rezerva (základ / efektivní):</span><strong>{{ p.weekly_reserve_pct }} % / {{ p.effective_weekly_reserve_pct }} %</strong></li>
               <li><span>Přebytek nad rezervou:</span><strong>{{ p.weekly_surplus_pct }} %</strong></li>
-              <li><span>Kotva 7d okna:</span><strong>{{ p.anchor_target_hhmm or 'off' }}</strong></li>
+              <li><span>Týdenní kotva:</span><strong>{{ p.anchor_target_hhmm or 'vypnuto' }}{% if p.is_weekly_anchor %} (aktivní){% endif %}</strong></li>
               <li><span>Stav:</span><code>{{ p.reason }}</code></li>
             </ul>
           </div>
@@ -404,7 +450,7 @@
       </div>
 
       <div class="card">
-        <h2>Nastavení konstant, časování a aktuálních předmětů</h2>
+        <h2>Nastavení kvóty, modelů a aktuálních předmětů</h2>
         <form id="settings-form">
           <h3>1. Aktuální předměty (pro automatickou kontrolu nedotčených sekcí poznámek)</h3>
           <p class="muted">
@@ -425,18 +471,18 @@
           <p class="muted">Ve vaultu zatím nebyly detekovány žádné předměty.</p>
           {% endif %}
 
-          <h3 style="margin-top:18px;">2. Obecné nastavení agy &amp; provider</h3>
+          <h3 style="margin-top:18px;">2. Globální režim &amp; Noční drain okno</h3>
           <div class="grid-3">
             <div>
-              <label for="agy_night_window">Noční okno (HH:MM-HH:MM)</label>
-              <input id="agy_night_window" name="agy_night_window" type="text" value="{{ settings.agy_night_window }}" placeholder="22:00-07:00" />
+              <label for="agy_night_window">Noční drain okno (HH:MM-HH:MM)</label>
+              <input id="agy_night_window" name="agy_night_window" type="text" value="{{ settings.agy_night_window }}" />
             </div>
             <div>
-              <label for="agy_pool_mode">Režim poolů agy</label>
+              <label for="agy_pool_mode">Režim výběru agy poolu</label>
               <select id="agy_pool_mode" name="agy_pool_mode">
-                <option value="auto" {% if settings.agy_pool_mode == 'auto' %}selected{% endif %}>auto (Gemini + Claude)</option>
-                <option value="gemini" {% if settings.agy_pool_mode == 'gemini' %}selected{% endif %}>gemini (pouze Gemini)</option>
-                <option value="claude" {% if settings.agy_pool_mode == 'claude' %}selected{% endif %}>claude (pouze Claude)</option>
+                <option value="auto" {% if settings.agy_pool_mode == 'auto' %}selected{% endif %}>auto (podle volné kvóty a resetů)</option>
+                <option value="gemini" {% if settings.agy_pool_mode == 'gemini' %}selected{% endif %}>pouze Gemini</option>
+                <option value="claude" {% if settings.agy_pool_mode == 'claude' %}selected{% endif %}>pouze Claude</option>
               </select>
             </div>
             <div>
@@ -449,61 +495,44 @@
             </div>
           </div>
 
-          <h3 style="margin-top:18px;">3. Oddělené nastavení poolů (SSOT v agy-quota)</h3>
+          <h3 style="margin-top:18px;">3. Nastavení poolů (Gemini &amp; Claude)</h3>
           <div class="grid-2">
+            {% for pool_key, pool_title in [('gemini', 'Gemini pool'), ('claude', 'Claude pool')] %}
+            {% set model_key = 'agy_' ~ pool_key ~ '_model' %}
+            {% set day_prot_key = 'agy_' ~ pool_key ~ '_day_protect_5h' %}
+            {% set day_res_key = 'agy_' ~ pool_key ~ '_day_5h_reserve_pct' %}
+            {% set night_en_key = 'agy_' ~ pool_key ~ '_night_drain_enabled' %}
+            {% set wk_pct_key = 'agy_' ~ pool_key ~ '_weekly_pct_per_day' %}
+            {% set wk_anchor_key = 'agy_' ~ pool_key ~ '_weekly_anchor_time' %}
+            {% set cur_model = settings.get(model_key, '') %}
+            {% set pool_models = (available_models or {}).get(pool_key, []) %}
             <div class="subcard">
-              <h4 style="margin-bottom:6px;">Gemini pool</h4>
-              <label for="agy_gemini_model">Model pro Gemini pool</label>
-              <select id="agy_gemini_model" name="agy_gemini_model">
-                {% for m in available_models.get('gemini', []) %}
-                <option value="{{ m }}" {% if settings.agy_gemini_model == m %}selected{% endif %}>{{ m }}</option>
+              <h4>{{ pool_title }}</h4>
+              <label for="{{ model_key }}">Model</label>
+              <select id="{{ model_key }}" name="{{ model_key }}">
+                {% for m in pool_models %}
+                <option value="{{ m }}" {% if cur_model == m %}selected{% endif %}>{{ m }}</option>
                 {% endfor %}
-                {% if settings.agy_gemini_model and settings.agy_gemini_model not in available_models.get('gemini', []) %}
-                <option value="{{ settings.agy_gemini_model }}" selected>{{ settings.agy_gemini_model }} (vlastní)</option>
+                {% if cur_model and cur_model not in pool_models %}
+                <option value="{{ cur_model }}" selected>{{ cur_model }} (vlastní)</option>
                 {% endif %}
               </select>
-              <label class="check-label" style="margin-top:12px;">
-                <input type="checkbox" id="agy_gemini_day_protect_5h" {% if settings.agy_gemini_day_protect_5h != '0' %}checked{% endif %} />
+              <label class="check-label" style="margin-top:10px;">
+                <input type="checkbox" id="{{ day_prot_key }}" {% if settings.get(day_prot_key, '1') == '1' %}checked{% endif %} />
                 <span>Chránit 5h rezervu přes den</span>
               </label>
-              <label for="agy_gemini_day_5h_reserve_pct">Denní 5h rezerva X1 (%)</label>
-              <input id="agy_gemini_day_5h_reserve_pct" type="number" min="0" max="100" value="{{ settings.agy_gemini_day_5h_reserve_pct }}" />
-              <label class="check-label" style="margin-top:12px;">
-                <input type="checkbox" id="agy_gemini_night_drain_enabled" {% if settings.agy_gemini_night_drain_enabled != '0' %}checked{% endif %} />
-                <span>Povolit noční drain, kotvu a sprint</span>
+              <label for="{{ day_res_key }}">Denní 5h rezerva (%)</label>
+              <input id="{{ day_res_key }}" name="{{ day_res_key }}" type="number" min="5" max="95" value="{{ settings.get(day_res_key, '30') }}" />
+              <label class="check-label" style="margin-top:10px;">
+                <input type="checkbox" id="{{ night_en_key }}" {% if settings.get(night_en_key, '1') == '1' %}checked{% endif %} />
+                <span>Povolit noční drain</span>
               </label>
-              <label for="agy_gemini_weekly_pct_per_day">Týdenní rezerva uživatele (% / den)</label>
-              <input id="agy_gemini_weekly_pct_per_day" type="number" step="0.5" min="0" max="100" value="{{ settings.agy_gemini_weekly_pct_per_day }}" />
-              <label for="agy_gemini_weekly_anchor_time">Kotva 7d okna (HH:MM, prázdné = střed noci, off = vypnuto)</label>
-              <input id="agy_gemini_weekly_anchor_time" type="text" value="{{ settings.agy_gemini_weekly_anchor_time }}" placeholder="např. 02:30 nebo off" />
+              <label for="{{ wk_pct_key }}">Týdenní rezerva (% týdne / den)</label>
+              <input id="{{ wk_pct_key }}" name="{{ wk_pct_key }}" type="number" step="0.5" min="0" max="50" value="{{ settings.get(wk_pct_key, '20') }}" />
+              <label for="{{ wk_anchor_key }}">Týdenní kotva (HH:MM, prázdné = vypnuto)</label>
+              <input id="{{ wk_anchor_key }}" name="{{ wk_anchor_key }}" type="text" placeholder="např. 09:00" value="{{ settings.get(wk_anchor_key, '') }}" />
             </div>
-
-            <div class="subcard">
-              <h4 style="margin-bottom:6px;">Claude pool</h4>
-              <label for="agy_claude_model">Model pro Claude pool</label>
-              <select id="agy_claude_model" name="agy_claude_model">
-                {% for m in available_models.get('claude', []) %}
-                <option value="{{ m }}" {% if settings.agy_claude_model == m %}selected{% endif %}>{{ m }}</option>
-                {% endfor %}
-                {% if settings.agy_claude_model and settings.agy_claude_model not in available_models.get('claude', []) %}
-                <option value="{{ settings.agy_claude_model }}" selected>{{ settings.agy_claude_model }} (vlastní)</option>
-                {% endif %}
-              </select>
-              <label class="check-label" style="margin-top:12px;">
-                <input type="checkbox" id="agy_claude_day_protect_5h" {% if settings.agy_claude_day_protect_5h != '0' %}checked{% endif %} />
-                <span>Chránit 5h rezervu přes den</span>
-              </label>
-              <label for="agy_claude_day_5h_reserve_pct">Denní 5h rezerva X1 (%)</label>
-              <input id="agy_claude_day_5h_reserve_pct" type="number" min="0" max="100" value="{{ settings.agy_claude_day_5h_reserve_pct }}" />
-              <label class="check-label" style="margin-top:12px;">
-                <input type="checkbox" id="agy_claude_night_drain_enabled" {% if settings.agy_claude_night_drain_enabled != '0' %}checked{% endif %} />
-                <span>Povolit noční drain, kotvu a sprint</span>
-              </label>
-              <label for="agy_claude_weekly_pct_per_day">Týdenní rezerva uživatele (% / den)</label>
-              <input id="agy_claude_weekly_pct_per_day" type="number" step="0.5" min="0" max="100" value="{{ settings.agy_claude_weekly_pct_per_day }}" />
-              <label for="agy_claude_weekly_anchor_time">Kotva 7d okna (HH:MM, prázdné = střed noci, off = vypnuto)</label>
-              <input id="agy_claude_weekly_anchor_time" type="text" value="{{ settings.agy_claude_weekly_anchor_time }}" placeholder="např. 02:30 nebo off" />
-            </div>
+            {% endfor %}
           </div>
 
           <h3 style="margin-top:18px;">4. Autonomie studijního workeru</h3>
@@ -513,7 +542,7 @@
               <span>Povolit autonomní práci při volné kvótě (<code>00_Inbox/</code> &rarr; náhodná nedotčená sekce aktivních předmětů)</span>
             </label>
             <p class="muted" style="margin:0;">
-              Systémové návrhy (sandbox &amp; GitOps deploy, oddělený Účet B) se spravují v nadřazeném <a href="{{ evolver_url }}" style="color:#38bdf8;">GitOps Evolveru (:3050)</a>.
+              Systémové návrhy (Tier 3 sandbox &amp; GitOps deploy) se nyní spravují v nadřazeném <a href="{{ evolver_url }}" style="color:#38bdf8;">GitOps Evolveru (:3050)</a>.
             </p>
           </div>
 
@@ -762,19 +791,45 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       });
-      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         showFlash("Nastavení uloženo.");
         setTimeout(() => location.reload(), 600);
       } else {
-        showFlash("Uložení nastavení selhalo: " + (data.detail || res.statusText));
+        showFlash("Uložení nastavení selhalo.");
       }
     });
 
     async function approveDiff(id) {
       const res = await fetch("/api/diffs/" + id + "/approve", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) return showFlash("Validace/Schválení selhalo: " + (data.detail || res.statusText));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showFlash("Validace/Schválení selhalo: " + (data.detail || res.statusText));
+        const flashEl = document.getElementById("flash-area");
+        if (flashEl && typeof flashEl.scrollIntoView === "function") {
+          flashEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        return;
+      }
+      location.reload();
+    }
+
+    async function rebaseDiff(id) {
+      const btn = document.getElementById("rebase-btn-" + id);
+      if (btn) btn.disabled = true;
+      const res = await fetch("/api/diffs/" + id + "/rework", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          feedback: "Rebase navržených změn na aktuální verzi souboru ve vaultu bez přepsání novějších úprav."
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (btn) btn.disabled = false;
+        showFlash("Rebase selhal: " + (data.detail || res.statusText));
+        return;
+      }
+      showFlash("Rebase úloha zařazena do fronty.");
       location.reload();
     }
 
