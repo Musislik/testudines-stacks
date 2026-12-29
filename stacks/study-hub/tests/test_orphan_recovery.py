@@ -18,9 +18,10 @@ from app.worker import StudyWorker  # noqa: E402
 
 
 class _StubVault:
-    """Minimal vault stand-in; recovery never touches the vault."""
+    """Minimal vault stand-in; recovery only inspects `work_dir` for stale tmp dirs."""
 
-    work_dir = Path("/nonexistent")
+    def __init__(self, work_dir: Path | None = None) -> None:
+        self.work_dir = work_dir or Path("/nonexistent")
 
 
 class OrphanRecoveryTests(unittest.TestCase):
@@ -137,6 +138,49 @@ class OrphanRecoveryTests(unittest.TestCase):
         worker.process_once = fake_process_once  # type: ignore[method-assign]
         asyncio.run(asyncio.wait_for(worker.run_forever(poll_seconds=0.05), timeout=10))
         self.assertEqual(calls, [1])
+
+    def test_manual_retry_after_recovery_failure_resets_recovery_budget(self) -> None:
+        jid = self._job("running")
+        for _ in range(2):
+            self.assertEqual(self.db.recover_orphaned_running_jobs(max_recoveries=2)["requeued"], [jid])
+            self.assertTrue(self.db.claim_job(jid))
+
+        failed = self.db.recover_orphaned_running_jobs(max_recoveries=2)
+        self.assertEqual(failed, {"requeued": [], "failed": [jid]})
+
+        retried = self.db.retry_job(jid)
+        assert retried is not None
+        self.assertEqual(retried["status"], "queued")
+        self.assertTrue(self.db.claim_job(jid))
+
+        recovered = self.db.recover_orphaned_running_jobs(max_recoveries=2)
+        self.assertEqual(recovered, {"requeued": [jid], "failed": []})
+        job = self.db.get_job(jid)
+        assert job is not None
+        self.assertEqual(job["status"], "queued")
+        self.assertIn("attempt 1/2", job["logs"].splitlines()[-1])
+
+    def test_worker_recovery_cleans_stale_tmp_dirs_for_orphans_only(self) -> None:
+        work_dir = Path(self._tmp.name) / "work"
+        orphan_id = self._job("running")
+        queued_id = self._job("queued")
+
+        orphan_tmp = work_dir / "tmp" / f"job-{orphan_id}"
+        queued_tmp = work_dir / "tmp" / f"job-{queued_id}"
+        orphan_tmp.mkdir(parents=True)
+        (orphan_tmp / "slides.json").write_text("[]", encoding="utf-8")
+        queued_tmp.mkdir(parents=True)
+        (queued_tmp / "keep.txt").write_text("ok", encoding="utf-8")
+
+        worker = StudyWorker(
+            db=self.db,
+            vault=_StubVault(work_dir=work_dir),  # type: ignore[arg-type]
+            quota_client=QuotaClient(base_url=""),
+        )
+        res = worker.recover_orphaned_jobs()
+        self.assertEqual(res, {"requeued": [orphan_id], "failed": []})
+        self.assertFalse(orphan_tmp.exists())
+        self.assertTrue(queued_tmp.exists())
 
 
 if __name__ == "__main__":
