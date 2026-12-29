@@ -475,19 +475,27 @@ class StudyDatabase:
                 if str(row["job_type"]) in skip_job_types:
                     continue
                 job_id = int(row["id"])
-                prior = str(row["logs"] or "").count(RECOVERY_REQUEUE_MARKER)
+                logs_text = str(row["logs"] or "")
+                last_fail_idx = logs_text.rfind(RECOVERY_FAIL_MARKER)
+                recent_logs = (
+                    logs_text[last_fail_idx + len(RECOVERY_FAIL_MARKER) :]
+                    if last_fail_idx != -1
+                    else logs_text
+                )
+                prior = recent_logs.count(RECOVERY_REQUEUE_MARKER)
                 if prior >= limit:
                     msg = f"Interrupted {prior + 1} times by worker restarts; giving up."
-                    conn.execute(
+                    cur = conn.execute(
                         "UPDATE jobs SET status = 'failed', error_message = ?, "
-                        "logs = logs || ?, updated_at = ? WHERE id = ?",
+                        "logs = logs || ?, updated_at = ? WHERE id = ? AND status = 'running'",
                         (msg, f"{RECOVERY_FAIL_MARKER} {msg}\n", now, job_id),
                     )
-                    result["failed"].append(job_id)
+                    if cur.rowcount == 1:
+                        result["failed"].append(job_id)
                 else:
-                    conn.execute(
+                    cur = conn.execute(
                         "UPDATE jobs SET status = 'queued', error_message = '', "
-                        "logs = logs || ?, updated_at = ? WHERE id = ?",
+                        "logs = logs || ?, updated_at = ? WHERE id = ? AND status = 'running'",
                         (
                             f"{RECOVERY_REQUEUE_MARKER} Worker restarted while job was running; "
                             f"re-queued (attempt {prior + 1}/{limit}).\n",
@@ -495,7 +503,8 @@ class StudyDatabase:
                             job_id,
                         ),
                     )
-                    result["requeued"].append(job_id)
+                    if cur.rowcount == 1:
+                        result["requeued"].append(job_id)
         return result
 
     def retry_job(self, job_id: int) -> dict[str, Any] | None:

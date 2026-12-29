@@ -521,6 +521,10 @@ class StudyWorker:
     def recover_orphaned_jobs(self) -> dict[str, list[int]]:
         """Re-queue jobs stranded in `running` by a previous worker process (startup only)."""
         result = self.db.recover_orphaned_running_jobs()
+        for job_id in (*result["requeued"], *result["failed"]):
+            tmp_job_dir = self.vault.work_dir / "tmp" / f"job-{job_id}"
+            if tmp_job_dir.exists():
+                shutil.rmtree(tmp_job_dir, ignore_errors=True)
         if result["requeued"] or result["failed"]:
             print(
                 f"[study-worker] recovered orphaned jobs: requeued={result['requeued']} "
