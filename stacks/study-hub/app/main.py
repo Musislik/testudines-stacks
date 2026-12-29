@@ -13,8 +13,16 @@ import httpx
 
 from app.anki import export_subject_apkg, summarize_anki_subjects
 from app.db import StudyDatabase
-from app.quota_client import AVAILABLE_MODELS, QuotaClient, is_within_time_window, offline_fallback_status
+from app.quota_client import (
+    AVAILABLE_MODELS,
+    DEFAULT_CLAUDE_MODEL,
+    DEFAULT_GEMINI_MODEL,
+    QuotaClient,
+    is_within_time_window,
+    offline_fallback_status,
+)
 from app.vault import (
+    DiffConflictError,
     VaultManager,
     discover_cheat_sheets,
     discover_vault_subjects,
@@ -29,8 +37,6 @@ try:
 except ImportError:
     FastAPI = None  # type: ignore[assignment]
     BaseModel = object  # type: ignore[assignment,misc]
-
-_WINDOW_PARSE_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
 
 QUOTA_SETTING_FIELDS = (
     "agy_night_window",
@@ -48,33 +54,6 @@ QUOTA_SETTING_FIELDS = (
     "agy_claude_weekly_pct_per_day",
     "agy_claude_weekly_anchor_time",
 )
-
-QUOTA_BOOL_FIELDS = (
-    "agy_gemini_day_protect_5h",
-    "agy_gemini_night_drain_enabled",
-    "agy_claude_day_protect_5h",
-    "agy_claude_night_drain_enabled",
-)
-
-QUOTA_VALUE_FIELDS = (
-    "agy_night_window",
-    "agy_pool_mode",
-    "agy_gemini_model",
-    "agy_gemini_day_5h_reserve_pct",
-    "agy_gemini_weekly_pct_per_day",
-    "agy_gemini_weekly_anchor_time",
-    "agy_claude_model",
-    "agy_claude_day_5h_reserve_pct",
-    "agy_claude_weekly_pct_per_day",
-    "agy_claude_weekly_anchor_time",
-)
-
-
-def _invert_window(win: str) -> str | None:
-    m = _WINDOW_PARSE_RE.match(win or "")
-    if not m:
-        return None
-    return f"{int(m.group(3)) % 24:02d}:{int(m.group(4)) % 60:02d}-{int(m.group(1)) % 24:02d}:{int(m.group(2)) % 60:02d}"
 
 
 def _bool_setting_str(val: bool | str) -> str:
@@ -118,15 +97,15 @@ class SettingsBody(BaseModel):
     agy_pool_mode: str | None = None
     agy_gemini_model: str | None = None
     agy_gemini_day_protect_5h: bool | str | None = None
-    agy_gemini_day_5h_reserve_pct: int | float | str | None = None
+    agy_gemini_day_5h_reserve_pct: int | str | None = None
     agy_gemini_night_drain_enabled: bool | str | None = None
-    agy_gemini_weekly_pct_per_day: int | float | str | None = None
+    agy_gemini_weekly_pct_per_day: float | str | None = None
     agy_gemini_weekly_anchor_time: str | None = None
     agy_claude_model: str | None = None
     agy_claude_day_protect_5h: bool | str | None = None
-    agy_claude_day_5h_reserve_pct: int | float | str | None = None
+    agy_claude_day_5h_reserve_pct: int | str | None = None
     agy_claude_night_drain_enabled: bool | str | None = None
-    agy_claude_weekly_pct_per_day: int | float | str | None = None
+    agy_claude_weekly_pct_per_day: float | str | None = None
     agy_claude_weekly_anchor_time: str | None = None
     auto_idle_enabled: bool | str | None = None
     active_subjects: str | list[str] | None = None
@@ -186,7 +165,7 @@ def create_context(
     db = StudyDatabase(
         d_dir / "study_hub.db",
         default_provider=os.environ.get("DEFAULT_PROVIDER", "agy"),
-        default_drain_window=os.environ.get("AGY_DRAIN_WINDOW", "22:00-08:00"),
+        default_drain_window=os.environ.get("AGY_DRAIN_WINDOW", "22:00-07:00"),
     )
     vault = VaultManager(v_dir, w_dir, db)
     q_client = QuotaClient(base_url=quota_url, consumer="study-web")
@@ -226,16 +205,12 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     def _get_quota_bundle() -> dict[str, Any]:
         settings = hub.db.get_all_settings()
         if hub.status_fetcher is not None:
-            bundle = hub.status_fetcher()
-            bundle["settings"] = {**settings, **(bundle.get("settings") or {})}
-            bundle.setdefault("available_models", AVAILABLE_MODELS)
-            return bundle
+            return hub.status_fetcher()
         if hub.quota_client.enabled:
             try:
                 bundle = hub.quota_client.get_status()
                 merged = {**settings, **(bundle.get("settings") or {})}
                 bundle["settings"] = merged
-                bundle.setdefault("available_models", AVAILABLE_MODELS)
                 return bundle
             except Exception:
                 pass
@@ -254,6 +229,15 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         except Exception:
             pass
         return {"pending": 0, "reworking": 0, "reachable": False}
+
+    def _annotate_diff(diff: dict[str, Any], *, include_current_content: bool = False) -> dict[str, Any]:
+        if hub.vault_dir.is_dir():
+            info = hub.vault.describe_diff_conflict(diff, include_current_content=include_current_content)
+        else:
+            info = {"has_conflict": False, "conflict_code": "", "conflict_reason": ""}
+            if include_current_content:
+                info["current_content"] = None
+        return {**diff, **info}
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard(request: Request):
@@ -279,7 +263,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             if hub.vault_dir.is_dir()
             else {"total_targets": 0, "audited_targets": 0, "untouched_targets": 0, "per_subject": {}}
         )
-        diffs = hub.db.list_diffs(status=None, limit=50)
+        diffs = [_annotate_diff(d, include_current_content=True) for d in hub.db.list_diffs(status=None, limit=50)]
         evolver_url = hub.evolver_public_url or f"http://{request.url.hostname or '127.0.0.1'}:3050"
 
         return templates.TemplateResponse(
@@ -288,13 +272,18 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             {
                 "agy": agy_info,
                 "settings": settings,
-                "quota": quota_sched,
                 "available_models": bundle.get("available_models") or AVAILABLE_MODELS,
+                "quota": quota_sched,
                 "active_lease": active_lease,
                 "in_drain_window": bool(quota_sched.get("can_drain")),
                 "jobs": hub.db.list_jobs(limit=50),
                 "diffs": diffs,
-                "approvable_count": sum(1 for d in diffs if d["status"] in {"pending", "reworking"}),
+                "approvable_count": sum(
+                    1 for d in diffs if d["status"] in {"pending", "reworking"} and not d["has_conflict"]
+                ),
+                "conflict_count": sum(
+                    1 for d in diffs if d["status"] in {"pending", "reworking"} and d["has_conflict"]
+                ),
                 "pending_count": len(hub.db.list_diffs(status="pending")),
                 "evolver_pending_count": int(evolver_summary.get("pending", 0))
                 + int(evolver_summary.get("reworking", 0)),
@@ -320,8 +309,8 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         agy_info = bundle.get("agy") or {}
         quota_sched = bundle.get("schedule") or {}
         vault_ok = hub.vault_dir.is_dir()
-        night_win = settings.get("agy_night_window", "22:00-07:00")
-        in_night = bool(quota_sched.get("in_night_window", is_within_time_window(night_win)))
+        night_window = settings.get("agy_night_window", "22:00-07:00")
+        in_night = is_within_time_window(night_window)
         return {
             "status": "ok",
             "service": "study-web",
@@ -332,10 +321,10 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             "agy_installed": bool(agy_info.get("installed")),
             "agy_has_auth_state": bool(agy_info.get("has_auth_state")),
             "agy_usage": bundle.get("usage") or agy_info.get("usage", {}),
-            "agy_night_window": night_win,
             "agy_pool_mode": settings.get("agy_pool_mode", "auto"),
-            "agy_gemini_model": settings.get("agy_gemini_model", "gemini-helium-high"),
-            "agy_claude_model": settings.get("agy_claude_model", "claude-sonnet-5-5-high"),
+            "agy_gemini_model": settings.get("agy_gemini_model", DEFAULT_GEMINI_MODEL),
+            "agy_claude_model": settings.get("agy_claude_model", DEFAULT_CLAUDE_MODEL),
+            "agy_night_window": night_window,
             "in_night_window": in_night,
             "in_drain_window": in_night,
             "can_drain_now": bool(quota_sched.get("can_drain")),
@@ -354,7 +343,6 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             "schedule": bundle.get("schedule") or {},
             "active_lease": bundle.get("active_lease"),
             "settings": settings,
-            "available_models": bundle.get("available_models") or AVAILABLE_MODELS,
             "vault_subjects": vault_subjects,
             "active_subjects": active_subjects,
             "audit_progress": progress,
@@ -469,7 +457,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
     # ------------------------------------------------------------------
     @app.get("/api/diffs")
     def list_diffs(status: str | None = None, limit: int = 50):
-        return {"diffs": hub.db.list_diffs(status=status, limit=limit)}
+        return {"diffs": [_annotate_diff(d) for d in hub.db.list_diffs(status=status, limit=limit)]}
 
     @app.post("/api/diffs/approve-batch")
     def approve_diffs_batch(body: BatchApproveBody):
@@ -477,6 +465,8 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             return hub.vault.approve_diffs_batch(body.diff_ids)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DiffConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -485,7 +475,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         diff = hub.db.get_diff(diff_id)
         if not diff:
             raise HTTPException(status_code=404, detail="Diff not found")
-        return diff
+        return _annotate_diff(diff)
 
     @app.post("/api/diffs/{diff_id}/approve")
     def approve_diff(diff_id: int):
@@ -493,6 +483,8 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             return hub.vault.approve_diff(diff_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DiffConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -574,77 +566,61 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         bundle = _get_quota_bundle()
         return {
             "settings": bundle.get("settings") or hub.db.get_all_settings(),
+            "available_models": bundle.get("available_models") or AVAILABLE_MODELS,
             "agy": bundle.get("agy") or {},
             "schedule": bundle.get("schedule") or {},
             "active_lease": bundle.get("active_lease"),
-            "available_models": bundle.get("available_models") or AVAILABLE_MODELS,
         }
 
     @app.post("/api/settings")
     def update_settings(body: SettingsBody):
-        local_updates: dict[str, str] = {}
-        quota_updates: dict[str, str] = {}
+        updates: dict[str, str] = {}
 
-        for field_name in ("default_provider", "gemini_model", "claude_model"):
+        for field_name in (
+            "agy_night_window",
+            "agy_pool_mode",
+            "agy_gemini_model",
+            "agy_gemini_day_5h_reserve_pct",
+            "agy_gemini_weekly_pct_per_day",
+            "agy_gemini_weekly_anchor_time",
+            "agy_claude_model",
+            "agy_claude_day_5h_reserve_pct",
+            "agy_claude_weekly_pct_per_day",
+            "agy_claude_weekly_anchor_time",
+            "default_provider",
+            "gemini_model",
+            "claude_model",
+        ):
             val = getattr(body, field_name)
             if val is not None:
-                local_updates[field_name] = str(val).strip()
+                updates[field_name] = str(val).strip()
 
-        if body.auto_idle_enabled is not None:
-            local_updates["auto_idle_enabled"] = _bool_setting_str(body.auto_idle_enabled)
+        for bool_field in (
+            "agy_gemini_day_protect_5h",
+            "agy_gemini_night_drain_enabled",
+            "agy_claude_day_protect_5h",
+            "agy_claude_night_drain_enabled",
+            "auto_idle_enabled",
+        ):
+            val = getattr(body, bool_field)
+            if val is not None:
+                updates[bool_field] = _bool_setting_str(val)
 
         if body.active_subjects is not None:
             if isinstance(body.active_subjects, list):
                 cleaned = [str(s).strip() for s in body.active_subjects if str(s).strip()]
-                local_updates["active_subjects"] = ",".join(cleaned) if cleaned else "none"
+                updates["active_subjects"] = ",".join(cleaned) if cleaned else "none"
             else:
-                local_updates["active_subjects"] = body.active_subjects.strip() or "none"
+                updates["active_subjects"] = body.active_subjects.strip() or "none"
 
-        for field_name in QUOTA_VALUE_FIELDS:
-            val = getattr(body, field_name)
-            if val is not None:
-                quota_updates[field_name] = str(val).strip()
-
-        for bool_field in QUOTA_BOOL_FIELDS:
-            val = getattr(body, bool_field)
-            if val is not None:
-                quota_updates[bool_field] = _bool_setting_str(val)
-
-        if local_updates:
-            hub.db.set_settings_bulk(local_updates)
-
-        remote_quota_settings: dict[str, str] = {}
-        available_models = AVAILABLE_MODELS
-        if quota_updates:
-            if hub.quota_client.enabled:
-                try:
-                    resp = hub.quota_client.update_settings(quota_updates)
-                    remote_quota_settings = dict(resp.get("settings") or {})
-                    available_models = resp.get("available_models") or AVAILABLE_MODELS
-                except httpx.HTTPStatusError as exc:
-                    detail = exc.response.text
-                    try:
-                        detail = exc.response.json().get("detail", detail)
-                    except Exception:
-                        pass
-                    if exc.response.status_code == 400:
-                        raise HTTPException(status_code=400, detail=str(detail)) from exc
-                    raise HTTPException(status_code=502, detail=f"agy-quota error: {detail}") from exc
-                except Exception as exc:
-                    raise HTTPException(status_code=502, detail=f"agy-quota unreachable: {exc}") from exc
-            else:
-                hub.db.set_settings_bulk(quota_updates)
-                remote_quota_settings = dict(quota_updates)
-        elif hub.quota_client.enabled:
+        hub.db.set_settings_bulk(updates)
+        quota_updates = {k: v for k, v in updates.items() if k in QUOTA_SETTING_FIELDS}
+        if quota_updates and hub.quota_client.enabled:
             try:
-                bundle = hub.quota_client.get_status()
-                remote_quota_settings = dict(bundle.get("settings") or {})
-                available_models = bundle.get("available_models") or AVAILABLE_MODELS
+                hub.quota_client.update_settings(quota_updates)
             except Exception:
                 pass
-
-        merged = {**hub.db.get_all_settings(), **remote_quota_settings}
-        return {"settings": merged, "available_models": available_models}
+        return {"settings": hub.db.get_all_settings()}
 
     return app
 
