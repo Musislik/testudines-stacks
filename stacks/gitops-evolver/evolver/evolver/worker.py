@@ -1,8 +1,8 @@
 """Unprivileged GitOps Evolver background worker.
 
 Runs inside `evolver-worker` container with ZERO `docker.sock` and ZERO Forgejo SSH keys.
-Coordinates exclusively with `agy-quota:8090` (Tier 0 for manual/rework triggers, Tier 3 for
-autonomous evening proposals) so it never collides with `study-worker` or violates user reserves.
+Coordinates exclusively with `agy-quota-evolver:8090` (Account B) so it stays isolated
+from `study-hub` (Account A) and respects user quota reserves.
 """
 
 from __future__ import annotations
@@ -71,12 +71,18 @@ class EvolverWorker:
     def stop(self) -> None:
         self._stop_event.set()
 
-    def _get_provider(self, provider_name: str, preferred_pool: str | None = None) -> Any:
+    def _get_provider(
+        self,
+        provider_name: str,
+        preferred_pool: str | None = None,
+        chosen_model: str | None = None,
+    ) -> Any:
         if provider_name in self.providers_override:
             return self.providers_override[provider_name]
         if provider_name == "agy":
+            model = (chosen_model or "").strip() or "gemini-pro-orchestrator-neon"
             return AgyCliProvider(
-                model=self.db.get_setting("agy_model", "auto"),
+                model=model,
                 preferred_pool=preferred_pool,
             )
         if provider_name == "gemini-api":
@@ -91,15 +97,8 @@ class EvolverWorker:
             )
         raise ValueError(f"Unsupported provider '{provider_name}'")
 
-    def _can_spawn_autonomous(
-        self,
-        now: datetime | None = None,
-        *,
-        schedule: dict[str, Any] | None = None,
-        quota_settings: dict[str, Any] | None = None,
-    ) -> bool:
+    def _can_spawn_autonomous(self, now: datetime | None = None) -> bool:
         settings = self.db.get_all_settings()
-        q_settings = quota_settings or {}
         if settings.get("sandbox_enabled", "1") != "1":
             return False
         if self.db.list_active_jobs():
@@ -121,15 +120,7 @@ class EvolverWorker:
         last_sb = self.db.last_sandbox_job_time()
         if last_sb is not None and (utc_now - last_sb) < timedelta(hours=cooldown_h):
             return False
-
-        if schedule and schedule.get("reason") == "weekly_pre_reset_sprint":
-            return True
-        anchor_action = str(
-            q_settings.get("agy_5h_anchor_idle_action") or settings.get("agy_5h_anchor_idle_action") or ""
-        ).strip().lower()
-        if schedule and schedule.get("is_anchor_trigger") and anchor_action == "sandbox":
-            return True
-        return is_within_time_window(settings.get("sandbox_window", "19:00-06:00"), now=local_now)
+        return True
 
     def _pause_job_on_quota(self, job_id: int, exc: QuotaOrAuthError) -> dict[str, Any] | None:
         usage: dict[str, Any] = {}
@@ -150,14 +141,29 @@ class EvolverWorker:
         self.db.append_job_log(job_id, f"[paused_quota] {exc}")
         return self.db.update_job(job_id, status="paused_quota", error_message=str(exc), quota_snapshot=snap)
 
-    def run_job(self, job_id: int, *, preferred_pool: str | None = None) -> dict[str, Any] | None:
+    def run_job(
+        self,
+        job_id: int,
+        *,
+        preferred_pool: str | None = None,
+        chosen_model: str | None = None,
+    ) -> dict[str, Any] | None:
         if not self.db.claim_job(job_id):
             return self.db.get_job(job_id)
         job = self.db.get_job(job_id)
         assert job is not None
-        self.db.append_job_log(job_id, f"[evolver-worker] Claimed job #{job_id} ({job['job_type']} target={job['target']})")
+        meta = f"target={job['target']}"
+        if preferred_pool:
+            meta += f", pool={preferred_pool}"
+        if chosen_model:
+            meta += f", model={chosen_model}"
+        self.db.append_job_log(job_id, f"[evolver-worker] Claimed job #{job_id} ({job['job_type']} {meta})")
         try:
-            provider = self._get_provider(job["provider"], preferred_pool=preferred_pool)
+            provider = self._get_provider(
+                job["provider"],
+                preferred_pool=preferred_pool,
+                chosen_model=chosen_model,
+            )
             proposal = self.sandbox.execute_sandbox_job(
                 job=job,
                 provider=provider,
@@ -176,7 +182,7 @@ class EvolverWorker:
     def process_once(self, now: datetime | None = None) -> int:
         processed = 0
         quota_status: dict[str, Any] | None = None
-        if self.quota_client is not None:
+        if self.quota_client is not None and self.quota_client.enabled:
             try:
                 quota_status = self.quota_client.get_status()
                 utc_now = (
@@ -191,7 +197,7 @@ class EvolverWorker:
         for job in self.db.list_queued_jobs():
             is_immediate = job["schedule_mode"] == "immediate"
             tier = 0 if is_immediate else 3
-            if job["provider"] == "agy" and self.quota_client is not None:
+            if job["provider"] == "agy" and self.quota_client is not None and self.quota_client.enabled:
                 try:
                     acq = self.quota_client.acquire_lease(
                         tier=tier,
@@ -200,30 +206,31 @@ class EvolverWorker:
                         require_drain=(not is_immediate),
                     )
                 except Exception as exc:
-                    print(f"[evolver-worker] agy-quota unavailable: {exc}", flush=True)
+                    print(f"[evolver-worker] agy-quota-evolver unavailable: {exc}", flush=True)
                     return processed
                 if not acq.get("granted"):
                     continue
                 lease = acq["lease"]
+                pool = str(acq.get("recommended_pool") or "") or None
+                model = str(acq.get("recommended_model") or "") or None
                 with LeaseKeeper(self.quota_client, str(lease["lease_id"]), ttl_sec=1200):
-                    self.run_job(job["id"], preferred_pool=str(acq.get("recommended_pool") or ""))
+                    self.run_job(job["id"], preferred_pool=pool, chosen_model=model)
                 processed += 1
             else:
                 self.run_job(job["id"])
                 processed += 1
 
-        if processed == 0 and self.quota_client is not None:
+        if processed == 0 and self.quota_client is not None and self.quota_client.enabled:
             if quota_status is None:
                 try:
                     quota_status = self.quota_client.get_status()
                 except Exception:
                     return processed
             schedule = quota_status.get("schedule") or {}
-            q_settings = quota_status.get("settings") or {}
             if (
                 not quota_status.get("active_lease")
                 and schedule.get("can_drain")
-                and self._can_spawn_autonomous(now=now, schedule=schedule, quota_settings=q_settings)
+                and self._can_spawn_autonomous(now=now)
             ):
                 acq = self.quota_client.acquire_lease(
                     tier=3,
@@ -233,6 +240,8 @@ class EvolverWorker:
                 )
                 if acq.get("granted"):
                     lease = acq["lease"]
+                    pool = str(acq.get("recommended_pool") or "") or None
+                    model = str(acq.get("recommended_model") or "") or None
                     with LeaseKeeper(self.quota_client, str(lease["lease_id"]), ttl_sec=1200):
                         target_name = self.db.get_setting("default_target", "study-hub")
                         job = self.db.create_job(
@@ -243,12 +252,27 @@ class EvolverWorker:
                             provider="agy",
                             schedule_mode="drain",
                         )
-                        self.run_job(job["id"], preferred_pool=str(acq.get("recommended_pool") or ""))
+                        self.run_job(job["id"], preferred_pool=pool, chosen_model=model)
                     processed += 1
 
         return processed
 
+    def recover_orphaned_jobs(self) -> dict[str, list[int]]:
+        """Re-queue jobs left in `running` state by a crashed or restarted worker."""
+        result = self.db.recover_orphaned_running_jobs()
+        if result["requeued"] or result["failed"]:
+            print(
+                f"[evolver-worker] recovered orphaned jobs: requeued={result['requeued']} "
+                f"failed={result['failed']}",
+                flush=True,
+            )
+        return result
+
     async def run_forever(self, poll_seconds: float = 15.0) -> None:
+        try:
+            await asyncio.to_thread(self.recover_orphaned_jobs)
+        except Exception as exc:
+            print(f"[evolver-worker] orphan recovery failed: {exc}", flush=True)
         while not self._stop_event.is_set():
             try:
                 await asyncio.to_thread(self.process_once)
@@ -279,7 +303,7 @@ def main() -> int:
         allowed_stacks=allowed,
         deployer=None,  # Worker never talks to gitops-deployer!
     )
-    quota_url = os.environ.get("AGY_QUOTA_URL", "http://agy-quota:8090").strip()
+    quota_url = os.environ.get("AGY_QUOTA_URL", "http://agy-quota-evolver:8090").strip()
     qc = QuotaClient(quota_url, consumer="evolver-worker") if quota_url else None
     worker = EvolverWorker(
         db=db,

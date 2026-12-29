@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from app.quota import parse_iso_utc as parse_utc_iso
+from app.quota import (
+    DEFAULT_CLAUDE_MODEL,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_NIGHT_WINDOW,
+    invert_time_window,
+    parse_iso_utc as parse_utc_iso,
+    parse_window_endpoints,
+)
 
 
 def utc_now_dt() -> datetime:
@@ -20,30 +28,58 @@ def utc_now_iso(dt: datetime | None = None) -> str:
     return (dt or utc_now_dt()).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-DEFAULT_QUOTA_SETTINGS: dict[str, str] = {
-    "agy_active_window": "08:00-22:00",
-    "agy_drain_window": "22:00-08:00",
-    "agy_daytime_5h_reserve_pct": "30",
-    "agy_5h_reset_anchor": "09:00",
-    "agy_5h_anchor_idle_action": "review",
-    "agy_pre_reset_5h_minutes": "60",
-    "agy_pre_reset_5h_floor_pct": "15",
-    "agy_weekly_daily_reserve_pct": "7",
-    "agy_weekly_extra_buffer_days": "1.0",
-    "agy_weekly_burn_per_5h_pct": "22",
-    "agy_pre_reset_weekly_minutes": "120",
-    "agy_conserve_claude": "0",
-    "agy_model": "auto",
-    "drain_trigger_requested": "0",
-}
+def build_default_quota_settings(
+    default_gemini_model: str | None = None,
+    default_claude_model: str | None = None,
+) -> dict[str, str]:
+    gem = (
+        (default_gemini_model if default_gemini_model is not None else os.environ.get("AGY_DEFAULT_GEMINI_MODEL", ""))
+        .strip()
+        or DEFAULT_GEMINI_MODEL
+    )
+    cld = (
+        (default_claude_model if default_claude_model is not None else os.environ.get("AGY_DEFAULT_CLAUDE_MODEL", ""))
+        .strip()
+        or DEFAULT_CLAUDE_MODEL
+    )
+    return {
+        "agy_night_window": DEFAULT_NIGHT_WINDOW,
+        "agy_pool_mode": "auto",
+        "drain_trigger_requested": "0",
+        "agy_gemini_model": gem,
+        "agy_gemini_day_protect_5h": "1",
+        "agy_gemini_day_5h_reserve_pct": "30",
+        "agy_gemini_night_drain_enabled": "1",
+        "agy_gemini_weekly_pct_per_day": "20",
+        "agy_gemini_weekly_anchor_time": "",
+        "agy_claude_model": cld,
+        "agy_claude_day_protect_5h": "1",
+        "agy_claude_day_5h_reserve_pct": "30",
+        "agy_claude_night_drain_enabled": "1",
+        "agy_claude_weekly_pct_per_day": "20",
+        "agy_claude_weekly_anchor_time": "",
+    }
+
+
+DEFAULT_QUOTA_SETTINGS: dict[str, str] = build_default_quota_settings()
 
 
 class QuotaStore:
     """Thread-safe and process-safe SQLite WAL store for quota settings and worker leases."""
 
-    def __init__(self, db_path: Path | str):
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        default_gemini_model: str | None = None,
+        default_claude_model: str | None = None,
+    ):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.default_settings = build_default_quota_settings(
+            default_gemini_model=default_gemini_model,
+            default_claude_model=default_claude_model,
+        )
         self._init_schema()
 
     @contextlib.contextmanager
@@ -68,6 +104,42 @@ class QuotaStore:
         finally:
             conn.close()
 
+    def _migrate_legacy_settings(self, conn: sqlite3.Connection, now: str) -> None:
+        """Non-destructively migrate legacy quota.db settings keys (keeps old rows for rollback)."""
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        existing = {str(r["key"]): str(r["value"]) for r in rows}
+        migrated: dict[str, str] = {}
+
+        if "agy_night_window" not in existing:
+            legacy_drain = existing.get("agy_drain_window", "").strip()
+            legacy_active = existing.get("agy_active_window", "").strip()
+            if parse_window_endpoints(legacy_drain) is not None:
+                migrated["agy_night_window"] = legacy_drain
+            else:
+                inv = invert_time_window(legacy_active)
+                if inv and parse_window_endpoints(inv) is not None:
+                    migrated["agy_night_window"] = inv
+
+        legacy_model = existing.get("agy_model", "").strip()
+        legacy_model_low = legacy_model.lower()
+        if "agy_gemini_model" not in existing and legacy_model and "gemini" in legacy_model_low:
+            migrated["agy_gemini_model"] = legacy_model
+        if "agy_claude_model" not in existing and legacy_model and "claude" in legacy_model_low:
+            migrated["agy_claude_model"] = legacy_model
+
+        legacy_reserve = existing.get("agy_daytime_5h_reserve_pct", "").strip()
+        if legacy_reserve:
+            if "agy_gemini_day_5h_reserve_pct" not in existing:
+                migrated["agy_gemini_day_5h_reserve_pct"] = legacy_reserve
+            if "agy_claude_day_5h_reserve_pct" not in existing:
+                migrated["agy_claude_day_5h_reserve_pct"] = legacy_reserve
+
+        for k, v in migrated.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                (k, v, now),
+            )
+
     def _init_schema(self) -> None:
         now = utc_now_iso()
         with self._connect() as conn:
@@ -85,6 +157,7 @@ class QuotaStore:
                     consumer TEXT NOT NULL,
                     tier INTEGER NOT NULL,
                     pool TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
                     job_ref TEXT NOT NULL DEFAULT '',
                     acquired_at TEXT NOT NULL,
                     heartbeat_at TEXT NOT NULL,
@@ -92,7 +165,12 @@ class QuotaStore:
                 );
                 """
             )
-            for k, v in DEFAULT_QUOTA_SETTINGS.items():
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(active_lease)").fetchall()}
+            if "model" not in cols:
+                conn.execute("ALTER TABLE active_lease ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+
+            self._migrate_legacy_settings(conn, now)
+            for k, v in self.default_settings.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
                     (k, v, now),
@@ -101,9 +179,11 @@ class QuotaStore:
     def get_all_settings(self) -> dict[str, str]:
         with self._connect() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
-        merged = dict(DEFAULT_QUOTA_SETTINGS)
+        merged = dict(self.default_settings)
         for row in rows:
-            merged[str(row["key"])] = str(row["value"])
+            key = str(row["key"])
+            if key in self.default_settings:
+                merged[key] = str(row["value"])
         return merged
 
     def set_settings_bulk(self, updates: dict[str, str]) -> dict[str, str]:
@@ -140,6 +220,7 @@ class QuotaStore:
         consumer: str,
         tier: int,
         pool: str = "",
+        model: str = "",
         job_ref: str = "",
         ttl_sec: int = 900,
         now: datetime | None = None,
@@ -168,10 +249,10 @@ class QuotaStore:
             conn.execute(
                 """
                 INSERT INTO active_lease
-                    (slot, lease_id, consumer, tier, pool, job_ref, acquired_at, heartbeat_at, expires_at)
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (slot, lease_id, consumer, tier, pool, model, job_ref, acquired_at, heartbeat_at, expires_at)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (lease_id, consumer, int(tier), pool, job_ref, now_iso, now_iso, exp_iso),
+                (lease_id, consumer, int(tier), pool, model, job_ref, now_iso, now_iso, exp_iso),
             )
             created = conn.execute("SELECT * FROM active_lease WHERE slot = 1").fetchone()
             return True, dict(created) if created else None, "granted"

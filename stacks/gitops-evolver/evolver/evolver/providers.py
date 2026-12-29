@@ -76,7 +76,7 @@ def select_agy_model(requested_model: str, preferred_pool: str | None = None) ->
         return req
     if preferred_pool == "claude":
         return "claude-sonnet-5-5-high"
-    return "gemini-4-neon-high"
+    return "gemini-pro-orchestrator-neon"
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -163,8 +163,8 @@ class AgyCliProvider:
 
     name = "agy"
 
-    def __init__(self, model: str = "auto", preferred_pool: str | None = None):
-        self.model = (model or "auto").strip()
+    def __init__(self, model: str = "gemini-pro-orchestrator-neon", preferred_pool: str | None = None):
+        self.model = (model or "gemini-pro-orchestrator-neon").strip()
         self.preferred_pool = preferred_pool
 
     def run_sandbox(self, sb_ctx: "SandboxContext", on_log: LogCallback) -> dict[str, str]:
@@ -172,7 +172,7 @@ class AgyCliProvider:
         if not agy_bin:
             raise QuotaOrAuthError("Antigravity CLI ('agy') is not installed or not in PATH inside evolver-worker.")
         chosen_model = select_agy_model(self.model, preferred_pool=self.preferred_pool)
-        on_log(f"[agy:sandbox] Selected model: {chosen_model} (preferred_pool={self.preferred_pool or 'auto'})")
+        on_log(f"[agy:sandbox] Selected model: {chosen_model} (pool={self.preferred_pool or 'direct'})")
         prompt = build_sandbox_instructions(sb_ctx)
         tmp_dir = sb_ctx.sandbox_dir / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)

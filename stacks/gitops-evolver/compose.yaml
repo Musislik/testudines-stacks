@@ -17,6 +17,8 @@ services:
       - HOME=/agy-home
       - AGY_QUOTA_DATA_DIR=/data
       - AGY_QUOTA_WORK_DIR=/work
+      - AGY_DEFAULT_GEMINI_MODEL=${AGY_DEFAULT_GEMINI_MODEL:-gemini-helium-high}
+      - AGY_DEFAULT_CLAUDE_MODEL=${AGY_DEFAULT_CLAUDE_MODEL:-claude-sonnet-5-5-high}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/api/health"]
       interval: 30s
@@ -43,6 +45,8 @@ services:
       - HOME=/agy-home
       - AGY_QUOTA_DATA_DIR=/data
       - AGY_QUOTA_WORK_DIR=/work
+      - AGY_DEFAULT_GEMINI_MODEL=${EVOLVER_AGY_DEFAULT_GEMINI_MODEL:-gemini-pro-orchestrator-neon}
+      - AGY_DEFAULT_CLAUDE_MODEL=${EVOLVER_AGY_DEFAULT_CLAUDE_MODEL:-claude-sonnet-5-5-high}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/api/health"]
       interval: 30s

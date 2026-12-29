@@ -29,13 +29,14 @@ def _parse_utc_iso(raw: str) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+RECOVERY_REQUEUE_MARKER = "[recovery] requeued:"
+RECOVERY_FAIL_MARKER = "[recovery] failed:"
+
 DEFAULT_EVOLVER_SETTINGS: dict[str, str] = {
     "sandbox_enabled": "1",
-    "sandbox_window": "19:00-06:00",
     "sandbox_cooldown_hours": "18",
     "sandbox_max_pending": "2",
     "default_provider": "agy",
-    "agy_model": "auto",
     "gemini_model": "gemini-2.5-pro",
     "claude_model": "claude-3-7-sonnet-latest",
     "default_target": "study-hub",
@@ -302,9 +303,14 @@ class EvolverDatabase:
                         should_revive = True
                         break
                 if not should_revive:
-                    for pct_key in ("gemini_5h_pct", "claude_5h_pct"):
-                        pct = usage.get(pct_key)
-                        if isinstance(pct, (int, float)) and pct >= 20:
+                    for pool in ("gemini", "claude"):
+                        pct_5h = usage.get(f"{pool}_5h_pct")
+                        pct_wk = usage.get(f"{pool}_weekly_pct")
+                        if (
+                            isinstance(pct_5h, (int, float))
+                            and pct_5h >= 5
+                            and (pct_wk is None or (isinstance(pct_wk, (int, float)) and pct_wk >= 5))
+                        ):
                             paused_dt = _parse_utc_iso(str(snap.get("paused_at") or row["updated_at"]))
                             if paused_dt is None or (now_dt - paused_dt).total_seconds() >= 900:
                                 should_revive = True
@@ -318,6 +324,45 @@ class EvolverDatabase:
                     )
                     revived.append(jid)
         return revived
+
+    def recover_orphaned_running_jobs(self, *, max_recoveries: int = 2) -> dict[str, list[int]]:
+        """Re-queue jobs stranded in `running` by a previous worker restart (startup only)."""
+        now = utc_now_iso()
+        result: dict[str, list[int]] = {"requeued": [], "failed": []}
+        limit = max(0, int(max_recoveries))
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, logs FROM evolver_jobs WHERE status = 'running' ORDER BY id ASC").fetchall()
+            for row in rows:
+                job_id = int(row["id"])
+                logs_text = str(row["logs"] or "")
+                last_fail_idx = logs_text.rfind(RECOVERY_FAIL_MARKER)
+                recent_logs = (
+                    logs_text[last_fail_idx + len(RECOVERY_FAIL_MARKER) :] if last_fail_idx != -1 else logs_text
+                )
+                prior = recent_logs.count(RECOVERY_REQUEUE_MARKER)
+                if prior >= limit:
+                    msg = f"Interrupted {prior + 1} times by worker restarts; giving up."
+                    cur = conn.execute(
+                        "UPDATE evolver_jobs SET status = 'failed', error_message = ?, "
+                        "logs = logs || ?, updated_at = ? WHERE id = ? AND status = 'running'",
+                        (msg, f"[{now}] {RECOVERY_FAIL_MARKER} {msg}\n", now, job_id),
+                    )
+                    if cur.rowcount == 1:
+                        result["failed"].append(job_id)
+                else:
+                    cur = conn.execute(
+                        "UPDATE evolver_jobs SET status = 'queued', error_message = '', "
+                        "logs = logs || ?, updated_at = ? WHERE id = ? AND status = 'running'",
+                        (
+                            f"[{now}] {RECOVERY_REQUEUE_MARKER} Worker restarted while job was running; "
+                            f"re-queued (attempt {prior + 1}/{limit}).\n",
+                            now,
+                            job_id,
+                        ),
+                    )
+                    if cur.rowcount == 1:
+                        result["requeued"].append(job_id)
+        return result
 
     def last_sandbox_job_time(self) -> datetime | None:
         with self._connect() as conn:

@@ -9,7 +9,8 @@ Three single-purpose Docker containers for the VUT FEKT Obsidian/Markdown knowle
 ## Cross-Process Safety
 - **SQLite WAL:** Shared `/mnt/data-sync/study-hub/study_hub.db` uses `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=15000;`.
 - **Git File Lock:** `VaultManager` serializes Git operations across `study-web`, `study-worker`, and `evolver-web` via `fcntl.flock` on `/vault/.git/study-vault.lock`.
-- **System Proposals & Deploy:** Handled above this stack by `stacks/gitops-evolver/` (`evolver-web` on `:3050`, `agy-quota`, `evolver-worker`, and `gitops-deployer`).
+- **System Proposals & Deploy:** Handled above this stack by `stacks/gitops-evolver/` (`evolver-web` on `:3050`, `agy-quota-evolver`, `evolver-worker`, and `gitops-deployer`).
+- **Quota Scheduling & Model Selection:** Managed strictly by `agy-quota` (Account A, default Gemini model `gemini-helium-high`, default Claude model `claude-sonnet-5-5-high`). See `../gitops-evolver/QUOTA_ALGORITHM.md` for the full 2-layer per-pool algorithm and trigger inventory.
 
 ## Existing Data & Access
 - Existing vault, Study Hub database, Syncthing configuration, uploads, and exports remain on their existing bind-mounted host paths. The refactor does not drop tables from an existing `study_hub.db`; legacy `system_proposals` rows remain in that database but are no longer shown by Study Hub.

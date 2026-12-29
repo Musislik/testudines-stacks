@@ -187,7 +187,7 @@
         GitOps Evolver (:3050): <strong>{{ evolver_pending_count }}</strong>
       </a>
       {% if active_lease %}
-      <span class="pill warn">Lease: <strong>{{ active_lease.consumer }} (T{{ active_lease.tier }})</strong></span>
+      <span class="pill warn">Lease: <strong>{{ active_lease.consumer }} ({{ active_lease.pool }}{% if active_lease.model %} / {{ active_lease.model }}{% endif %})</strong></span>
       {% endif %}
       <span class="pill {% if agy.installed and agy.has_auth_state %}ok{% else %}warn{% endif %}">
         agy-quota:
@@ -207,7 +207,7 @@
       </span>
       {% endif %}
       <span class="pill {% if quota.can_drain %}info{% endif %}">
-        Plánovač: <strong>{% if quota.can_drain %}Drain ({{ quota.recommended_drain_pool }}: {{ quota.reason }}){% else %}Rezerva ({{ settings.agy_active_window }}){% endif %}</strong>
+        Plánovač: <strong>{% if quota.can_drain %}Drain ({{ quota.recommended_drain_pool }} &rarr; {{ quota.recommended_drain_model }}: {{ quota.reason }}){% else %}Chráněno ({{ quota.reason }}){% endif %}</strong>
       </span>
     </div>
   </header>
@@ -364,10 +364,11 @@
     <!-- TAB 3: QUEUE, QUOTA REGULATOR & SETTINGS -->
     <section id="tab-queue" class="tab-panel">
       <div class="card">
-        <h2>Dvouvrstvý regulátor agy kvóty (5h + Týdenní limit)</h2>
+        <h2>Dvouvrstvý regulátor agy kvóty (Účet A — oddělené pooly Gemini &amp; Claude)</h2>
         <p class="muted">
-          Regulátor chrání tvou denní dostupnost v okně <strong>{{ settings.agy_active_window }}</strong>, lineární týdenní rezervu s konstantou <strong>+{{ settings.agy_weekly_extra_buffer_days }} dne navíc</strong>,
-          plánovaně kotví ranní reset <code>5h</code> okna na <strong>{{ settings.agy_5h_reset_anchor or 'vypnuto' }}</strong> (s rezervou {{ settings.agy_daytime_5h_reserve_pct }} %) a přepočítává zbývající počet <code>5h</code> oken do týdenního resetu.
+          Noční okno: <strong>{{ settings.agy_night_window }}</strong> · Režim poolů: <strong>{{ settings.agy_pool_mode }}</strong>.
+          Přes den chrání volitelnou 5h rezervu zvlášť pro každý pool; v noci rozhoduje podle lineární týdenní rezervy (% / den),
+          při neaktivním 7d okně spustí kotvu ve stanovený čas (pouze s reálnou prací) a poslední noc před resetem limity zruší až na 5 %.
           {% if not agy.has_auth_state %}
           <br />Pro první přihlášení spusť přes SSH: <code>docker exec -it study-worker agy</code> a dokonči OAuth v prohlížeči.
           {% endif %}
@@ -383,12 +384,12 @@
               </span>
             </div>
             <ul class="kv-list">
+              <li><span>Model:</span><code>{{ p.model }}</code></li>
               <li><span>5h limit (podlaha {{ p.min_5h_floor_pct }} %):</span><strong>{{ p.five_hour_pct if p.five_hour_pct is not none else '?' }} % {% if p.is_5h_active %}(reset za {{ p.hours_to_5h_reset }} h){% else %}(neaktivní){% endif %}</strong></li>
-              <li><span>Týdenní limit:</span><strong>{{ p.weekly_pct if p.weekly_pct is not none else '?' }} % (za {{ p.hours_to_weekly_reset }} h)</strong></li>
-              <li><span>Zbývá 5h oken do týd. resetu:</span><strong>{{ p.remaining_5h_windows }}</strong></li>
-              <li><span>Týdenní rezerva (uživatel / efektivní):</span><strong>{{ p.user_linear_reserve_pct }} % / {{ p.effective_weekly_reserve_pct }} %</strong></li>
+              <li><span>Týdenní limit:</span><strong>{{ p.weekly_pct if p.weekly_pct is not none else '?' }} % {% if p.is_weekly_active %}(za {{ p.hours_to_weekly_reset }} h){% else %}(neaktivní){% endif %}</strong></li>
+              <li><span>Týdenní rezerva (efektivní):</span><strong>{{ p.effective_weekly_reserve_pct }} %</strong></li>
               <li><span>Přebytek nad rezervou:</span><strong>{{ p.weekly_surplus_pct }} %</strong></li>
-              <li><span>Potřebné tempo pálení:</span><strong>{{ p.required_burn_per_5h_pct }} % týd. / 5h okno</strong></li>
+              <li><span>Kotva 7d okna:</span><strong>{{ p.anchor_target_hhmm or 'off' }}</strong></li>
               <li><span>Stav:</span><code>{{ p.reason }}</code></li>
             </ul>
           </div>
@@ -424,55 +425,19 @@
           <p class="muted">Ve vaultu zatím nebyly detekovány žádné předměty.</p>
           {% endif %}
 
-          <h3 style="margin-top:18px;">2. Denní dostupnost &amp; Plánované kotvení 5h limitu</h3>
+          <h3 style="margin-top:18px;">2. Obecné nastavení agy &amp; provider</h3>
           <div class="grid-3">
             <div>
-              <label for="agy_active_window">Aktivní den uživatele (HH:MM-HH:MM)</label>
-              <input id="agy_active_window" name="agy_active_window" type="text" value="{{ settings.agy_active_window }}" />
+              <label for="agy_night_window">Noční okno (HH:MM-HH:MM)</label>
+              <input id="agy_night_window" name="agy_night_window" type="text" value="{{ settings.agy_night_window }}" placeholder="22:00-07:00" />
             </div>
             <div>
-              <label for="agy_5h_reset_anchor">Cílový ranní reset 5h okna (např. 09:00)</label>
-              <input id="agy_5h_reset_anchor" name="agy_5h_reset_anchor" type="text" placeholder="09:00 (prázdné = vypnuto)" value="{{ settings.agy_5h_reset_anchor }}" />
-            </div>
-            <div>
-              <label for="agy_5h_anchor_idle_action">Akce pro 5h kotvení při prázdné frontě</label>
-              <select id="agy_5h_anchor_idle_action" name="agy_5h_anchor_idle_action">
-                <option value="review" {% if settings.agy_5h_anchor_idle_action == 'review' %}selected{% endif %}>Kontrola náhodné poznámky (review)</option>
-                <option value="sandbox" {% if settings.agy_5h_anchor_idle_action == 'sandbox' %}selected{% endif %}>Sandbox revize systému (sandbox)</option>
-                <option value="none" {% if settings.agy_5h_anchor_idle_action == 'none' %}selected{% endif %}>Nespouštět nic (pouze fronta/Inbox)</option>
+              <label for="agy_pool_mode">Režim poolů agy</label>
+              <select id="agy_pool_mode" name="agy_pool_mode">
+                <option value="auto" {% if settings.agy_pool_mode == 'auto' %}selected{% endif %}>auto (Gemini + Claude)</option>
+                <option value="gemini" {% if settings.agy_pool_mode == 'gemini' %}selected{% endif %}>gemini (pouze Gemini)</option>
+                <option value="claude" {% if settings.agy_pool_mode == 'claude' %}selected{% endif %}>claude (pouze Claude)</option>
               </select>
-            </div>
-            <div>
-              <label for="agy_daytime_5h_reserve_pct">Denní a ranní 5h rezerva (%)</label>
-              <input id="agy_daytime_5h_reserve_pct" name="agy_daytime_5h_reserve_pct" type="number" min="0" max="95" value="{{ settings.agy_daytime_5h_reserve_pct }}" />
-            </div>
-            <div>
-              <label for="agy_pre_reset_5h_minutes">Denní sprint před 5h resetem (min)</label>
-              <input id="agy_pre_reset_5h_minutes" name="agy_pre_reset_5h_minutes" type="number" min="0" max="290" value="{{ settings.agy_pre_reset_5h_minutes }}" />
-            </div>
-            <div>
-              <label for="agy_pre_reset_5h_floor_pct">Polštář při denním 5h sprintu (%)</label>
-              <input id="agy_pre_reset_5h_floor_pct" name="agy_pre_reset_5h_floor_pct" type="number" min="0" max="95" value="{{ settings.agy_pre_reset_5h_floor_pct }}" />
-            </div>
-          </div>
-
-          <h3 style="margin-top:18px;">3. Týdenní křivka rezervy (+dny navíc) &amp; Přepočet 5h oken</h3>
-          <div class="grid-3">
-            <div>
-              <label for="agy_weekly_daily_reserve_pct">Lineární rezerva uživatele (% týdne / den)</label>
-              <input id="agy_weekly_daily_reserve_pct" name="agy_weekly_daily_reserve_pct" type="number" step="0.5" min="0" max="30" value="{{ settings.agy_weekly_daily_reserve_pct }}" />
-            </div>
-            <div>
-              <label for="agy_weekly_extra_buffer_days">Konstanta rezervy navíc (dny pro uživatele)</label>
-              <input id="agy_weekly_extra_buffer_days" name="agy_weekly_extra_buffer_days" type="number" step="0.25" min="0" max="5" value="{{ settings.agy_weekly_extra_buffer_days }}" />
-            </div>
-            <div>
-              <label for="agy_weekly_burn_per_5h_pct">Kapacita jednoho 100% 5h okna (% týdne)</label>
-              <input id="agy_weekly_burn_per_5h_pct" name="agy_weekly_burn_per_5h_pct" type="number" step="1" min="2" max="100" value="{{ settings.agy_weekly_burn_per_5h_pct }}" />
-            </div>
-            <div>
-              <label for="agy_pre_reset_weekly_minutes">Finální sprint před týd. resetem (min)</label>
-              <input id="agy_pre_reset_weekly_minutes" name="agy_pre_reset_weekly_minutes" type="number" min="0" max="1440" value="{{ settings.agy_pre_reset_weekly_minutes }}" />
             </div>
             <div>
               <label for="default_provider">Výchozí provider</label>
@@ -482,18 +447,62 @@
                 <option value="claude-api" {% if settings.default_provider == 'claude-api' %}selected{% endif %}>claude-api</option>
               </select>
             </div>
-            <div>
-              <label for="agy_model">Model pro agy CLI</label>
-              <select id="agy_model" name="agy_model">
-                <option value="auto" {% if settings.agy_model == 'auto' %}selected{% endif %}>auto (podle urgence expirace Gemini / Claude)</option>
-                <option value="gemini-helium-xhigh" {% if settings.agy_model == 'gemini-helium-xhigh' %}selected{% endif %}>gemini-helium-xhigh</option>
-                <option value="gemini-helium-high" {% if settings.agy_model == 'gemini-helium-high' %}selected{% endif %}>gemini-helium-high</option>
-                <option value="gemini-helium-medium" {% if settings.agy_model == 'gemini-helium-medium' %}selected{% endif %}>gemini-helium-medium</option>
-                <option value="gemini-4-neon-high" {% if settings.agy_model == 'gemini-4-neon-high' %}selected{% endif %}>gemini-4-neon-high</option>
-                <option value="gemini-4-hydrogen-high" {% if settings.agy_model == 'gemini-4-hydrogen-high' %}selected{% endif %}>gemini-4-hydrogen-high</option>
-                <option value="claude-sonnet-5-5-high" {% if settings.agy_model == 'claude-sonnet-5-5-high' %}selected{% endif %}>claude-sonnet-5-5-high</option>
-                <option value="claude-opus-5-5-high" {% if settings.agy_model == 'claude-opus-5-5-high' %}selected{% endif %}>claude-opus-5-5-high</option>
+          </div>
+
+          <h3 style="margin-top:18px;">3. Oddělené nastavení poolů (SSOT v agy-quota)</h3>
+          <div class="grid-2">
+            <div class="subcard">
+              <h4 style="margin-bottom:6px;">Gemini pool</h4>
+              <label for="agy_gemini_model">Model pro Gemini pool</label>
+              <select id="agy_gemini_model" name="agy_gemini_model">
+                {% for m in available_models.get('gemini', []) %}
+                <option value="{{ m }}" {% if settings.agy_gemini_model == m %}selected{% endif %}>{{ m }}</option>
+                {% endfor %}
+                {% if settings.agy_gemini_model and settings.agy_gemini_model not in available_models.get('gemini', []) %}
+                <option value="{{ settings.agy_gemini_model }}" selected>{{ settings.agy_gemini_model }} (vlastní)</option>
+                {% endif %}
               </select>
+              <label class="check-label" style="margin-top:12px;">
+                <input type="checkbox" id="agy_gemini_day_protect_5h" {% if settings.agy_gemini_day_protect_5h != '0' %}checked{% endif %} />
+                <span>Chránit 5h rezervu přes den</span>
+              </label>
+              <label for="agy_gemini_day_5h_reserve_pct">Denní 5h rezerva X1 (%)</label>
+              <input id="agy_gemini_day_5h_reserve_pct" type="number" min="0" max="100" value="{{ settings.agy_gemini_day_5h_reserve_pct }}" />
+              <label class="check-label" style="margin-top:12px;">
+                <input type="checkbox" id="agy_gemini_night_drain_enabled" {% if settings.agy_gemini_night_drain_enabled != '0' %}checked{% endif %} />
+                <span>Povolit noční drain, kotvu a sprint</span>
+              </label>
+              <label for="agy_gemini_weekly_pct_per_day">Týdenní rezerva uživatele (% / den)</label>
+              <input id="agy_gemini_weekly_pct_per_day" type="number" step="0.5" min="0" max="100" value="{{ settings.agy_gemini_weekly_pct_per_day }}" />
+              <label for="agy_gemini_weekly_anchor_time">Kotva 7d okna (HH:MM, prázdné = střed noci, off = vypnuto)</label>
+              <input id="agy_gemini_weekly_anchor_time" type="text" value="{{ settings.agy_gemini_weekly_anchor_time }}" placeholder="např. 02:30 nebo off" />
+            </div>
+
+            <div class="subcard">
+              <h4 style="margin-bottom:6px;">Claude pool</h4>
+              <label for="agy_claude_model">Model pro Claude pool</label>
+              <select id="agy_claude_model" name="agy_claude_model">
+                {% for m in available_models.get('claude', []) %}
+                <option value="{{ m }}" {% if settings.agy_claude_model == m %}selected{% endif %}>{{ m }}</option>
+                {% endfor %}
+                {% if settings.agy_claude_model and settings.agy_claude_model not in available_models.get('claude', []) %}
+                <option value="{{ settings.agy_claude_model }}" selected>{{ settings.agy_claude_model }} (vlastní)</option>
+                {% endif %}
+              </select>
+              <label class="check-label" style="margin-top:12px;">
+                <input type="checkbox" id="agy_claude_day_protect_5h" {% if settings.agy_claude_day_protect_5h != '0' %}checked{% endif %} />
+                <span>Chránit 5h rezervu přes den</span>
+              </label>
+              <label for="agy_claude_day_5h_reserve_pct">Denní 5h rezerva X1 (%)</label>
+              <input id="agy_claude_day_5h_reserve_pct" type="number" min="0" max="100" value="{{ settings.agy_claude_day_5h_reserve_pct }}" />
+              <label class="check-label" style="margin-top:12px;">
+                <input type="checkbox" id="agy_claude_night_drain_enabled" {% if settings.agy_claude_night_drain_enabled != '0' %}checked{% endif %} />
+                <span>Povolit noční drain, kotvu a sprint</span>
+              </label>
+              <label for="agy_claude_weekly_pct_per_day">Týdenní rezerva uživatele (% / den)</label>
+              <input id="agy_claude_weekly_pct_per_day" type="number" step="0.5" min="0" max="100" value="{{ settings.agy_claude_weekly_pct_per_day }}" />
+              <label for="agy_claude_weekly_anchor_time">Kotva 7d okna (HH:MM, prázdné = střed noci, off = vypnuto)</label>
+              <input id="agy_claude_weekly_anchor_time" type="text" value="{{ settings.agy_claude_weekly_anchor_time }}" placeholder="např. 02:30 nebo off" />
             </div>
           </div>
 
@@ -503,16 +512,11 @@
               <input type="checkbox" id="auto_idle_enabled" {% if settings.auto_idle_enabled == '1' %}checked{% endif %} />
               <span>Povolit autonomní práci při volné kvótě (<code>00_Inbox/</code> &rarr; náhodná nedotčená sekce aktivních předmětů)</span>
             </label>
-            <label class="check-label">
-              <input type="checkbox" id="agy_conserve_claude" {% if settings.agy_conserve_claude == '1' %}checked{% endif %} />
-              <span>Šetřit Claude pool primárně na ruční práci (dočerpávat Claude až v posledních 24 h před jeho týdenním resetem)</span>
-            </label>
             <p class="muted" style="margin:0;">
-              Systémové návrhy (Tier 3 sandbox &amp; GitOps deploy) se nyní spravují v nadřazeném <a href="{{ evolver_url }}" style="color:#38bdf8;">GitOps Evolveru (:3050)</a>.
+              Systémové návrhy (sandbox &amp; GitOps deploy, oddělený Účet B) se spravují v nadřazeném <a href="{{ evolver_url }}" style="color:#38bdf8;">GitOps Evolveru (:3050)</a>.
             </p>
           </div>
 
-          <input type="hidden" id="agy_drain_window" value="{{ settings.agy_drain_window }}" />
           <div class="btn-row">
             <button type="submit" class="btn btn-primary">Uložit nastavení</button>
           </div>
@@ -733,20 +737,22 @@
         activeSubjectsVal = subjectCbs.filter((cb) => cb.checked).map((cb) => cb.value);
       }
       const payload = {
-        agy_active_window: document.getElementById("agy_active_window").value,
-        agy_5h_reset_anchor: document.getElementById("agy_5h_reset_anchor").value,
-        agy_5h_anchor_idle_action: document.getElementById("agy_5h_anchor_idle_action").value,
-        agy_daytime_5h_reserve_pct: document.getElementById("agy_daytime_5h_reserve_pct").value,
-        agy_pre_reset_5h_minutes: document.getElementById("agy_pre_reset_5h_minutes").value,
-        agy_pre_reset_5h_floor_pct: document.getElementById("agy_pre_reset_5h_floor_pct").value,
-        agy_weekly_daily_reserve_pct: document.getElementById("agy_weekly_daily_reserve_pct").value,
-        agy_weekly_extra_buffer_days: document.getElementById("agy_weekly_extra_buffer_days").value,
-        agy_weekly_burn_per_5h_pct: document.getElementById("agy_weekly_burn_per_5h_pct").value,
-        agy_pre_reset_weekly_minutes: document.getElementById("agy_pre_reset_weekly_minutes").value,
+        agy_night_window: document.getElementById("agy_night_window").value,
+        agy_pool_mode: document.getElementById("agy_pool_mode").value,
+        agy_gemini_model: document.getElementById("agy_gemini_model").value,
+        agy_gemini_day_protect_5h: document.getElementById("agy_gemini_day_protect_5h").checked,
+        agy_gemini_day_5h_reserve_pct: document.getElementById("agy_gemini_day_5h_reserve_pct").value,
+        agy_gemini_night_drain_enabled: document.getElementById("agy_gemini_night_drain_enabled").checked,
+        agy_gemini_weekly_pct_per_day: document.getElementById("agy_gemini_weekly_pct_per_day").value,
+        agy_gemini_weekly_anchor_time: document.getElementById("agy_gemini_weekly_anchor_time").value,
+        agy_claude_model: document.getElementById("agy_claude_model").value,
+        agy_claude_day_protect_5h: document.getElementById("agy_claude_day_protect_5h").checked,
+        agy_claude_day_5h_reserve_pct: document.getElementById("agy_claude_day_5h_reserve_pct").value,
+        agy_claude_night_drain_enabled: document.getElementById("agy_claude_night_drain_enabled").checked,
+        agy_claude_weekly_pct_per_day: document.getElementById("agy_claude_weekly_pct_per_day").value,
+        agy_claude_weekly_anchor_time: document.getElementById("agy_claude_weekly_anchor_time").value,
         auto_idle_enabled: document.getElementById("auto_idle_enabled").checked,
-        agy_conserve_claude: document.getElementById("agy_conserve_claude").checked,
-        default_provider: document.getElementById("default_provider").value,
-        agy_model: document.getElementById("agy_model").value
+        default_provider: document.getElementById("default_provider").value
       };
       if (activeSubjectsVal !== undefined) {
         payload.active_subjects = activeSubjectsVal;
@@ -756,11 +762,12 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         showFlash("Nastavení uloženo.");
         setTimeout(() => location.reload(), 600);
       } else {
-        showFlash("Uložení nastavení selhalo.");
+        showFlash("Uložení nastavení selhalo: " + (data.detail || res.statusText));
       }
     });
 

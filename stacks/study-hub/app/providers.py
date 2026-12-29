@@ -137,8 +137,11 @@ def select_agy_model(
     requested_model: str,
     usage: dict[str, Any],
     preferred_pool: str | None = None,
+    *,
+    default_gemini_model: str = "gemini-helium-high",
+    default_claude_model: str = "claude-sonnet-5-5-high",
 ) -> str:
-    """Resolve agy model automatically from quota pools (or scheduler's preferred drain pool)."""
+    """Offline fallback model resolver (SSOT routing lives in agy-quota)."""
     req = (requested_model or "").strip()
     if req and req.lower() != "auto":
         return req
@@ -149,19 +152,19 @@ def select_agy_model(
     c_wk = usage.get("claude_weekly_pct")
 
     if preferred_pool == "claude":
-        c_viable = (c_5h is None or c_5h >= 2) and (c_wk is None or c_wk >= 2)
+        c_viable = (c_5h is None or c_5h >= 5) and (c_wk is None or c_wk >= 5)
         if c_viable:
-            return "claude-sonnet-5-5-high"
+            return default_claude_model
     elif preferred_pool == "gemini":
-        g_viable = (g_5h is None or g_5h >= 2) and (g_wk is None or g_wk >= 2)
+        g_viable = (g_5h is None or g_5h >= 5) and (g_wk is None or g_wk >= 5)
         if g_viable:
-            return "gemini-4-neon-high"
+            return default_gemini_model
 
     gemini_low = (g_5h is not None and g_5h < 5) or (g_wk is not None and g_wk < 5)
     claude_ok = (c_5h is None or c_5h >= 5) and (c_wk is None or c_wk >= 5)
     if gemini_low and claude_ok:
-        return "claude-sonnet-5-5-high"
-    return "gemini-4-neon-high"
+        return default_claude_model
+    return default_gemini_model
 
 
 def build_vault_catalog(wt_path: Path) -> str:
@@ -337,8 +340,8 @@ class AgyCliProvider:
 
     name = "agy"
 
-    def __init__(self, model: str = "auto", preferred_pool: str | None = None):
-        self.model = (model or "auto").strip()
+    def __init__(self, model: str = "gemini-helium-high", preferred_pool: str | None = None):
+        self.model = (model or "gemini-helium-high").strip()
         self.preferred_pool = preferred_pool
 
     def run(self, ctx: ProviderContext, on_log: LogCallback) -> ProviderResult:
@@ -348,13 +351,17 @@ class AgyCliProvider:
                 "Antigravity CLI ('agy') is not installed or not in PATH inside Study Hub container."
             )
 
-        usage = parse_agy_usage()
-        chosen_model = select_agy_model(self.model, usage, preferred_pool=self.preferred_pool)
-        on_log(
-            f"[agy] Selected model: {chosen_model} (preferred_pool={self.preferred_pool or 'auto'}, "
-            f"gemini 5h={usage.get('gemini_5h_pct')}%/wk={usage.get('gemini_weekly_pct')}%, "
-            f"claude 5h={usage.get('claude_5h_pct')}%/wk={usage.get('claude_weekly_pct')}%)"
-        )
+        if self.model and self.model.lower() != "auto":
+            chosen_model = self.model
+            on_log(f"[agy] Selected model: {chosen_model} (pool={self.preferred_pool or 'direct'})")
+        else:
+            usage = parse_agy_usage()
+            chosen_model = select_agy_model(self.model, usage, preferred_pool=self.preferred_pool)
+            on_log(
+                f"[agy] Selected model: {chosen_model} (pool={self.preferred_pool or 'auto'}, offline fallback, "
+                f"gemini 5h={usage.get('gemini_5h_pct')}%/wk={usage.get('gemini_weekly_pct')}%, "
+                f"claude 5h={usage.get('claude_5h_pct')}%/wk={usage.get('claude_weekly_pct')}%)"
+            )
 
         pass1_prompt = _pass1_instructions(ctx, max_extracted_chars=24000)
         pdf_files = [p for p in ctx.attachment_files if p.suffix.lower() == ".pdf"]

@@ -90,12 +90,18 @@ class StudyWorker:
                 print(f"[study-worker] agy-quota status fallback: {exc}", flush=True)
         return offline_fallback_status(settings, now=now)
 
-    def _get_provider(self, provider_name: str, preferred_pool: str | None = None) -> Any:
+    def _get_provider(
+        self,
+        provider_name: str,
+        preferred_pool: str | None = None,
+        chosen_model: str | None = None,
+    ) -> Any:
         if provider_name in self.providers_override:
             return self.providers_override[provider_name]
         if provider_name == "agy":
+            model = (chosen_model or "").strip() or self.db.get_setting("agy_gemini_model", "gemini-helium-high")
             return AgyCliProvider(
-                model=self.db.get_setting("agy_model", "auto"),
+                model=model,
                 preferred_pool=preferred_pool,
             )
         if provider_name == "gemini-api":
@@ -209,18 +215,27 @@ class StudyWorker:
         status = self.get_quota_status(now=now)
         return bool((status.get("schedule") or {}).get("can_drain"))
 
-    def run_job(self, job_id: int, *, preferred_pool: str | None = None) -> dict[str, Any] | None:
+    def run_job(
+        self,
+        job_id: int,
+        *,
+        preferred_pool: str | None = None,
+        chosen_model: str | None = None,
+    ) -> dict[str, Any] | None:
         """Claim and execute a single study job synchronously (safe for executor or unit tests)."""
         if not self.db.claim_job(job_id):
             return self.db.get_job(job_id)
 
         job = self.db.get_job(job_id)
         assert job is not None
+        meta_parts = [job["job_type"], job["provider"]]
+        if preferred_pool:
+            meta_parts.append(f"pool={preferred_pool}")
+        if chosen_model:
+            meta_parts.append(f"model={chosen_model}")
         self.db.append_job_log(
             job_id,
-            f"[study-worker] Claimed job #{job_id} ({job['job_type']} / {job['provider']}"
-            + (f" / pool={preferred_pool}" if preferred_pool else "")
-            + ")",
+            f"[study-worker] Claimed job #{job_id} ({' / '.join(meta_parts)})",
         )
 
         tmp_job_dir = self.vault.work_dir / "tmp" / f"job-{job_id}"
@@ -269,7 +284,11 @@ class StudyWorker:
                 )
 
                 active_provider_name = job["provider"]
-                provider = self._get_provider(active_provider_name, preferred_pool=preferred_pool)
+                provider = self._get_provider(
+                    active_provider_name,
+                    preferred_pool=preferred_pool,
+                    chosen_model=chosen_model,
+                )
                 try:
                     res = provider.run(ctx, lambda line: self.db.append_job_log(job_id, line))
                 except QuotaOrAuthError as q_err:
@@ -399,16 +418,11 @@ class StudyWorker:
                 "target_path": rel,
             }
 
-        # Anchor trigger check: if user configured anchor action == 'sandbox' or 'none', let evolver-worker take it.
-        if schedule.get("is_anchor_trigger"):
-            anchor_act = str(settings.get("agy_5h_anchor_idle_action", "review")).strip().lower()
-            if anchor_act in {"none", "sandbox"}:
-                return None
-
         # Priority 2: Random untouched note/section audit across active subjects.
+        # Allow stale re-audits only during the last-night sprint (weekly anchor runs untouched work only).
         return self.vault.plan_note_audit_job(
             schedule_mode="drain",
-            allow_stale_recheck=(schedule.get("reason") == "weekly_pre_reset_sprint"),
+            allow_stale_recheck=bool(schedule.get("is_last_night_sprint")),
         )
 
     def spawn_autonomous_idle_job(
@@ -426,6 +440,7 @@ class StudyWorker:
         tier: int,
         require_drain: bool,
         fallback_pool: str | None = None,
+        fallback_model: str | None = None,
     ) -> bool:
         if job["provider"] == "agy" and self.quota_client.enabled:
             try:
@@ -442,11 +457,12 @@ class StudyWorker:
                 return False
             lease_id = (acq.get("lease") or {}).get("lease_id")
             pool = str(acq.get("recommended_pool") or fallback_pool or "gemini")
+            model = str(acq.get("recommended_model") or fallback_model or "") or None
             with LeaseKeeper(self.quota_client, lease_id, ttl_sec=1200):
-                self.run_job(job["id"], preferred_pool=pool)
+                self.run_job(job["id"], preferred_pool=pool, chosen_model=model)
             return True
 
-        self.run_job(job["id"], preferred_pool=fallback_pool)
+        self.run_job(job["id"], preferred_pool=fallback_pool, chosen_model=fallback_model)
         return True
 
     def process_once(self, now: datetime | None = None) -> int:
@@ -463,7 +479,15 @@ class StudyWorker:
         lease_blocked_drain = False
         for job in self.db.list_queued_jobs():
             if job["schedule_mode"] != "drain":
-                if self._run_with_optional_lease(job, tier=0, require_drain=False, fallback_pool="gemini"):
+                imm_pool = str(schedule.get("recommended_immediate_pool") or "gemini")
+                imm_model = str(schedule.get("recommended_immediate_model") or "") or None
+                if self._run_with_optional_lease(
+                    job,
+                    tier=0,
+                    require_drain=False,
+                    fallback_pool=imm_pool,
+                    fallback_model=imm_model,
+                ):
                     processed += 1
             else:
                 if processed > 0:
@@ -471,7 +495,14 @@ class StudyWorker:
                     schedule = status.get("schedule") or {}
                 if schedule.get("can_drain"):
                     pref_pool = str(schedule.get("recommended_drain_pool") or "gemini")
-                    if self._run_with_optional_lease(job, tier=1, require_drain=True, fallback_pool=pref_pool):
+                    pref_model = str(schedule.get("recommended_drain_model") or "") or None
+                    if self._run_with_optional_lease(
+                        job,
+                        tier=1,
+                        require_drain=True,
+                        fallback_pool=pref_pool,
+                        fallback_model=pref_model,
+                    ):
                         processed += 1
                     else:
                         lease_blocked_drain = True
@@ -480,6 +511,7 @@ class StudyWorker:
             plan = self._plan_autonomous_idle_job(schedule, quota_settings=status.get("settings"))
             if plan is not None:
                 pref_pool = str(schedule.get("recommended_drain_pool") or "gemini")
+                pref_model = str(schedule.get("recommended_drain_model") or "") or None
                 if self.quota_client.enabled:
                     try:
                         acq = self.quota_client.acquire_lease(
@@ -494,15 +526,16 @@ class StudyWorker:
                     if acq.get("granted"):
                         lease_id = (acq.get("lease") or {}).get("lease_id")
                         pool = str(acq.get("recommended_pool") or pref_pool)
+                        model = str(acq.get("recommended_model") or pref_model or "") or None
                         with LeaseKeeper(self.quota_client, lease_id, ttl_sec=1200):
                             idle_job = self.db.create_job(**plan)
-                            self.run_job(idle_job["id"], preferred_pool=pool)
+                            self.run_job(idle_job["id"], preferred_pool=pool, chosen_model=model)
                         processed += 1
                     else:
                         lease_blocked_drain = True
                 else:
                     idle_job = self.db.create_job(**plan)
-                    self.run_job(idle_job["id"], preferred_pool=pref_pool)
+                    self.run_job(idle_job["id"], preferred_pool=pref_pool, chosen_model=pref_model)
                     processed += 1
 
         trigger_active = (

@@ -1,4 +1,4 @@
-"""FastAPI service for central agy quota scheduling and mutual-exclusion worker leases."""
+"""FastAPI service for per-account agy quota scheduling, model selection, and leases."""
 
 from __future__ import annotations
 
@@ -19,7 +19,13 @@ except ImportError:
 
 from app.agy_cli import check_agy_status, ensure_agy_nosync_links, parse_agy_usage
 from app.leases import QuotaStore
-from app.quota import evaluate_agy_schedule, invert_time_window as _invert_window
+from app.quota import (
+    AVAILABLE_MODELS,
+    VALID_POOL_MODES,
+    evaluate_agy_schedule,
+    parse_hhmm,
+    parse_window_endpoints,
+)
 
 
 def _bool_setting_str(val: bool | str) -> str:
@@ -28,26 +34,59 @@ def _bool_setting_str(val: bool | str) -> str:
     return "1" if str(val).strip().lower() in {"1", "true", "yes", "on"} else "0"
 
 
+def _clamp_int_str(raw: int | float | str, lo: int = 0, hi: int = 100) -> str:
+    try:
+        val = int(float(str(raw).strip()))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Expected integer value, got {raw!r}") from exc
+    return str(max(lo, min(hi, val)))
+
+
+def _clamp_float_str(raw: int | float | str, lo: float = 0.0, hi: float = 100.0) -> str:
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Expected numeric value, got {raw!r}") from exc
+    clamped = max(lo, min(hi, val))
+    return str(int(clamped)) if clamped.is_integer() else str(round(clamped, 2))
+
+
+def _validate_anchor_time(raw: str) -> str:
+    text = raw.strip().lower()
+    if not text:
+        return ""
+    if text == "off":
+        return "off"
+    parsed = parse_hhmm(text)
+    if parsed is None:
+        raise ValueError(f"Invalid weekly anchor time {raw!r}; expected '', 'off', or 'HH:MM'.")
+    return f"{parsed.hour:02d}:{parsed.minute:02d}"
+
+
+# ----------------------------------------------------------------------
+# Module-scope Pydantic request models
+# ----------------------------------------------------------------------
 class QuotaSettingsBody(BaseModel):
-    agy_active_window: str | None = None
-    agy_drain_window: str | None = None
-    agy_daytime_5h_reserve_pct: int | str | None = None
-    agy_5h_reset_anchor: str | None = None
-    agy_5h_anchor_idle_action: str | None = None
-    agy_pre_reset_5h_minutes: int | str | None = None
-    agy_pre_reset_5h_floor_pct: int | str | None = None
-    agy_weekly_daily_reserve_pct: float | str | None = None
-    agy_weekly_extra_buffer_days: float | str | None = None
-    agy_weekly_burn_per_5h_pct: float | str | None = None
-    agy_pre_reset_weekly_minutes: int | str | None = None
-    agy_conserve_claude: bool | str | None = None
-    agy_model: str | None = None
+    agy_night_window: str | None = None
+    agy_pool_mode: str | None = None
     drain_trigger_requested: bool | str | None = None
+    agy_gemini_model: str | None = None
+    agy_gemini_day_protect_5h: bool | str | None = None
+    agy_gemini_day_5h_reserve_pct: int | float | str | None = None
+    agy_gemini_night_drain_enabled: bool | str | None = None
+    agy_gemini_weekly_pct_per_day: int | float | str | None = None
+    agy_gemini_weekly_anchor_time: str | None = None
+    agy_claude_model: str | None = None
+    agy_claude_day_protect_5h: bool | str | None = None
+    agy_claude_day_5h_reserve_pct: int | float | str | None = None
+    agy_claude_night_drain_enabled: bool | str | None = None
+    agy_claude_weekly_pct_per_day: int | float | str | None = None
+    agy_claude_weekly_anchor_time: str | None = None
 
 
 class LeaseAcquireBody(BaseModel):
     consumer: str
-    tier: int = 1  # 0=manual/immediate, 1=study drain queue, 2=study idle, 3=system proposal
+    tier: int = 1
     job_ref: str = ""
     ttl_sec: int = 900
     require_drain: bool | None = None
@@ -90,6 +129,15 @@ class QuotaServiceContext:
     def current_now(self) -> datetime | None:
         return self.now_provider() if self.now_provider is not None else None
 
+    def evaluate(self, usage: dict[str, Any], settings: dict[str, str], now: datetime | None) -> Any:
+        return evaluate_agy_schedule(
+            usage,
+            settings,
+            now=now,
+            default_gemini_model=self.store.default_settings["agy_gemini_model"],
+            default_claude_model=self.store.default_settings["agy_claude_model"],
+        )
+
     def try_acquire_lease(
         self,
         *,
@@ -110,52 +158,56 @@ class QuotaServiceContext:
         # Fast-reject when another lease is already active without spawning `agy usage` CLI.
         existing = self.store.get_active_lease(now=now)
         if existing is not None:
-            cached_decision = evaluate_agy_schedule(self.get_usage(force_refresh=False), settings, now=now)
+            cached_decision = self.evaluate(self.get_usage(force_refresh=False), settings, now)
+            rec_pool = cached_decision.recommended_drain_pool if need_drain else cached_decision.recommended_immediate_pool
+            rec_model = (
+                cached_decision.recommended_drain_model if need_drain else cached_decision.recommended_immediate_model
+            )
             return {
                 "granted": False,
                 "reason": f"lease_held_by_{existing['consumer']}_tier_{existing['tier']}",
                 "lease": None,
                 "active_lease": existing,
                 "schedule": cached_decision.to_dict(),
-                "recommended_pool": cached_decision.recommended_drain_pool,
+                "recommended_pool": rec_pool,
+                "recommended_model": rec_model,
             }
 
         usage = self.get_usage(force_refresh=True)
-        decision = evaluate_agy_schedule(usage, settings, now=now)
+        decision = self.evaluate(usage, settings, now)
 
-        if need_drain and not decision.can_drain:
-            return {
-                "granted": False,
-                "reason": f"drain_blocked:{decision.reason}",
-                "lease": None,
-                "active_lease": None,
-                "schedule": decision.to_dict(),
-                "recommended_pool": decision.recommended_drain_pool,
-            }
-
-        if clamped_tier == 0:
-            g = decision.pools["gemini"]
-            c = decision.pools["claude"]
-            if not g.can_run_immediate and not c.can_run_immediate:
+        if need_drain:
+            if not decision.can_drain:
+                return {
+                    "granted": False,
+                    "reason": f"drain_blocked:{decision.reason}",
+                    "lease": None,
+                    "active_lease": None,
+                    "schedule": decision.to_dict(),
+                    "recommended_pool": decision.recommended_drain_pool,
+                    "recommended_model": decision.recommended_drain_model,
+                }
+            chosen_pool = decision.recommended_drain_pool
+            chosen_model = decision.recommended_drain_model
+        else:
+            if not decision.can_run_immediate:
                 return {
                     "granted": False,
                     "reason": "all_pools_exhausted",
                     "lease": None,
                     "active_lease": None,
                     "schedule": decision.to_dict(),
-                    "recommended_pool": decision.recommended_drain_pool,
+                    "recommended_pool": decision.recommended_immediate_pool,
+                    "recommended_model": decision.recommended_immediate_model,
                 }
-            g_low = (g.five_hour_pct is not None and g.five_hour_pct < 5) or (
-                g.weekly_pct is not None and g.weekly_pct < 5
-            )
-            chosen_pool = "claude" if (g_low and c.can_run_immediate) else "gemini"
-        else:
-            chosen_pool = decision.recommended_drain_pool
+            chosen_pool = decision.recommended_immediate_pool
+            chosen_model = decision.recommended_immediate_model
 
         granted, lease_row, reason = self.store.acquire_lease(
             consumer=clean_consumer,
             tier=clamped_tier,
             pool=chosen_pool,
+            model=chosen_model,
             job_ref=job_ref.strip(),
             ttl_sec=ttl_sec,
             now=now,
@@ -167,6 +219,7 @@ class QuotaServiceContext:
             "active_lease": lease_row,
             "schedule": decision.to_dict(),
             "recommended_pool": chosen_pool,
+            "recommended_model": chosen_model,
         }
 
 
@@ -177,6 +230,8 @@ def create_context(
     home_dir: Path | str | None = None,
     usage_fetcher: Callable[[], dict[str, Any]] | None = None,
     now_provider: Callable[[], datetime | None] | None = None,
+    default_gemini_model: str | None = None,
+    default_claude_model: str | None = None,
 ) -> QuotaServiceContext:
     d_dir = Path(data_dir or os.environ.get("AGY_QUOTA_DATA_DIR", "/data"))
     w_dir = Path(work_dir or os.environ.get("AGY_QUOTA_WORK_DIR", "/work"))
@@ -185,7 +240,11 @@ def create_context(
     w_dir.mkdir(parents=True, exist_ok=True)
     h_dir.mkdir(parents=True, exist_ok=True)
     ensure_agy_nosync_links(h_dir, w_dir)
-    store = QuotaStore(d_dir / "quota.db")
+    store = QuotaStore(
+        d_dir / "quota.db",
+        default_gemini_model=default_gemini_model,
+        default_claude_model=default_claude_model,
+    )
     return QuotaServiceContext(
         store=store,
         home_dir=h_dir,
@@ -199,7 +258,7 @@ def create_app(ctx: QuotaServiceContext | None = None) -> Any:
     if FastAPI is None:
         raise RuntimeError("FastAPI is not installed in this Python environment.")
     svc = ctx or create_context()
-    app = FastAPI(title="Testudines agy-quota", version="1.0.0")
+    app = FastAPI(title="Testudines agy-quota", version="2.0.0")
     app.state.svc = svc
 
     @app.get("/api/health")
@@ -220,7 +279,7 @@ def create_app(ctx: QuotaServiceContext | None = None) -> Any:
         agy_info = check_agy_status(home_dir=svc.home_dir, include_usage=False)
         usage = svc.get_usage(force_refresh=force_refresh)
         agy_info["usage"] = usage
-        decision = evaluate_agy_schedule(usage, settings, now=now)
+        decision = svc.evaluate(usage, settings, now)
         lease = svc.store.get_active_lease(now=now)
         return {
             "agy": agy_info,
@@ -228,51 +287,64 @@ def create_app(ctx: QuotaServiceContext | None = None) -> Any:
             "settings": settings,
             "schedule": decision.to_dict(),
             "active_lease": lease,
+            "available_models": AVAILABLE_MODELS,
         }
 
     @app.get("/api/quota/settings")
     def get_settings() -> dict[str, Any]:
-        return {"settings": svc.store.get_all_settings()}
+        return {
+            "settings": svc.store.get_all_settings(),
+            "available_models": AVAILABLE_MODELS,
+        }
 
     @app.post("/api/quota/settings")
     def update_settings(body: QuotaSettingsBody) -> dict[str, Any]:
         updates: dict[str, str] = {}
-        if body.agy_active_window is not None:
-            aw = body.agy_active_window.strip()
-            updates["agy_active_window"] = aw
-            inv = _invert_window(aw)
-            if inv and body.agy_drain_window is None:
-                updates["agy_drain_window"] = inv
-        if body.agy_drain_window is not None:
-            dw = body.agy_drain_window.strip()
-            updates["agy_drain_window"] = dw
-            inv = _invert_window(dw)
-            if inv and body.agy_active_window is None:
-                updates["agy_active_window"] = inv
+        try:
+            if body.agy_night_window is not None:
+                nw = body.agy_night_window.strip()
+                if parse_window_endpoints(nw) is None:
+                    raise ValueError(f"Invalid agy_night_window {nw!r}; expected 'HH:MM-HH:MM'.")
+                updates["agy_night_window"] = nw
 
-        for field_name in (
-            "agy_daytime_5h_reserve_pct",
-            "agy_5h_reset_anchor",
-            "agy_5h_anchor_idle_action",
-            "agy_pre_reset_5h_minutes",
-            "agy_pre_reset_5h_floor_pct",
-            "agy_weekly_daily_reserve_pct",
-            "agy_weekly_extra_buffer_days",
-            "agy_weekly_burn_per_5h_pct",
-            "agy_pre_reset_weekly_minutes",
-            "agy_model",
-        ):
-            val = getattr(body, field_name)
-            if val is not None:
-                updates[field_name] = str(val).strip()
+            if body.agy_pool_mode is not None:
+                mode = body.agy_pool_mode.strip().lower()
+                if mode not in VALID_POOL_MODES:
+                    raise ValueError(f"Invalid agy_pool_mode {mode!r}; expected one of {VALID_POOL_MODES}.")
+                updates["agy_pool_mode"] = mode
 
-        for bool_field in ("agy_conserve_claude", "drain_trigger_requested"):
-            val = getattr(body, bool_field)
-            if val is not None:
-                updates[bool_field] = _bool_setting_str(val)
+            if body.drain_trigger_requested is not None:
+                updates["drain_trigger_requested"] = _bool_setting_str(body.drain_trigger_requested)
+
+            for pool in ("gemini", "claude"):
+                model_val = getattr(body, f"agy_{pool}_model")
+                if model_val is not None:
+                    clean_model = str(model_val).strip()
+                    if not clean_model:
+                        raise ValueError(f"agy_{pool}_model cannot be empty.")
+                    updates[f"agy_{pool}_model"] = clean_model
+
+                for bool_suffix in ("day_protect_5h", "night_drain_enabled"):
+                    b_val = getattr(body, f"agy_{pool}_{bool_suffix}")
+                    if b_val is not None:
+                        updates[f"agy_{pool}_{bool_suffix}"] = _bool_setting_str(b_val)
+
+                reserve_val = getattr(body, f"agy_{pool}_day_5h_reserve_pct")
+                if reserve_val is not None:
+                    updates[f"agy_{pool}_day_5h_reserve_pct"] = _clamp_int_str(reserve_val, 0, 100)
+
+                weekly_val = getattr(body, f"agy_{pool}_weekly_pct_per_day")
+                if weekly_val is not None:
+                    updates[f"agy_{pool}_weekly_pct_per_day"] = _clamp_float_str(weekly_val, 0.0, 100.0)
+
+                anchor_val = getattr(body, f"agy_{pool}_weekly_anchor_time")
+                if anchor_val is not None:
+                    updates[f"agy_{pool}_weekly_anchor_time"] = _validate_anchor_time(anchor_val)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         merged = svc.store.set_settings_bulk(updates)
-        return {"settings": merged}
+        return {"settings": merged, "available_models": AVAILABLE_MODELS}
 
     @app.post("/api/quota/invalidate")
     def invalidate_cache() -> dict[str, str]:

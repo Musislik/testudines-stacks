@@ -9,15 +9,36 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from evolver.db import EvolverDatabase
-from evolver.quota_client import QuotaClient
+from evolver.quota_client import AVAILABLE_MODELS, QuotaClient, offline_fallback_status
 from evolver.sandbox import DeployerClient, SandboxManager
 from evolver.targets import PROTECTED_STACKS, get_target, list_targets, parse_allowed_stacks
+
+QUOTA_BOOL_FIELDS = (
+    "agy_gemini_day_protect_5h",
+    "agy_gemini_night_drain_enabled",
+    "agy_claude_day_protect_5h",
+    "agy_claude_night_drain_enabled",
+)
+
+QUOTA_VALUE_FIELDS = (
+    "agy_night_window",
+    "agy_pool_mode",
+    "agy_gemini_model",
+    "agy_gemini_day_5h_reserve_pct",
+    "agy_gemini_weekly_pct_per_day",
+    "agy_gemini_weekly_anchor_time",
+    "agy_claude_model",
+    "agy_claude_day_5h_reserve_pct",
+    "agy_claude_weekly_pct_per_day",
+    "agy_claude_weekly_anchor_time",
+)
 
 
 # ----------------------------------------------------------------------
@@ -52,14 +73,26 @@ class ProposalRejectBody(BaseModel):
 
 class EvolverSettingsBody(BaseModel):
     sandbox_enabled: bool | str | None = None
-    sandbox_window: str | None = None
     sandbox_cooldown_hours: float | str | None = None
     sandbox_max_pending: int | str | None = None
     default_provider: str | None = None
-    agy_model: str | None = None
     gemini_model: str | None = None
     claude_model: str | None = None
     default_target: str | None = None
+    agy_night_window: str | None = None
+    agy_pool_mode: str | None = None
+    agy_gemini_model: str | None = None
+    agy_gemini_day_protect_5h: bool | str | None = None
+    agy_gemini_day_5h_reserve_pct: int | float | str | None = None
+    agy_gemini_night_drain_enabled: bool | str | None = None
+    agy_gemini_weekly_pct_per_day: int | float | str | None = None
+    agy_gemini_weekly_anchor_time: str | None = None
+    agy_claude_model: str | None = None
+    agy_claude_day_protect_5h: bool | str | None = None
+    agy_claude_day_5h_reserve_pct: int | float | str | None = None
+    agy_claude_night_drain_enabled: bool | str | None = None
+    agy_claude_weekly_pct_per_day: int | float | str | None = None
+    agy_claude_weekly_anchor_time: str | None = None
 
 
 def _bool_setting_str(val: bool | str) -> str:
@@ -111,7 +144,7 @@ def create_context(
     w_dir.mkdir(parents=True, exist_ok=True)
     db = EvolverDatabase(d_dir / "evolver.db", default_provider=os.environ.get("DEFAULT_PROVIDER", "agy"))
 
-    q_url = quota_url if quota_url is not None else os.environ.get("AGY_QUOTA_URL", "http://agy-quota:8090")
+    q_url = quota_url if quota_url is not None else os.environ.get("AGY_QUOTA_URL", "http://agy-quota-evolver:8090")
     qc = QuotaClient(q_url, consumer="evolver-web") if q_url.strip() else None
 
     dep_url = deployer_url if deployer_url is not None else os.environ.get("DEPLOYER_URL", "http://gitops-deployer:8095")
@@ -171,24 +204,25 @@ def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
     app.state.ev = ev
 
     def _safe_quota_status() -> dict[str, Any]:
-        if ev.quota_client is None:
-            return {"schedule": {"can_drain": False, "reason": "offline", "pools": {}}, "active_lease": None}
+        local_settings = ev.db.get_all_settings()
+        if ev.quota_client is None or not ev.quota_client.enabled:
+            return offline_fallback_status(local_settings, reason_override="offline")
         try:
-            return ev.quota_client.get_status()
+            bundle = ev.quota_client.get_status()
+            bundle["settings"] = {**local_settings, **(bundle.get("settings") or {})}
+            bundle.setdefault("available_models", AVAILABLE_MODELS)
+            return bundle
         except Exception as exc:
-            return {
-                "schedule": {"can_drain": False, "reason": f"unreachable: {exc}", "pools": {}},
-                "active_lease": None,
-            }
+            return offline_fallback_status(local_settings, reason_override=f"unreachable: {exc}")
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request):
         proposals = ev.db.list_proposals(limit=50)
         jobs = ev.db.list_jobs(limit=40)
         deploys = ev.db.list_deploys(limit=30)
-        settings = ev.db.get_all_settings()
         targets = list_targets(ev.allowed_stacks)
         quota_info = await asyncio.to_thread(_safe_quota_status)
+        settings = quota_info.get("settings") or ev.db.get_all_settings()
         stacks_status = await asyncio.to_thread(ev.deployer.list_stacks) if ev.deployer else []
         pending_count = sum(1 for p in proposals if p["status"] in {"pending", "reworking"})
 
@@ -207,7 +241,9 @@ def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
                 "deploys": deploys,
                 "settings": settings,
                 "targets": targets,
+                "agy": quota_info.get("agy") or {},
                 "quota": quota_info.get("schedule") or {},
+                "available_models": quota_info.get("available_models") or AVAILABLE_MODELS,
                 "active_lease": quota_info.get("active_lease"),
                 "stacks_status": stacks_status,
                 "study_hub_url": study_url,
@@ -367,30 +403,78 @@ def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
 
     @app.get("/api/settings")
     def get_settings() -> dict[str, Any]:
+        quota_info = _safe_quota_status()
         return {
-            "settings": ev.db.get_all_settings(),
-            "quota": _safe_quota_status(),
+            "settings": quota_info.get("settings") or ev.db.get_all_settings(),
+            "quota": quota_info,
+            "agy": quota_info.get("agy") or {},
+            "active_lease": quota_info.get("active_lease"),
+            "available_models": quota_info.get("available_models") or AVAILABLE_MODELS,
         }
 
     @app.post("/api/settings")
     def update_settings(body: EvolverSettingsBody) -> dict[str, Any]:
-        updates: dict[str, str] = {}
+        local_updates: dict[str, str] = {}
+        quota_updates: dict[str, str] = {}
+
         for field_name in (
-            "sandbox_window",
             "sandbox_cooldown_hours",
             "sandbox_max_pending",
             "default_provider",
-            "agy_model",
             "gemini_model",
             "claude_model",
             "default_target",
         ):
             val = getattr(body, field_name)
             if val is not None:
-                updates[field_name] = str(val).strip()
+                local_updates[field_name] = str(val).strip()
         if body.sandbox_enabled is not None:
-            updates["sandbox_enabled"] = _bool_setting_str(body.sandbox_enabled)
-        return {"settings": ev.db.set_settings_bulk(updates)}
+            local_updates["sandbox_enabled"] = _bool_setting_str(body.sandbox_enabled)
+
+        for field_name in QUOTA_VALUE_FIELDS:
+            val = getattr(body, field_name)
+            if val is not None:
+                quota_updates[field_name] = str(val).strip()
+        for bool_field in QUOTA_BOOL_FIELDS:
+            val = getattr(body, bool_field)
+            if val is not None:
+                quota_updates[bool_field] = _bool_setting_str(val)
+
+        if local_updates:
+            ev.db.set_settings_bulk(local_updates)
+
+        remote_quota_settings: dict[str, str] = {}
+        available_models = AVAILABLE_MODELS
+        if quota_updates:
+            if ev.quota_client is not None and ev.quota_client.enabled:
+                try:
+                    resp = ev.quota_client.update_settings(quota_updates)
+                    remote_quota_settings = dict(resp.get("settings") or {})
+                    available_models = resp.get("available_models") or AVAILABLE_MODELS
+                except httpx.HTTPStatusError as exc:
+                    detail = exc.response.text
+                    try:
+                        detail = exc.response.json().get("detail", detail)
+                    except Exception:
+                        pass
+                    if exc.response.status_code == 400:
+                        raise HTTPException(status_code=400, detail=str(detail)) from exc
+                    raise HTTPException(status_code=502, detail=f"agy-quota-evolver error: {detail}") from exc
+                except Exception as exc:
+                    raise HTTPException(status_code=502, detail=f"agy-quota-evolver unreachable: {exc}") from exc
+            else:
+                ev.db.set_settings_bulk(quota_updates)
+                remote_quota_settings = dict(quota_updates)
+        elif ev.quota_client is not None and ev.quota_client.enabled:
+            try:
+                bundle = ev.quota_client.get_status()
+                remote_quota_settings = dict(bundle.get("settings") or {})
+                available_models = bundle.get("available_models") or AVAILABLE_MODELS
+            except Exception:
+                pass
+
+        merged = {**ev.db.get_all_settings(), **remote_quota_settings}
+        return {"settings": merged, "available_models": available_models}
 
     return app
 

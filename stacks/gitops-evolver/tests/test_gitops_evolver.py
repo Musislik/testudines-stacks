@@ -48,47 +48,233 @@ class AgyQuotaTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_two_horizon_reserves_and_morning_5h_anchor(self) -> None:
-        compute_rem = self.quota_mod.compute_remaining_5h_windows
+    def test_two_layer_per_pool_separation_and_linear_weekly_reserve(self) -> None:
         eval_sched = self.quota_mod.evaluate_agy_schedule
+        base_settings = dict(self.leases_mod.DEFAULT_QUOTA_SETTINGS)
 
-        self.assertAlmostEqual(
-            compute_rem(hours_to_weekly_reset=10.0, is_5h_active=False, hours_to_5h_reset=0.0, five_hour_pct=100),
-            2.0,
-            places=2,
-        )
+        # 1. Independent daytime 5h protection: Gemini protected (blocks at 25% <= 30%), Claude unprotected (allows).
+        day_usage = {
+            "gemini_weekly_pct": 95,
+            "gemini_weekly_reset": "2026-12-16T12:00:00Z",  # 2 days left -> reserve 40%
+            "gemini_5h_pct": 25,
+            "gemini_5h_reset": "2026-12-14T16:00:00Z",
+            "claude_weekly_pct": 95,
+            "claude_weekly_reset": "2026-12-16T12:00:00Z",
+            "claude_5h_pct": 25,
+            "claude_5h_reset": "2026-12-14T16:00:00Z",
+        }
+        s_split_day = {
+            **base_settings,
+            "agy_gemini_day_protect_5h": "1",
+            "agy_gemini_day_5h_reserve_pct": "30",
+            "agy_claude_day_protect_5h": "0",
+        }
+        d_day = eval_sched(day_usage, s_split_day, now=datetime(2026, 12, 14, 13, 0))
+        self.assertTrue(d_day.can_drain)
+        self.assertFalse(d_day.pools["gemini"].can_drain)
+        self.assertEqual(d_day.pools["gemini"].reason, "daytime_5h_protected")
+        self.assertTrue(d_day.pools["claude"].can_drain)
+        self.assertEqual(d_day.pools["claude"].reason, "daytime_drain_unprotected")
+        self.assertEqual(d_day.recommended_drain_pool, "claude")
+        self.assertEqual(d_day.recommended_drain_model, "claude-sonnet-5-5-high")
 
-        # Quiet phase before 09:00 anchor (01:00 -> 8h to anchor -> waits to align 04:00 launch)
-        settings = dict(self.leases_mod.DEFAULT_QUOTA_SETTINGS)
-        idle_usage = {
-            "gemini_weekly_pct": 85,
-            "gemini_weekly_reset": "2026-12-18T12:00:00Z",
+        # 2. Independent night drain toggle: Gemini drains at night, Claude blocked.
+        night_usage = {
+            **day_usage,
+            "gemini_5h_pct": 100,
+            "claude_5h_pct": 100,
+        }
+        s_split_night = {
+            **base_settings,
+            "agy_gemini_night_drain_enabled": "1",
+            "agy_claude_night_drain_enabled": "0",
+        }
+        d_night = eval_sched(night_usage, s_split_night, now=datetime(2026, 12, 14, 23, 30))
+        self.assertTrue(d_night.can_drain)
+        self.assertEqual(d_night.recommended_drain_pool, "gemini")
+        self.assertEqual(d_night.pools["claude"].reason, "night_drain_disabled")
+
+        # 3. Linear weekly reserve: 20%/day * 4 days = 80% (79% blocked, 81% allowed); 6 days clamped to 100%.
+        now_night = datetime(2026, 12, 14, 23, 0)  # 22:00Z
+        four_days = {
+            "gemini_weekly_pct": 79,
+            "gemini_weekly_reset": "2026-12-18T22:00:00Z",
             "gemini_5h_pct": 100,
             "gemini_5h_reset": "",
-            "claude_weekly_pct": 85,
-            "claude_weekly_reset": "2026-12-18T12:00:00Z",
+            "claude_weekly_pct": 79,
+            "claude_weekly_reset": "2026-12-18T22:00:00Z",
             "claude_5h_pct": 100,
             "claude_5h_reset": "",
         }
-        d_wait = eval_sched(idle_usage, settings, now=datetime(2026, 12, 14, 1, 0))
-        self.assertFalse(d_wait.can_drain)
-        self.assertIn("waiting_for_5h_anchor", d_wait.reason)
+        d_79 = eval_sched(four_days, base_settings, now=now_night)
+        self.assertFalse(d_79.can_drain)
+        self.assertAlmostEqual(d_79.pools["gemini"].weekly_reserve_pct, 80.0, places=1)
+        self.assertEqual(d_79.pools["gemini"].reason, "weekly_reserve_protected")
 
-        # Anchor launch at 04:00 (5h before 09:00) -> allowed with 30% reserve floor
-        d_launch = eval_sched(idle_usage, settings, now=datetime(2026, 12, 14, 4, 0))
-        self.assertTrue(d_launch.can_drain)
-        self.assertTrue(d_launch.is_anchor_trigger)
-        self.assertEqual(d_launch.pools["gemini"].min_5h_floor_pct, 30)
+        four_days["gemini_weekly_pct"] = 81
+        d_81 = eval_sched(four_days, base_settings, now=now_night)
+        self.assertTrue(d_81.can_drain)
+        self.assertEqual(d_81.recommended_drain_pool, "gemini")
+        self.assertEqual(d_81.pools["gemini"].reason, "night_drain")
 
-        # Weekly pre-reset sprint overrides daytime active protection
-        sprint_usage = {
-            **idle_usage,
-            "gemini_weekly_pct": 25,
-            "gemini_weekly_reset": "2026-12-14T13:30:00Z",  # 1.5h from 13:00 CET (12:00Z)
+        six_days = {
+            **four_days,
+            "gemini_weekly_pct": 100,
+            "gemini_weekly_reset": "2026-12-20T22:00:00Z",
         }
-        d_sprint = eval_sched(sprint_usage, settings, now=datetime(2026, 12, 14, 13, 0))
-        self.assertTrue(d_sprint.can_drain)
-        self.assertEqual(d_sprint.reason, "weekly_pre_reset_sprint")
+        d_6d = eval_sched(six_days, {**base_settings, "agy_pool_mode": "gemini"}, now=now_night)
+        self.assertFalse(d_6d.can_drain)
+        self.assertAlmostEqual(d_6d.pools["gemini"].weekly_reserve_pct, 100.0, places=1)
+
+    def test_hard_floor_immediate_fallback_and_pool_modes(self) -> None:
+        eval_sched = self.quota_mod.evaluate_agy_schedule
+        base_settings = dict(self.leases_mod.DEFAULT_QUOTA_SETTINGS)
+        low_gemini = {
+            "gemini_weekly_pct": 90,
+            "gemini_weekly_reset": "2026-12-18T12:00:00Z",
+            "gemini_5h_pct": 3,
+            "gemini_5h_reset": "2026-12-14T16:00:00Z",
+            "claude_weekly_pct": 90,
+            "claude_weekly_reset": "2026-12-18T12:00:00Z",
+            "claude_5h_pct": 85,
+            "claude_5h_reset": "2026-12-14T16:00:00Z",
+        }
+        now_dt = datetime(2026, 12, 14, 14, 0)
+        d_auto = eval_sched(low_gemini, {**base_settings, "agy_pool_mode": "auto"}, now=now_dt)
+        self.assertTrue(d_auto.can_run_immediate)
+        self.assertEqual(d_auto.recommended_immediate_pool, "claude")
+        self.assertEqual(d_auto.recommended_immediate_model, "claude-sonnet-5-5-high")
+        self.assertFalse(d_auto.pools["gemini"].can_run_immediate)
+
+        d_gem_only = eval_sched(low_gemini, {**base_settings, "agy_pool_mode": "gemini"}, now=now_dt)
+        self.assertFalse(d_gem_only.can_run_immediate)
+
+        both_low = {**low_gemini, "claude_5h_pct": 4}
+        d_both = eval_sched(both_low, base_settings, now=now_dt)
+        self.assertFalse(d_both.can_run_immediate)
+
+    def test_weekly_anchor_last_night_sprint_and_priority_tiebreak(self) -> None:
+        eval_sched = self.quota_mod.evaluate_agy_schedule
+        base_settings = dict(self.leases_mod.DEFAULT_QUOTA_SETTINGS)
+        inactive = {
+            "gemini_weekly_pct": 100,
+            "gemini_weekly_reset": "",
+            "gemini_5h_pct": 100,
+            "gemini_5h_reset": "",
+            "claude_weekly_pct": 100,
+            "claude_weekly_reset": "",
+            "claude_5h_pct": 100,
+            "claude_5h_reset": "",
+        }
+        # Midpoint of 22:00-07:00 is 02:30. Wait at 23:00, launch at 02:30.
+        d_wait = eval_sched(inactive, base_settings, now=datetime(2026, 12, 14, 23, 0))
+        self.assertFalse(d_wait.can_drain)
+        self.assertEqual(d_wait.pools["gemini"].anchor_target_hhmm, "02:30")
+        self.assertIn("waiting_for_weekly_anchor", d_wait.reason)
+
+        d_mid = eval_sched(inactive, base_settings, now=datetime(2026, 12, 15, 2, 30))
+        self.assertTrue(d_mid.can_drain)
+        self.assertTrue(d_mid.is_weekly_anchor)
+        self.assertEqual(d_mid.reason, "weekly_anchor_start")
+        self.assertEqual(d_mid.recommended_drain_pool, "gemini")
+
+        # Explicit HH:MM anchor 04:00 blocks at 02:30 and launches at 04:00.
+        s_0400 = {**base_settings, "agy_gemini_weekly_anchor_time": "04:00", "agy_claude_weekly_anchor_time": "off"}
+        d_0230 = eval_sched(inactive, s_0400, now=datetime(2026, 12, 15, 2, 30))
+        self.assertFalse(d_0230.can_drain)
+        d_0400 = eval_sched(inactive, s_0400, now=datetime(2026, 12, 15, 4, 0))
+        self.assertTrue(d_0400.can_drain)
+        self.assertTrue(d_0400.is_weekly_anchor)
+        self.assertEqual(d_0400.recommended_drain_pool, "gemini")
+
+        # Once active (~168h left), Gate 4 stops further drain immediately.
+        just_started = {
+            **inactive,
+            "gemini_weekly_reset": "2026-12-22T02:30:00Z",
+            "claude_weekly_reset": "2026-12-22T02:30:00Z",
+        }
+        d_started = eval_sched(just_started, base_settings, now=datetime(2026, 12, 15, 3, 35))
+        self.assertFalse(d_started.can_drain)
+        self.assertIn("weekly_reserve_protected", d_started.reason)
+
+        # Last-night sprint: reset at 02:30 inside 22:00-07:00 lifts reserves; daytime reset at 16:41 does not.
+        # 2026-12-15 02:30 CET = 01:30Z; 2026-12-14 23:00 CET = 22:00Z.
+        sprint_and_regular = {
+            "gemini_weekly_pct": 85,
+            "gemini_weekly_reset": "2026-12-15T15:41:00Z",  # Daytime reset -> regular night_drain (prio 1)
+            "gemini_5h_pct": 100,
+            "gemini_5h_reset": "",
+            "claude_weekly_pct": 12,
+            "claude_weekly_reset": "2026-12-15T01:30:00Z",  # Inside current night -> last_night_sprint (prio 3)
+            "claude_5h_pct": 100,
+            "claude_5h_reset": "",
+        }
+        d_prio = eval_sched(sprint_and_regular, base_settings, now=datetime(2026, 12, 14, 23, 0))
+        self.assertTrue(d_prio.can_drain)
+        self.assertTrue(d_prio.is_last_night_sprint)
+        self.assertEqual(d_prio.recommended_drain_pool, "claude")
+        self.assertEqual(d_prio.pools["claude"].effective_weekly_reserve_pct, 0.0)
+        self.assertEqual(d_prio.pools["gemini"].reason, "night_drain")
+        self.assertFalse(d_prio.pools["gemini"].is_last_night_sprint)
+
+        # Anchor (prio 2) beats regular night drain (prio 1).
+        anchor_vs_regular = {
+            "gemini_weekly_pct": 85,
+            "gemini_weekly_reset": "2026-12-15T15:41:00Z",
+            "gemini_5h_pct": 100,
+            "gemini_5h_reset": "",
+            "claude_weekly_pct": 100,
+            "claude_weekly_reset": "",
+            "claude_5h_pct": 100,
+            "claude_5h_reset": "",
+        }
+        d_av = eval_sched(anchor_vs_regular, base_settings, now=datetime(2026, 12, 15, 2, 30))
+        self.assertTrue(d_av.can_drain)
+        self.assertTrue(d_av.is_weekly_anchor)
+        self.assertEqual(d_av.recommended_drain_pool, "claude")
+
+    def test_legacy_quota_db_migration_preserves_study_hub_and_seeds_evolver(self) -> None:
+        import sqlite3
+
+        # Account A: legacy Study Hub with agy_model=gemini-helium-high.
+        db_a = self.base / "quota_a.db"
+        conn = sqlite3.connect(str(db_a))
+        conn.executescript(
+            """
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+            INSERT INTO settings VALUES ('agy_drain_window', '22:00-08:00', '2026-12-20T00:00:00Z');
+            INSERT INTO settings VALUES ('agy_daytime_5h_reserve_pct', '35', '2026-12-20T00:00:00Z');
+            INSERT INTO settings VALUES ('agy_model', 'gemini-helium-high', '2026-12-20T00:00:00Z');
+            """
+        )
+        conn.commit()
+        conn.close()
+        store_a = self.leases_mod.QuotaStore(db_a, default_gemini_model="gemini-helium-high")
+        sa = store_a.get_all_settings()
+        self.assertEqual(sa["agy_night_window"], "22:00-08:00")
+        self.assertEqual(sa["agy_gemini_model"], "gemini-helium-high")
+        self.assertEqual(sa["agy_claude_model"], "claude-sonnet-5-5-high")
+        self.assertEqual(sa["agy_pool_mode"], "auto")
+        self.assertEqual(sa["agy_gemini_day_5h_reserve_pct"], "35")
+        self.assertEqual(sa["agy_claude_day_5h_reserve_pct"], "35")
+
+        # Account B: legacy Evolver with agy_model=auto seeds gemini-pro-orchestrator-neon.
+        db_b = self.base / "quota_b.db"
+        conn = sqlite3.connect(str(db_b))
+        conn.executescript(
+            """
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+            INSERT INTO settings VALUES ('agy_drain_window', '22:00-08:00', '2026-12-20T00:00:00Z');
+            INSERT INTO settings VALUES ('agy_model', 'auto', '2026-12-20T00:00:00Z');
+            """
+        )
+        conn.commit()
+        conn.close()
+        store_b = self.leases_mod.QuotaStore(db_b, default_gemini_model="gemini-pro-orchestrator-neon")
+        sb = store_b.get_all_settings()
+        self.assertEqual(sb["agy_gemini_model"], "gemini-pro-orchestrator-neon")
+        self.assertEqual(sb["agy_claude_model"], "claude-sonnet-5-5-high")
+        self.assertEqual(sb["agy_pool_mode"], "auto")
 
     def test_exclusive_lease_mutex_heartbeat_and_ttl_expiry(self) -> None:
         store = self.leases_mod.QuotaStore(self.base / "quota.db")
@@ -169,26 +355,30 @@ class AgyQuotaTests(unittest.TestCase):
         )
         first = ctx.try_acquire_lease(consumer="study-worker", tier=1, ttl_sec=600)
         self.assertTrue(first["granted"])
+        self.assertEqual(first["recommended_pool"], "gemini")
+        self.assertEqual(first["recommended_model"], "gemini-helium-high")
+        self.assertEqual(first["lease"]["model"], "gemini-helium-high")
         self.assertEqual(calls["count"], 1)
 
         # Second consumer contends while lease is held -> must fast-reject using cached usage (no extra CLI call)
         second = ctx.try_acquire_lease(consumer="evolver-worker", tier=3, ttl_sec=600)
         self.assertFalse(second["granted"])
         self.assertIn("lease_held_by_study-worker", second["reason"])
+        self.assertEqual(second["recommended_model"], "gemini-helium-high")
         self.assertEqual(calls["count"], 1)
 
     @unittest.skipIf(TestClient is None, "FastAPI TestClient not installed")
-    def test_agy_quota_http_api_blocks_drain_in_daytime_and_allows_off_hours(self) -> None:
-        now_box = {"dt": datetime(2026, 12, 14, 14, 0)}  # 14:00 daytime active
+    def test_agy_quota_http_api_blocks_drain_in_daytime_and_validates_settings(self) -> None:
+        now_box = {"dt": datetime(2026, 12, 14, 14, 0)}  # 14:00 daytime
         usage_sample = {
             "gemini_weekly_pct": 85,
             "gemini_weekly_reset": "2026-12-18T12:00:00Z",
-            "gemini_5h_pct": 95,
-            "gemini_5h_reset": "",
+            "gemini_5h_pct": 20,  # Below 30% daytime floor
+            "gemini_5h_reset": "2026-12-14T16:00:00Z",
             "claude_weekly_pct": 85,
             "claude_weekly_reset": "2026-12-18T12:00:00Z",
-            "claude_5h_pct": 95,
-            "claude_5h_reset": "",
+            "claude_5h_pct": 20,
+            "claude_5h_reset": "2026-12-14T16:00:00Z",
         }
         ctx = self.main_mod.create_context(
             data_dir=self.base / "qdata",
@@ -196,22 +386,33 @@ class AgyQuotaTests(unittest.TestCase):
             home_dir=self.base / "qhome",
             usage_fetcher=lambda: dict(usage_sample),
             now_provider=lambda: now_box["dt"],
+            default_gemini_model="gemini-pro-orchestrator-neon",
         )
         app = self.main_mod.create_app(ctx)
         client = TestClient(app)
 
         self.assertEqual(client.get("/api/health").status_code, 200)
+        st = client.get("/api/quota/status").json()
+        self.assertIn("gemini-pro-orchestrator-neon", st["available_models"]["gemini"])
+        self.assertEqual(st["settings"]["agy_gemini_model"], "gemini-pro-orchestrator-neon")
 
-        # Tier 3 drain denied during daytime active hours
+        # Invalid settings rejected with HTTP 400
+        self.assertEqual(client.post("/api/quota/settings", json={"agy_night_window": "bad"}).status_code, 400)
+        self.assertEqual(client.post("/api/quota/settings", json={"agy_pool_mode": "invalid"}).status_code, 400)
+        self.assertEqual(client.post("/api/quota/settings", json={"agy_gemini_weekly_anchor_time": "25:00"}).status_code, 400)
+
+        # Tier 3 drain denied during daytime when 5h is below protected reserve
         r_deny = client.post("/api/lease/acquire", json={"consumer": "evolver-worker", "tier": 3, "ttl_sec": 300})
         self.assertEqual(r_deny.status_code, 200)
         self.assertFalse(r_deny.json()["granted"])
         self.assertIn("drain_blocked", r_deny.json()["reason"])
 
-        # Tier 0 immediate allowed during daytime
-        r_imm = client.post("/api/lease/acquire", json={"consumer": "study-worker", "tier": 0, "ttl_sec": 300})
+        # Tier 0 immediate allowed during daytime and returns resolved model
+        r_imm = client.post("/api/lease/acquire", json={"consumer": "evolver-worker", "tier": 0, "ttl_sec": 300})
         self.assertTrue(r_imm.json()["granted"])
+        self.assertEqual(r_imm.json()["recommended_model"], "gemini-pro-orchestrator-neon")
         lid = r_imm.json()["lease"]["lease_id"]
+        self.assertEqual(r_imm.json()["lease"]["model"], "gemini-pro-orchestrator-neon")
         self.assertTrue(client.post("/api/lease/release", json={"lease_id": lid}).json()["released"])
 
 
@@ -639,7 +840,7 @@ class GitOpsEvolverTests(unittest.TestCase):
             (self.stacks_repo / "stacks/study-hub/Dockerfile.web").read_text(encoding="utf-8"),
         )
 
-    def test_evolver_worker_revives_paused_quota_and_uses_quota_anchor_setting(self) -> None:
+    def test_evolver_worker_revives_paused_quota_recovers_orphans_and_drops_sandbox_window(self) -> None:
         from evolver.worker import EvolverWorker
 
         db = self.EvolverDatabase(self.base / "data3" / "evolver.db")
@@ -657,6 +858,15 @@ class GitOpsEvolverTests(unittest.TestCase):
         self.assertEqual(revived, [j["id"]])
         self.assertEqual(db.get_job(j["id"])["status"], "queued")
 
+        # Orphan recovery: requeues twice then marks failed.
+        self.assertTrue(db.claim_job(j["id"]))
+        self.assertEqual(db.recover_orphaned_running_jobs(max_recoveries=2)["requeued"], [j["id"]])
+        self.assertTrue(db.claim_job(j["id"]))
+        self.assertEqual(db.recover_orphaned_running_jobs(max_recoveries=2)["requeued"], [j["id"]])
+        self.assertTrue(db.claim_job(j["id"]))
+        self.assertEqual(db.recover_orphaned_running_jobs(max_recoveries=2)["failed"], [j["id"]])
+        self.assertEqual(db.get_job(j["id"])["status"], "failed")
+
         mgr = self.SandboxManager(
             db=db,
             vault_dir=None,
@@ -666,19 +876,37 @@ class GitOpsEvolverTests(unittest.TestCase):
             allowed_stacks={"study-hub"},
             deployer=None,
         )
-        # Clear queued job so _can_spawn_autonomous can evaluate anchor setting
-        db.update_job(j["id"], status="failed")
         worker = EvolverWorker(db=db, sandbox=mgr, quota_client=None)
-        # Daytime 10:00 outside sandbox_window 19:00-06:00, but anchor trigger + agy-quota setting == sandbox -> True
-        can_spawn = worker._can_spawn_autonomous(
-            now=datetime(2026, 12, 14, 10, 0),
-            schedule={"is_anchor_trigger": True, "reason": "morning_5h_anchor"},
-            quota_settings={"agy_5h_anchor_idle_action": "sandbox"},
-        )
-        self.assertTrue(can_spawn)
+        # No sandbox_window check: daytime 10:00 is allowed whenever agy-quota-evolver grants can_drain.
+        self.assertTrue(worker._can_spawn_autonomous(now=datetime(2026, 12, 14, 10, 0)))
 
     @unittest.skipIf(TestClient is None, "FastAPI TestClient not installed")
-    def test_evolver_web_http_api(self) -> None:
+    def test_evolver_web_http_api_and_quota_settings_sync(self) -> None:
+        class _FakeQuotaClient:
+            enabled = True
+
+            def __init__(self) -> None:
+                self.saved: dict[str, str] = {
+                    "agy_night_window": "22:00-07:00",
+                    "agy_pool_mode": "auto",
+                    "agy_gemini_model": "gemini-pro-orchestrator-neon",
+                    "agy_claude_model": "claude-sonnet-5-5-high",
+                }
+                self.last_update: dict[str, Any] = {}
+
+            def get_status(self, *, force_refresh: bool = False) -> dict[str, Any]:
+                return {
+                    "agy": {"usage": {}},
+                    "settings": dict(self.saved),
+                    "schedule": {"can_drain": False, "reason": "daytime_5h_protected", "pools": {}},
+                    "active_lease": None,
+                }
+
+            def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+                self.last_update = dict(updates)
+                self.saved.update({k: str(v) for k, v in updates.items()})
+                return {"settings": dict(self.saved)}
+
         ctx = self.create_context(
             data_dir=self.base / "wdata",
             work_dir=self.base / "wwork",
@@ -690,6 +918,8 @@ class GitOpsEvolverTests(unittest.TestCase):
             deployer_url="",
             deployer_token="",
         )
+        fake_qc = _FakeQuotaClient()
+        ctx.quota_client = fake_qc  # type: ignore[assignment]
         app = self.create_app(ctx)
         client = TestClient(app)
 
@@ -705,6 +935,23 @@ class GitOpsEvolverTests(unittest.TestCase):
         r_sum = client.get("/api/proposals/summary")
         self.assertEqual(r_sum.status_code, 200)
         self.assertEqual(r_sum.json()["pending"], 0)
+
+        # Updating agy_* settings forwards to agy-quota-evolver without colliding with direct API gemini_model.
+        r_set = client.post(
+            "/api/settings",
+            json={
+                "agy_gemini_model": "gemini-helium-high",
+                "agy_claude_day_protect_5h": False,
+                "gemini_model": "gemini-2.5-pro",
+            },
+        )
+        self.assertEqual(r_set.status_code, 200)
+        self.assertEqual(fake_qc.last_update["agy_gemini_model"], "gemini-helium-high")
+        self.assertEqual(fake_qc.last_update["agy_claude_day_protect_5h"], "0")
+        self.assertNotIn("gemini_model", fake_qc.last_update)
+        merged = client.get("/api/settings").json()["settings"]
+        self.assertEqual(merged["agy_gemini_model"], "gemini-helium-high")
+        self.assertEqual(merged["gemini_model"], "gemini-2.5-pro")
 
 
 if __name__ == "__main__":

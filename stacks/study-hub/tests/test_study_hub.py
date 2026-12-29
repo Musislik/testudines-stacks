@@ -507,10 +507,10 @@ class StudyHubTests(unittest.TestCase):
         self.assertEqual(u_low["claude_5h_pct"], 100)
         self.assertEqual(u_low["claude_weekly_pct"], 100)
         self.assertEqual(select_agy_model("auto", u_low), "claude-sonnet-5-5-high")
-        self.assertEqual(select_agy_model("gemini-4-hydrogen-high", u_low), "gemini-4-hydrogen-high")
+        self.assertEqual(select_agy_model("gemini-4-neon-high", u_low), "gemini-4-neon-high")
 
         u_ok = parse_agy_usage(tsv_low_gemini.replace("\t3%\t", "\t95%\t"))
-        self.assertEqual(select_agy_model("auto", u_ok), "gemini-4-neon-high")
+        self.assertEqual(select_agy_model("auto", u_ok), "gemini-helium-high")
 
         home_dir = self.data_dir / "home"
         cli_dir = home_dir / ".gemini" / "antigravity-cli"
@@ -553,21 +553,37 @@ class StudyHubTests(unittest.TestCase):
         )
         with (
             mock.patch("app.providers.shutil.which", return_value="/usr/local/bin/agy"),
-            mock.patch("app.providers.parse_agy_usage", return_value={"gemini_5h_pct": 95, "gemini_weekly_pct": 51, "claude_5h_pct": 100, "claude_weekly_pct": 50}),
+            mock.patch("app.providers.parse_agy_usage") as mock_usage,
             mock.patch("app.providers.subprocess.Popen", side_effect=_FakePopen),
         ):
-            res = AgyCliProvider(model="auto").run(ctx_obj, logs.append)
+            res = AgyCliProvider(model="gemini-helium-high", preferred_pool="gemini").run(ctx_obj, logs.append)
 
+        # Explicit model resolved by agy-quota MUST NOT call `agy usage` redundantly.
+        mock_usage.assert_not_called()
         self.assertEqual(len(recorded_cmds), 2)
         for cmd in recorded_cmds:
             self.assertIn("--dangerously-skip-permissions", cmd)
             self.assertIn("--output-format", cmd)
             self.assertIn("stream-json", cmd)
             self.assertIn("--model", cmd)
-            self.assertIn("gemini-4-neon-high", cmd)
+            self.assertIn("gemini-helium-high", cmd)
         self.assertEqual(res.summary, "Updated note.")
         self.assertTrue(any("[agy:result] status=SUCCESS" in line for line in logs))
         self.assertTrue(any("[agy:tokens] in=10 out=5 total=15" in line for line in logs))
+
+        # Offline fallback with model="auto" still invokes parse_agy_usage and selects gemini-helium-high.
+        recorded_cmds.clear()
+        with (
+            mock.patch("app.providers.shutil.which", return_value="/usr/local/bin/agy"),
+            mock.patch(
+                "app.providers.parse_agy_usage",
+                return_value={"gemini_5h_pct": 95, "gemini_weekly_pct": 51, "claude_5h_pct": 100, "claude_weekly_pct": 50},
+            ) as mock_usage_auto,
+            mock.patch("app.providers.subprocess.Popen", side_effect=_FakePopen),
+        ):
+            AgyCliProvider(model="auto").run(ctx_obj, logs.append)
+        mock_usage_auto.assert_called_once()
+        self.assertTrue(all("gemini-helium-high" in cmd for cmd in recorded_cmds))
 
     def test_null_byte_sanitization_and_multi_attachments(self) -> None:
         # 1. Legacy SQLite migration compatibility (DB without attachment_paths_json).
@@ -932,8 +948,10 @@ class StudyHubTests(unittest.TestCase):
                 "schedule": {
                     "can_drain": True,
                     "recommended_drain_pool": "gemini",
-                    "reason": "off_hours_drain",
-                    "is_anchor_trigger": False,
+                    "recommended_drain_model": "gemini-helium-high",
+                    "reason": "night_drain",
+                    "is_weekly_anchor": False,
+                    "is_last_night_sprint": False,
                     "pools": {"gemini": {"has_telemetry": True}},
                 },
             }
@@ -998,23 +1016,30 @@ class StudyHubTests(unittest.TestCase):
         self.assertEqual(resolve_active_subjects("pova", avail), ["POVa"])
         self.assertEqual(resolve_active_subjects("none", avail), [])
 
-    def test_idle_spawn_skips_when_lease_held_or_quota_anchor_set_to_sandbox(self) -> None:
+    def test_idle_spawn_lease_anchor_and_last_night_sprint_semantics(self) -> None:
         state: dict[str, object] = {
-            "active_lease": {"consumer": "evolver-worker", "tier": 3},
-            "settings": {"agy_5h_anchor_idle_action": "review"},
+            "active_lease": {"consumer": "study-worker", "tier": 0},
             "is_anchor": False,
+            "is_sprint": False,
         }
 
         def mock_status() -> dict:
+            reason = (
+                "last_night_sprint"
+                if state["is_sprint"]
+                else ("weekly_anchor_start" if state["is_anchor"] else "night_drain")
+            )
             return {
                 "usage": {"gemini_weekly_pct": 85, "gemini_5h_pct": 90},
-                "settings": dict(state["settings"]),  # type: ignore[arg-type]
+                "settings": {},
                 "active_lease": state["active_lease"],
                 "schedule": {
                     "can_drain": True,
                     "recommended_drain_pool": "gemini",
-                    "reason": "morning_5h_anchor" if state["is_anchor"] else "off_hours_drain",
-                    "is_anchor_trigger": bool(state["is_anchor"]),
+                    "recommended_drain_model": "gemini-helium-high",
+                    "reason": reason,
+                    "is_weekly_anchor": bool(state["is_anchor"]),
+                    "is_last_night_sprint": bool(state["is_sprint"]),
                     "pools": {"gemini": {"has_telemetry": True}},
                 },
             }
@@ -1036,12 +1061,30 @@ class StudyHubTests(unittest.TestCase):
         self.assertEqual(worker.process_once(now=datetime(2026, 12, 14, 1, 0)), 0)
         self.assertEqual(ctx.db.list_jobs(), [])
 
-        # 2. Anchor trigger with agy-quota settings.agy_5h_anchor_idle_action == 'sandbox' yields to evolver-worker.
+        # 2. Mark all notes as already reviewed to verify allow_stale_recheck rules.
+        ctx.db.set_settings_bulk({"active_subjects": "POVa"})
+        for target in ctx.vault._collect_audit_candidates(["POVa"]):
+            ctx.db.record_note_review(
+                file_path=target["file_path"],
+                section_heading=target["section_heading"],
+                file_sha256=target["file_sha256"],
+                subject=target["subject"],
+                outcome="clean",
+            )
+
+        # Weekly anchor MUST NOT re-audit stale notes (real untouched work only).
         state["active_lease"] = None
         state["is_anchor"] = True
-        state["settings"] = {"agy_5h_anchor_idle_action": "sandbox"}
-        self.assertEqual(worker.process_once(now=datetime(2026, 12, 14, 4, 0)), 0)
-        self.assertEqual(ctx.db.list_jobs(), [])
+        state["is_sprint"] = False
+        self.assertIsNone(worker._plan_autonomous_idle_job(mock_status()["schedule"]))
+
+        # Last-night sprint MAY re-audit already-checked notes.
+        state["is_anchor"] = False
+        state["is_sprint"] = True
+        plan_sprint = worker._plan_autonomous_idle_job(mock_status()["schedule"])
+        self.assertIsNotNone(plan_sprint)
+        assert plan_sprint is not None
+        self.assertEqual(plan_sprint["job_type"], "auto_note_audit")
 
     def test_cross_process_git_file_lock_is_reentrant_and_creates_lockfile(self) -> None:
         ctx = create_context(
@@ -1161,12 +1204,51 @@ class StudyHubApiTests(unittest.TestCase):
             self.assertEqual(r_anki.status_code, 200)
             self.assertEqual(r_anki.headers.get("X-Anki-Card-Count"), "2")
 
-            r_settings = client.post("/api/settings", json={"agy_model": "auto", "agy_active_window": "08:30-21:30"})
+            class _FakeQuotaClient:
+                enabled = True
+
+                def __init__(self) -> None:
+                    self.saved: dict[str, str] = {
+                        "agy_night_window": "22:00-07:00",
+                        "agy_pool_mode": "auto",
+                        "agy_gemini_model": "gemini-helium-high",
+                        "agy_claude_model": "claude-sonnet-5-5-high",
+                    }
+                    self.last_update: dict[str, object] = {}
+
+                def get_status(self, *, force_refresh: bool = False) -> dict:
+                    return {
+                        "agy": {"usage": {}},
+                        "settings": dict(self.saved),
+                        "schedule": {"can_drain": False, "in_night_window": False, "reason": "daytime_5h_protected", "pools": {}},
+                        "active_lease": None,
+                    }
+
+                def update_settings(self, updates: dict) -> dict:
+                    self.last_update = dict(updates)
+                    self.saved.update({k: str(v) for k, v in updates.items()})
+                    return {"settings": dict(self.saved)}
+
+            fake_qc = _FakeQuotaClient()
+            ctx.quota_client = fake_qc  # type: ignore[assignment]
+            r_settings = client.post(
+                "/api/settings",
+                json={
+                    "agy_pool_mode": "gemini",
+                    "agy_night_window": "21:30-06:30",
+                    "agy_gemini_model": "gemini-helium-xhigh",
+                    "agy_gemini_day_protect_5h": False,
+                    "gemini_model": "gemini-2.5-pro",
+                },
+            )
             self.assertEqual(r_settings.status_code, 200)
             saved = r_settings.json()["settings"]
-            self.assertEqual(saved["agy_model"], "auto")
-            self.assertEqual(saved["agy_active_window"], "08:30-21:30")
-            self.assertEqual(saved["agy_drain_window"], "21:30-08:30")
+            self.assertEqual(saved["agy_pool_mode"], "gemini")
+            self.assertEqual(saved["agy_night_window"], "21:30-06:30")
+            self.assertEqual(saved["agy_gemini_model"], "gemini-helium-xhigh")
+            self.assertEqual(saved["agy_gemini_day_protect_5h"], "0")
+            self.assertEqual(saved["gemini_model"], "gemini-2.5-pro")
+            self.assertNotIn("gemini_model", fake_qc.last_update)
 
     def test_batch_approve_http_and_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
