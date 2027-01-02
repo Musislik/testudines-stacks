@@ -228,6 +228,7 @@
     <button class="active" data-tab="upload">Nahrát / Zadání</button>
     <button data-tab="review">Diffy poznámek ({{ pending_count }})</button>
     <button data-tab="queue">Fronta, Kvóta &amp; Nastavení</button>
+    <button data-tab="pdfs">PDF Archiv ({{ pdf_archive.total_files }})</button>
     <button data-tab="anki">Anki &amp; Výpočty</button>
   </nav>
 
@@ -242,7 +243,12 @@
           <div class="grid-2">
             <div>
               <label for="subject">Předmět / Téma</label>
-              <input id="subject" name="subject" type="text" placeholder="POVa, PSO, RKO, Zephyr..." required />
+              <input id="subject" name="subject" type="text" list="subject-suggestions" placeholder="POVa, PSO, RKO, Zephyr..." required />
+              <datalist id="subject-suggestions">
+                {% for s in subject_suggestions %}
+                <option value="{{ s }}"></option>
+                {% endfor %}
+              </datalist>
             </div>
             <div>
               <label for="job_type">Typ úkolu</label>
@@ -283,7 +289,7 @@
             </div>
           </div>
 
-          <label for="files">Přílohy (jeden nebo více souborů — PDF slidy, fotky tabule nebo textové soubory)</label>
+          <label for="files">Přílohy (PDF se automaticky archivují podle předmětu na zálohované úložiště; ostatní soubory jako fotky tabule nebo .txt jsou dočasné)</label>
           <input id="files" name="files" type="file" multiple />
           <div id="selected-files-list" class="file-chips"></div>
 
@@ -583,6 +589,109 @@
       </div>
       {% else %}
       <div class="card"><p class="muted">Fronta úloh je zatím prázdná.</p></div>
+      {% endfor %}
+    </section>
+
+    <!-- TAB 4: PDF ARCHIVE & SELECTIVE SYNCTHING SYNC -->
+    <section id="tab-pdfs" class="tab-panel">
+      <div class="card">
+        <h2>PDF Archiv &amp; Volitelná Syncthing synchronizace</h2>
+        <p class="muted">
+          Všechna PDF jsou trvale zálohovaná mimo Git v <code>/mnt/data-sync/study-hub/pdfs/&lt;Predmet&gt;/</code>.
+          Do Obsidian vaultu (<code>99_Prilohy/&lt;Predmet&gt;_PDFs/</code>) a Syncthingu se promítají pouze níže zapnuté předměty — vypnutí nejprve stáhne případné úpravy zpět do archivu a poté složku z vaultu odstraní (uvolní místo na PC i mobilu).
+        </p>
+        <div class="grid-3" style="margin:12px 0;">
+          <div class="subcard">
+            <div class="muted">Celkem v zálohovaném archivu</div>
+            <div style="font-size:1.25rem; font-weight:700;">{{ pdf_archive.total_files }} PDF · {{ pdf_archive.total_mb }} MB</div>
+          </div>
+          <div class="subcard">
+            <div class="muted">Aktuálně v Syncthingu</div>
+            <div style="font-size:1.25rem; font-weight:700;">{{ pdf_archive.synced_files }} PDF · {{ pdf_archive.synced_mb }} MB</div>
+          </div>
+          <div class="subcard">
+            <div class="muted">Synchronizované předměty</div>
+            <div style="font-size:1.05rem; font-weight:600;">
+              {% if pdf_archive.synced_subjects %}{{ pdf_archive.synced_subjects | join(', ') }}{% else %}žádné (0 MB){% endif %}
+            </div>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" onclick="reconcilePdfArchive()">Synchronizovat vault nyní</button>
+        </div>
+      </div>
+
+      {% for s in pdf_archive.subjects %}
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+          <div>
+            <strong>{{ s.subject }}</strong>
+            <span class="muted"> · {{ s.count }} PDF · {{ s.total_mb }} MB</span>
+          </div>
+          <label class="check-label">
+            <input
+              type="checkbox"
+              class="pdf-sync-toggle"
+              data-subject="{{ s.subject }}"
+              {% if s.sync_enabled %}checked{% endif %}
+            />
+            <span>Synchronizovat do Obsidianu (Syncthing)</span>
+          </label>
+        </div>
+
+        {% if s.files %}
+        <details style="margin-top:12px;">
+          <summary class="muted" style="cursor:pointer;">Zobrazit soubory ({{ s.count }})</summary>
+          <div style="display:flex; flex-direction:column; gap:10px; margin-top:10px;">
+            {% for f in s.files %}
+            <div class="subcard">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <div>
+                  <code>{{ f.filename }}</code>
+                  <div class="muted">{{ f.size_label }} · {{ f.modified_at }} UTC · <code>{{ f.vault_rel_path }}</code></div>
+                </div>
+                <span class="status-badge {% if f.synced_in_vault %}status-completed{% else %}status-queued{% endif %}">
+                  {% if f.synced_in_vault %}V SYNCTHINGU{% else %}JEN ARCHIV{% endif %}
+                </span>
+              </div>
+              <div class="btn-row">
+                <a class="btn btn-ghost" href="/api/pdfs/{{ s.subject | urlencode }}/{{ f.filename | urlencode }}" target="_blank" rel="noopener">Otevřít</a>
+                <a class="btn btn-primary" href="/api/pdfs/{{ s.subject | urlencode }}/{{ f.filename | urlencode }}?download=1">Stáhnout</a>
+                <button
+                  type="button"
+                  class="btn btn-amber pdf-move-toggle-btn"
+                  data-subject="{{ s.subject }}"
+                  data-filename="{{ f.filename }}"
+                >Přesunout</button>
+                <button
+                  type="button"
+                  class="btn btn-red pdf-delete-btn"
+                  data-subject="{{ s.subject }}"
+                  data-filename="{{ f.filename }}"
+                >Smazat</button>
+              </div>
+              <div class="pdf-move-box hidden" style="margin-top:10px;" data-subject="{{ s.subject }}" data-filename="{{ f.filename }}">
+                <label>Cílový předmět</label>
+                <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                  <input type="text" class="pdf-move-dst" list="subject-suggestions" value="{{ s.subject }}" style="max-width:260px;" />
+                  <button
+                    type="button"
+                    class="btn btn-amber pdf-move-confirm-btn"
+                    data-subject="{{ s.subject }}"
+                    data-filename="{{ f.filename }}"
+                  >Potvrdit přesun</button>
+                </div>
+              </div>
+            </div>
+            {% endfor %}
+          </div>
+        </details>
+        {% else %}
+        <p class="muted" style="margin:8px 0 0;">V tomto předmětu zatím nejsou žádná archivovaná PDF.</p>
+        {% endif %}
+      </div>
+      {% else %}
+      <div class="card"><p class="muted">Archiv zatím neobsahuje žádná PDF.</p></div>
       {% endfor %}
     </section>
 
@@ -978,6 +1087,84 @@
       const data = await res.json();
       out.textContent = (data.ok ? "[OK]\n" : "[CHYBA]\n") + data.output;
     }
+
+    async function reconcilePdfArchive() {
+      const res = await fetch("/api/pdfs/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return showFlash("Synchronizace PDF selhala: " + (data.detail || res.statusText));
+      const s = (data.sync && data.sync.sync) || {};
+      showFlash(
+        `Vault synchronizován (do archivu: ${s.pulled_to_archive || 0}, do vaultu: ${s.copied_to_vault || 0}, odebráno z vaultu: ${s.removed_from_vault || 0}).`
+      );
+      setTimeout(() => location.reload(), 600);
+    }
+
+    document.querySelectorAll(".pdf-sync-toggle").forEach((cb) => {
+      cb.addEventListener("change", async () => {
+        const subject = cb.dataset.subject || "";
+        const enabled = cb.checked;
+        cb.disabled = true;
+        const res = await fetch("/api/pdfs/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ subject, enabled })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          cb.checked = !enabled;
+          cb.disabled = false;
+          return showFlash("Změna syncu PDF selhala: " + (data.detail || res.statusText));
+        }
+        showFlash(enabled ? `Sync PDF zapnut pro ${subject}.` : `Sync PDF vypnut pro ${subject} (upravené kopie zálohovány).`);
+        setTimeout(() => location.reload(), 500);
+      });
+    });
+
+    document.querySelectorAll(".pdf-move-toggle-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const card = btn.closest(".subcard");
+        const box = card ? card.querySelector(".pdf-move-box") : null;
+        if (box) box.classList.toggle("hidden");
+      });
+    });
+
+    document.querySelectorAll(".pdf-move-confirm-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const srcSubject = btn.dataset.subject || "";
+        const filename = btn.dataset.filename || "";
+        const box = btn.closest(".pdf-move-box");
+        const dstInput = box ? box.querySelector(".pdf-move-dst") : null;
+        const dstSubject = dstInput ? dstInput.value.trim() : "";
+        if (!dstSubject) return showFlash("Zadej cílový předmět.");
+        const res = await fetch("/api/pdfs/move", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ src_subject: srcSubject, filename, dst_subject: dstSubject })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) return showFlash("Přesun PDF selhal: " + (data.detail || res.statusText));
+        showFlash(`Přesunuto do ${data.subject}/${data.filename}.`);
+        setTimeout(() => location.reload(), 500);
+      });
+    });
+
+    document.querySelectorAll(".pdf-delete-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const subject = btn.dataset.subject || "";
+        const filename = btn.dataset.filename || "";
+        if (!confirm(`Trvale smazat PDF "${filename}" z archivu předmětu ${subject} (i ze Syncthingu)?`)) return;
+        const url = `/api/pdfs/${encodeURIComponent(subject)}/${encodeURIComponent(filename)}`;
+        const res = await fetch(url, { method: "DELETE" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) return showFlash("Smazání PDF selhalo: " + (data.detail || res.statusText));
+        showFlash(`Smazáno ${filename}.`);
+        setTimeout(() => location.reload(), 400);
+      });
+    });
 
     colorizeDiffs();
     updateBatchSelectionUI();

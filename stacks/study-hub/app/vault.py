@@ -388,7 +388,7 @@ class VaultManager:
             rel = path.relative_to(root)
             if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
                 continue
-            if rel.as_posix().endswith(".pdf"):
+            if rel.as_posix().lower().endswith(".pdf"):
                 continue
             hashes[rel.as_posix()] = hashlib.sha256(path.read_bytes()).digest()
         return hashes

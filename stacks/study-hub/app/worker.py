@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -37,7 +38,13 @@ from app.quota_client import (
     is_within_time_window,
     offline_fallback_status,
 )
-from app.vault import VaultManager, load_subject_cheat_sheet
+from app.pdfs import PdfArchiveManager, sanitize_pdf_filename
+from app.vault import (
+    VaultManager,
+    _extract_note_subjects,
+    _parse_frontmatter_mapping,
+    load_subject_cheat_sheet,
+)
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{10}_")
@@ -61,6 +68,7 @@ class StudyWorker:
         anthropic_api_key: str = "",
         providers_override: dict[str, Any] | None = None,
         status_fetcher: Callable[[], dict[str, Any]] | None = None,
+        pdf_archive: PdfArchiveManager | None = None,
     ):
         self.db = db
         self.vault = vault
@@ -69,6 +77,13 @@ class StudyWorker:
         self.anthropic_api_key = anthropic_api_key.strip()
         self.providers_override = providers_override or {}
         self._status_fetcher = status_fetcher
+        self.pdf_archive = pdf_archive or PdfArchiveManager(
+            getattr(vault, "vault_dir", vault.work_dir),
+            db.db_path.parent,
+            vault.work_dir,
+            db,
+        )
+        self._last_upload_cleanup_ts: float = 0.0
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
 
@@ -122,6 +137,73 @@ class StudyWorker:
         if "claude-api" in self.providers_override or self.anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY"):
             return "claude-api"
         return None
+
+    def _archived_pdf_refs_for_job(self, job: dict[str, Any]) -> list[str]:
+        refs: list[str] = []
+        raw_paths = [str(p).strip() for p in (job.get("attachment_paths") or []) if str(p).strip()]
+        if not raw_paths:
+            single = (job.get("attachment_path") or "").strip()
+            if single:
+                raw_paths = [single]
+        pdfs_root = self.pdf_archive.pdfs_dir.resolve()
+        for raw_p in raw_paths:
+            p = Path(raw_p)
+            if p.suffix.lower() != ".pdf":
+                continue
+            try:
+                resolved = p.resolve()
+                if resolved.is_relative_to(pdfs_root):
+                    rel = resolved.relative_to(pdfs_root)
+                    if len(rel.parts) == 2:
+                        refs.append(self.pdf_archive.vault_rel_path(rel.parts[0], rel.parts[1]))
+                        continue
+            except OSError:
+                pass
+            subj = (job.get("subject") or "").strip()
+            if subj and subj.lower() != "inbox":
+                try:
+                    canon_subj = self.pdf_archive.canonicalize_subject(subj)
+                    clean_name = sanitize_pdf_filename(p.name)
+                    refs.append(self.pdf_archive.vault_rel_path(canon_subj, clean_name))
+                except ValueError:
+                    continue
+        return list(dict.fromkeys(refs))
+
+    def _infer_subject_from_job_outputs(self, job: dict[str, Any], outcome: dict[str, Any]) -> str:
+        candidates: list[tuple[str, str]] = []
+        for rel in outcome.get("committed_files") or []:
+            if not str(rel).lower().endswith(".md"):
+                continue
+            fp = self.vault.vault_dir / rel
+            if fp.is_file():
+                try:
+                    candidates.append((str(rel), fp.read_text(encoding="utf-8", errors="replace")))
+                except OSError:
+                    continue
+        for diff in outcome.get("staged_diffs") or []:
+            rel = str(diff.get("file_path") or "")
+            if not rel.lower().endswith(".md"):
+                continue
+            content = str(diff.get("proposed_content") or "")
+            if content:
+                candidates.append((rel, content))
+
+        for rel, text in candidates:
+            fm = _parse_frontmatter_mapping(text)
+            for subj in _extract_note_subjects(fm, rel):
+                if subj and subj.strip().lower() != "inbox":
+                    try:
+                        return self.pdf_archive.canonicalize_subject(subj)
+                    except ValueError:
+                        continue
+
+        fallback = (job.get("subject") or "").strip()
+        if fallback and fallback.lower() != "inbox":
+            try:
+                return self.pdf_archive.canonicalize_subject(fallback)
+            except ValueError:
+                pass
+        return "Inbox"
 
     def _prepare_attachments(self, job: dict[str, Any], tmp_job_dir: Path) -> tuple[str, list[Path], list[Path]]:
         """Extract text from uploaded PDFs/text files and stage original attachments under /work/tmp/job-<id>."""
@@ -281,6 +363,7 @@ class StudyWorker:
                     tmp_job_dir=tmp_job_dir if tmp_job_dir.exists() else None,
                     cheat_sheet_path=cheat_sheet_path,
                     cheat_sheet_content=cheat_sheet_content,
+                    archived_pdf_refs=self._archived_pdf_refs_for_job(job),
                 )
 
                 active_provider_name = job["provider"]
@@ -317,6 +400,15 @@ class StudyWorker:
 
             if job["job_type"] == "auto_inbox" and target_rel and pre_target_sha:
                 self.db.record_inbox_triage(file_path=target_rel, file_sha256=pre_target_sha, job_id=job_id)
+                inbox_abs = self.vault.vault_dir / target_rel
+                if target_rel.lower().endswith(".pdf") and inbox_abs.is_file():
+                    inferred = self._infer_subject_from_job_outputs(job, outcome)
+                    meta = self.pdf_archive.archive_inbox_pdf(inbox_abs, subject=inferred)
+                    self.db.update_job_attachments(job_id, [meta["archive_path"]])
+                    self.db.append_job_log(
+                        job_id,
+                        f"[pdf-archive] Archived inbox PDF {target_rel} -> {meta['subject']}/{meta['filename']}",
+                    )
             elif job["job_type"] == "auto_note_audit" and target_rel and pre_target_sha:
                 audit_outcome = "staged_diff" if outcome["staged_diffs"] else "clean"
                 self.db.record_note_review(
@@ -476,6 +568,14 @@ class StudyWorker:
         schedule = status.get("schedule") or {}
         self.db.revive_paused_quota_jobs(current_usage=usage, now_utc=utc_now)
 
+        now_mono = time.monotonic()
+        if self._last_upload_cleanup_ts == 0.0 or (now_mono - self._last_upload_cleanup_ts) >= 3600.0:
+            self._last_upload_cleanup_ts = now_mono
+            try:
+                self.pdf_archive.cleanup_old_ephemeral_uploads(max_age_days=7)
+            except Exception as exc:
+                print(f"[study-worker] ephemeral upload cleanup failed: {exc}", flush=True)
+
         lease_blocked_drain = False
         for job in self.db.list_queued_jobs():
             # The queue snapshot can be stale (job cancelled via the web UI meanwhile);
@@ -577,6 +677,11 @@ class StudyWorker:
             await asyncio.to_thread(self.recover_orphaned_jobs)
         except Exception as exc:
             print(f"[study-worker] orphan recovery failed: {exc}", flush=True)
+        try:
+            await asyncio.to_thread(self.pdf_archive.cleanup_old_ephemeral_uploads, 7)
+            self._last_upload_cleanup_ts = time.monotonic()
+        except Exception as exc:
+            print(f"[study-worker] startup upload cleanup failed: {exc}", flush=True)
         while not self._stop_event.is_set():
             try:
                 await asyncio.to_thread(self.process_once)

@@ -169,6 +169,7 @@ class StudyDatabase:
                 "agy_claude_weekly_anchor_time": "",
                 "auto_idle_enabled": "1",
                 "active_subjects": "*",
+                "pdf_sync_subjects": "none",
                 "gemini_model": "gemini-2.5-pro",
                 "claude_model": "claude-3-7-sonnet-latest",
                 "drain_trigger_requested": "0",
@@ -544,6 +545,78 @@ class StudyDatabase:
                 (f"{CANCEL_MARKER}\n", now, job_id, *CANCELLABLE_JOB_STATUSES),
             )
             return cur.rowcount == 1
+
+    def update_job_attachments(self, job_id: int, attachment_paths: list[str]) -> dict[str, Any] | None:
+        norm_paths = list(dict.fromkeys(str(p).strip() for p in attachment_paths if str(p).strip()))
+        primary = norm_paths[0] if norm_paths else ""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET attachment_path = ?, attachment_paths_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (primary, json.dumps(norm_paths), now, job_id),
+            )
+        return self.get_job(job_id)
+
+    def replace_attachment_path(self, old_path: str, new_path: str) -> int:
+        old_clean = (old_path or "").strip()
+        new_clean = (new_path or "").strip()
+        if not old_clean or old_clean == new_clean:
+            return 0
+        now = utc_now_iso()
+        updated = 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, attachment_path, attachment_paths_json FROM jobs "
+                "WHERE attachment_path = ? OR attachment_paths_json LIKE ?",
+                (old_clean, f"%{old_clean}%"),
+            ).fetchall()
+            for row in rows:
+                orig_single = str(row["attachment_path"] or "").strip()
+                try:
+                    raw_list = json.loads(row["attachment_paths_json"] or "[]")
+                    if not isinstance(raw_list, list):
+                        raw_list = []
+                except json.JSONDecodeError:
+                    raw_list = []
+                orig_list = [str(p).strip() for p in raw_list if str(p).strip()]
+                new_list = [new_clean if p == old_clean else p for p in orig_list]
+                new_single = new_clean if orig_single == old_clean else orig_single
+                if new_list != orig_list or new_single != orig_single:
+                    if not new_list and new_single:
+                        new_list = [new_single]
+                    conn.execute(
+                        "UPDATE jobs SET attachment_path = ?, attachment_paths_json = ?, updated_at = ? WHERE id = ?",
+                        (new_single, json.dumps(list(dict.fromkeys(new_list))), now, int(row["id"])),
+                    )
+                    updated += 1
+        return updated
+
+    def list_protected_attachment_paths(self) -> set[str]:
+        protected: set[str] = set()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT attachment_path, attachment_paths_json FROM jobs "
+                "WHERE status IN ('queued', 'running', 'paused_quota', 'failed')"
+            ).fetchall()
+            for row in rows:
+                d = self._row_to_dict(row)
+                if not d:
+                    continue
+                for p in d.get("attachment_paths") or []:
+                    if p:
+                        protected.add(str(p))
+        return protected
+
+    def list_all_jobs_with_attachments(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE attachment_path != '' OR attachment_paths_json != '[]' ORDER BY id ASC"
+            ).fetchall()
+            return [d for r in rows if (d := self._row_to_dict(r)) is not None]
 
     # ------------------------------------------------------------------
     # Note Audit & Inbox Triage Tracking

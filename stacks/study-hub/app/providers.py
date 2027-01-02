@@ -44,6 +44,7 @@ class ProviderContext:
     tmp_job_dir: Path | None = None
     cheat_sheet_path: str = ""
     cheat_sheet_content: str = ""
+    archived_pdf_refs: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -360,6 +361,15 @@ def _pass1_instructions(ctx: ProviderContext, *, max_extracted_chars: int = 4500
     )
     if ctx.target_existing_content:
         base.append(f"\nExisting target file content:\n```markdown\n{ctx.target_existing_content}\n```")
+    if ctx.archived_pdf_refs:
+        refs_md = "\n".join(f"- `{ref}`" for ref in ctx.archived_pdf_refs)
+        base.append(
+            "\nArchived source PDF reference(s) (backed up in Study Hub archive, selectively synced via Syncthing):\n"
+            f"{refs_md}\n"
+            "- In source notes under `01_Zdroje/<Subject>/`, link each source PDF with a relative Markdown link "
+            "`[<filename>](../../99_Prilohy/<Subject>_PDFs/<filename>)` (never `[[...pdf]]` wikilinks). "
+            "Do NOT worry if the PDF is absent from the Git worktree."
+        )
     if ctx.extracted_text:
         clean_extracted = sanitize_cli_text(ctx.extracted_text)
         base.append(f"\nExtracted input material (PDF/text):\n{clean_extracted[:max_extracted_chars]}")

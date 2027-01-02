@@ -13,6 +13,7 @@ import httpx
 
 from app.anki import export_subject_apkg, summarize_anki_subjects
 from app.db import StudyDatabase
+from app.pdfs import PdfArchiveManager
 from app.quota_client import (
     AVAILABLE_MODELS,
     DEFAULT_CLAUDE_MODEL,
@@ -109,9 +110,22 @@ class SettingsBody(BaseModel):
     agy_claude_weekly_anchor_time: str | None = None
     auto_idle_enabled: bool | str | None = None
     active_subjects: str | list[str] | None = None
+    pdf_sync_subjects: str | list[str] | None = None
     default_provider: str | None = None
     gemini_model: str | None = None
     claude_model: str | None = None
+
+
+class PdfSyncBody(BaseModel):
+    subjects: list[str] | None = None
+    subject: str | None = None
+    enabled: bool | None = None
+
+
+class PdfMoveBody(BaseModel):
+    src_subject: str
+    filename: str
+    dst_subject: str
 
 
 class CalcScriptPayload(BaseModel):
@@ -141,6 +155,7 @@ class StudyHubContext:
     db: StudyDatabase
     vault: VaultManager
     quota_client: QuotaClient
+    pdf_archive: PdfArchiveManager
     evolver_internal_url: str = ""
     evolver_public_url: str = ""
     status_fetcher: Callable[[], dict[str, Any]] | None = None
@@ -168,6 +183,7 @@ def create_context(
         default_drain_window=os.environ.get("AGY_DRAIN_WINDOW", "22:00-07:00"),
     )
     vault = VaultManager(v_dir, w_dir, db)
+    pdf_archive = PdfArchiveManager(v_dir, d_dir, w_dir, db)
     q_client = QuotaClient(base_url=quota_url, consumer="study-web")
     ev_int = (
         evolver_internal_url
@@ -187,6 +203,7 @@ def create_context(
         db=db,
         vault=vault,
         quota_client=q_client,
+        pdf_archive=pdf_archive,
         evolver_internal_url=ev_int,
         evolver_public_url=ev_pub,
         status_fetcher=status_fetcher,
@@ -264,6 +281,11 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             else {"total_targets": 0, "audited_targets": 0, "untouched_targets": 0, "per_subject": {}}
         )
         diffs = [_annotate_diff(d, include_current_content=True) for d in hub.db.list_diffs(status=None, limit=50)]
+        pdf_archive = hub.pdf_archive.list_archive()
+        subject_suggestions = sorted(
+            {*vault_subjects.keys(), *(s["subject"] for s in pdf_archive["subjects"])},
+            key=str.lower,
+        )
         evolver_url = hub.evolver_public_url or f"http://{request.url.hostname or '127.0.0.1'}:3050"
 
         return templates.TemplateResponse(
@@ -290,6 +312,8 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
                 "evolver_reachable": bool(evolver_summary.get("reachable")),
                 "evolver_url": evolver_url,
                 "vault_subjects": vault_subjects,
+                "subject_suggestions": subject_suggestions,
+                "pdf_archive": pdf_archive,
                 "active_subjects": active_subjects,
                 "active_subjects_lower": {s.lower() for s in active_subjects},
                 "audit_progress": audit_progress,
@@ -373,17 +397,34 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
         files: list[UploadFile] | None = File(None),
         file: UploadFile | None = File(None),
     ):
+        try:
+            canon_subject = hub.pdf_archive.canonicalize_subject(subject)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         incoming_files = [*(files or []), *([file] if file is not None else [])]
         attachment_paths: list[str] = []
         uploads_dir = hub.work_dir / "uploads"
         for up in incoming_files:
             if up is None or not up.filename:
                 continue
-            safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(up.filename).name) or "upload.bin"
-            uploads_dir.mkdir(parents=True, exist_ok=True)
-            dst = uploads_dir / f"{uuid.uuid4().hex[:10]}_{safe_name}"
-            dst.write_bytes(await up.read())
-            attachment_paths.append(str(dst))
+            raw_bytes = await up.read()
+            if Path(up.filename).suffix.lower() == ".pdf":
+                try:
+                    meta = hub.pdf_archive.store_pdf_bytes(
+                        subject=canon_subject,
+                        filename=up.filename,
+                        content=raw_bytes,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                attachment_paths.append(meta["archive_path"])
+            else:
+                safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(up.filename).name) or "upload.bin"
+                uploads_dir.mkdir(parents=True, exist_ok=True)
+                dst = uploads_dir / f"{uuid.uuid4().hex[:10]}_{safe_name}"
+                dst.write_bytes(raw_bytes)
+                attachment_paths.append(str(dst))
 
         if not prompt.strip() and not attachment_paths:
             raise HTTPException(
@@ -402,7 +443,7 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
 
         job = hub.db.create_job(
             job_type=job_type,
-            subject=subject,
+            subject=canon_subject,
             title=title,
             prompt=effective_prompt,
             provider=provider,
@@ -565,6 +606,69 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             headers={"X-Anki-Card-Count": str(count)},
         )
 
+    # ------------------------------------------------------------------
+    # PDF Archive & Selective Syncthing Projection Endpoints
+    # ------------------------------------------------------------------
+    @app.get("/api/pdfs")
+    def list_pdfs():
+        return hub.pdf_archive.list_archive()
+
+    @app.post("/api/pdfs/sync")
+    def sync_pdfs(body: PdfSyncBody | None = None):
+        try:
+            if body is not None and body.subjects is not None:
+                sync_res = hub.pdf_archive.set_pdf_sync_subjects(body.subjects)
+            elif body is not None and body.subject is not None and body.enabled is not None:
+                canon = hub.pdf_archive.canonicalize_subject(body.subject)
+                current = hub.pdf_archive.get_pdf_sync_subjects()
+                cur_map = {s.lower(): s for s in current}
+                if body.enabled:
+                    cur_map[canon.lower()] = canon
+                else:
+                    cur_map.pop(canon.lower(), None)
+                sync_res = hub.pdf_archive.set_pdf_sync_subjects(list(cur_map.values()))
+            else:
+                sync_res = {
+                    "pdf_sync_subjects": hub.pdf_archive.get_pdf_sync_subjects(),
+                    "sync": hub.pdf_archive.sync_vault_projections(),
+                }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"archive": hub.pdf_archive.list_archive(), "sync": sync_res}
+
+    @app.post("/api/pdfs/move")
+    def move_pdf(body: PdfMoveBody):
+        try:
+            return hub.pdf_archive.move_pdf(body.src_subject, body.filename, body.dst_subject)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/pdfs/{subject}/{filename}")
+    def get_pdf(subject: str, filename: str, download: bool = False):
+        try:
+            pdf_path = hub.pdf_archive.get_pdf_path(subject, filename)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return FileResponse(
+            path=str(pdf_path),
+            filename=pdf_path.name,
+            media_type="application/pdf",
+            content_disposition_type="attachment" if download else "inline",
+        )
+
+    @app.delete("/api/pdfs/{subject}/{filename}")
+    def delete_pdf(subject: str, filename: str):
+        try:
+            return hub.pdf_archive.delete_pdf(subject, filename)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/calc")
     def list_calc():
         return {"scripts": hub.vault.list_calc_scripts()}
@@ -625,6 +729,12 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
                 updates["active_subjects"] = ",".join(cleaned) if cleaned else "none"
             else:
                 updates["active_subjects"] = body.active_subjects.strip() or "none"
+
+        if body.pdf_sync_subjects is not None:
+            try:
+                hub.pdf_archive.set_pdf_sync_subjects(body.pdf_sync_subjects)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         hub.db.set_settings_bulk(updates)
         quota_updates = {k: v for k, v in updates.items() if k in QUOTA_SETTING_FIELDS}
