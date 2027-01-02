@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
+import math
 import mimetypes
 import os
+import queue
 import re
 import shutil
+import signal
 import subprocess
+import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -59,6 +66,128 @@ QUOTA_OR_AUTH_RE = re.compile(
     r"not authenticated|login required|re-?authenticate|unauthorized)",
     re.IGNORECASE,
 )
+
+DEFAULT_AGY_PASS_TIMEOUT_SEC = 1200.0
+DEFAULT_AGY_IDLE_TIMEOUT_SEC = 300.0
+DEFAULT_AGY_TERMINATE_GRACE_SEC = 5.0
+_STDOUT_EOF = object()
+_REAL_POPEN_CLS = subprocess.Popen
+
+
+def _env_positive_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return val if (math.isfinite(val) and val > 0) else default
+
+
+def _wait_process(proc: Any, timeout: float | None = None) -> int:
+    """Wait for a process or test mock, passing timeout only when supported."""
+    if timeout is not None:
+        try:
+            sig = inspect.signature(proc.wait)
+            params = sig.parameters
+            accepts_timeout = "timeout" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = False
+        if accepts_timeout:
+            return int(proc.wait(timeout=timeout))
+    return int(proc.wait())
+
+
+def _process_group_alive(pgid: int) -> bool:
+    """Return True if any process in the given POSIX process group is still alive."""
+    if not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_safe_pgid(pgid: int | None) -> bool:
+    if pgid is None or pgid <= 0 or pgid == os.getpid():
+        return False
+    if hasattr(os, "getpgrp") and pgid == os.getpgrp():
+        return False
+    return True
+
+
+def _terminate_process_group(
+    proc: Any,
+    *,
+    pgid: int | None,
+    grace_sec: float = DEFAULT_AGY_TERMINATE_GRACE_SEC,
+) -> None:
+    """Gracefully terminate a subprocess group via SIGTERM, escalating to SIGKILL."""
+    safe_pgid = pgid if (_is_safe_pgid(pgid) and hasattr(os, "killpg")) else None
+    has_poll = callable(getattr(proc, "poll", None))
+    has_term = callable(getattr(proc, "terminate", None))
+    has_kill = callable(getattr(proc, "kill", None))
+
+    # Step A: Send SIGTERM to the isolated process group (or terminate fallback).
+    if safe_pgid is not None:
+        try:
+            os.killpg(safe_pgid, signal.SIGTERM)
+        except OSError:
+            pass
+    elif has_term:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    # Step B: Wait up to grace_sec for both parent exit and full group exit.
+    deadline = time.monotonic() + max(0.05, grace_sec)
+    while True:
+        remaining = deadline - time.monotonic()
+        if has_poll and proc.poll() is None:
+            if remaining <= 0:
+                break
+            try:
+                _wait_process(proc, timeout=min(remaining, 0.05))
+            except subprocess.TimeoutExpired:
+                continue
+        if safe_pgid is not None and _process_group_alive(safe_pgid):
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, 0.05))
+            continue
+        break
+
+    # Step C: Escalate to SIGKILL if parent or any grandchild is still alive.
+    still_alive = (has_poll and proc.poll() is None) or (
+        safe_pgid is not None and _process_group_alive(safe_pgid)
+    )
+    if still_alive:
+        if safe_pgid is not None:
+            try:
+                os.killpg(safe_pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        if has_kill:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            _wait_process(proc, timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+    elif has_poll and proc.poll() is None:
+        try:
+            _wait_process(proc, timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 # Never expose Study Hub's privileged Git/SSH credentials or live repo pointers to headless agents.
 _AGENT_STRIP_ENV_VARS = (
@@ -340,9 +469,29 @@ class AgyCliProvider:
 
     name = "agy"
 
-    def __init__(self, model: str = "gemini-helium-high", preferred_pool: str | None = None):
+    def __init__(
+        self,
+        model: str = "gemini-helium-high",
+        preferred_pool: str | None = None,
+        pass_timeout_sec: float | None = None,
+        idle_timeout_sec: float | None = None,
+        terminate_grace_sec: float = DEFAULT_AGY_TERMINATE_GRACE_SEC,
+    ):
         self.model = (model or "gemini-helium-high").strip()
         self.preferred_pool = preferred_pool
+        if pass_timeout_sec is not None and math.isfinite(float(pass_timeout_sec)) and float(pass_timeout_sec) > 0:
+            self.pass_timeout_sec = float(pass_timeout_sec)
+        else:
+            self.pass_timeout_sec = _env_positive_float("STUDY_HUB_AGY_PASS_TIMEOUT_SEC", DEFAULT_AGY_PASS_TIMEOUT_SEC)
+        if idle_timeout_sec is not None and math.isfinite(float(idle_timeout_sec)) and float(idle_timeout_sec) > 0:
+            self.idle_timeout_sec = float(idle_timeout_sec)
+        else:
+            self.idle_timeout_sec = _env_positive_float("STUDY_HUB_AGY_IDLE_TIMEOUT_SEC", DEFAULT_AGY_IDLE_TIMEOUT_SEC)
+        try:
+            grace_val = float(terminate_grace_sec)
+            self.terminate_grace_sec = max(0.05, grace_val) if math.isfinite(grace_val) else DEFAULT_AGY_TERMINATE_GRACE_SEC
+        except (TypeError, ValueError):
+            self.terminate_grace_sec = DEFAULT_AGY_TERMINATE_GRACE_SEC
 
     def run(self, ctx: ProviderContext, on_log: LogCallback) -> ProviderResult:
         agy_bin = shutil.which("agy")
@@ -439,14 +588,22 @@ class AgyCliProvider:
 
         popen_kwargs: dict[str, Any] = {
             "cwd": str(cwd),
+            "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "text": True,
             "bufsize": 1,
             "env": env,
+            "start_new_session": True,
         }
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
+        pgid: int | None = None
+        if isinstance(proc, _REAL_POPEN_CLS) and getattr(proc, "pid", None):
+            pid_val = int(proc.pid)
+            if _is_safe_pgid(pid_val):
+                pgid = pid_val
+
         collected_text: list[str] = []
         raw_lines: list[str] = []
         step_buffers: dict[int, str] = {}
@@ -454,71 +611,153 @@ class AgyCliProvider:
         result_failed = False
 
         assert proc.stdout is not None
-        for line in proc.stdout:
-            clean = line.rstrip("\n")
-            if not clean:
-                continue
-            raw_lines.append(clean)
+        line_queue: queue.Queue[Any] = queue.Queue()
+        reader_error: list[BaseException] = []
+
+        def _read_stdout() -> None:
             try:
-                evt = json.loads(clean)
-            except json.JSONDecodeError:
-                collected_text.append(clean)
-                on_log(f"[agy:out] {clean[:240]}")
-                continue
+                for raw_line in proc.stdout:  # type: ignore[union-attr]
+                    line_queue.put(raw_line)
+            except BaseException as exc:  # pragma: no cover - defensive forwarding
+                reader_error.append(exc)
+            finally:
+                line_queue.put(_STDOUT_EOF)
 
-            event_name = evt.get("event") or evt.get("type") or ""
-            if event_name == "init":
-                init_info = evt.get("init") or {}
-                on_log(
-                    f"[agy:init] cwd={init_info.get('cwd', '')} "
-                    f"mode={init_info.get('permission_mode', '')}"
-                )
-            elif event_name == "step_update":
-                su = evt.get("step_update") or {}
-                idx = int(su.get("step_index", -1))
-                stype = str(su.get("step_type", "step"))
-                state = str(su.get("state", ""))
-                delta = su.get("text_delta")
-                if isinstance(delta, str) and delta:
-                    step_buffers[idx] = step_buffers.get(idx, "") + delta
-                    collected_text.append(delta)
-                if state == "DONE":
-                    buffered = step_buffers.pop(idx, "").strip()
-                    if buffered:
-                        on_log(f"[agy:{stype}] {buffered[:400]}")
-                    elif stype != "user_input":
-                        on_log(f"[agy:{stype}] state=DONE")
-                    usage_info = su.get("usage")
-                    if isinstance(usage_info, dict):
-                        on_log(
-                            f"[agy:tokens] in={usage_info.get('input_tokens', 0)} "
-                            f"out={usage_info.get('output_tokens', 0)} "
-                            f"total={usage_info.get('total_tokens', 0)}"
-                        )
-                elif stype not in ("user_input", "agent_response"):
-                    on_log(f"[agy:{stype}] state={state}")
-            elif event_name == "result":
-                res_obj = evt.get("result") or {}
-                status = str(res_obj.get("status", ""))
-                dur = res_obj.get("duration_seconds")
-                turns = res_obj.get("num_turns")
-                resp_text = res_obj.get("response")
-                if isinstance(resp_text, str) and resp_text.strip():
-                    final_response = resp_text.strip()
-                on_log(f"[agy:result] status={status} turns={turns} duration={dur}s")
-                if status and status.upper() != "SUCCESS":
-                    result_failed = True
-            else:
-                msg = evt.get("text") or evt.get("delta") or evt.get("message") or ""
-                if isinstance(msg, str) and msg:
-                    collected_text.append(msg)
-                    on_log(f"[agy:{event_name or 'event'}] {msg[:240]}")
-                elif evt.get("tool"):
-                    on_log(f"[agy:tool] {evt.get('tool')}")
+        reader = threading.Thread(target=_read_stdout, daemon=True)
+        reader.start()
+
+        started_at = time.monotonic()
+        last_activity_at = started_at
+        pass_deadline = started_at + self.pass_timeout_sec
+        rc: int | None = None
+
+        try:
+            while True:
+                now = time.monotonic()
+                pass_remaining = pass_deadline - now
+                idle_remaining = (last_activity_at + self.idle_timeout_sec) - now
+                if pass_remaining <= 0 or idle_remaining <= 0:
+                    kind = "pass limit" if pass_remaining <= idle_remaining else "idle limit"
+                    limit = self.pass_timeout_sec if kind == "pass limit" else self.idle_timeout_sec
+                    elapsed = now - started_at
+                    on_log(
+                        f"[agy:timeout] Exceeded {kind} ({limit:.2f}s) after {elapsed:.2f}s; "
+                        "terminating subprocess group."
+                    )
+                    _terminate_process_group(proc, pgid=pgid, grace_sec=self.terminate_grace_sec)
+                    combined = "\n".join(raw_lines)
+                    tail = f": {combined[-400:]}" if combined else ""
+                    msg = f"agy CLI timed out ({kind} {limit:.2f}s, elapsed {elapsed:.2f}s){tail}"
+                    if QUOTA_OR_AUTH_RE.search(combined):
+                        raise QuotaOrAuthError(msg)
+                    raise ProviderError(msg)
+
+                wait_slice = min(pass_remaining, idle_remaining)
+                try:
+                    item = line_queue.get(timeout=wait_slice)
+                except queue.Empty:
+                    continue
+
+                if item is _STDOUT_EOF:
+                    break
+
+                last_activity_at = time.monotonic()
+                clean = item.rstrip("\n")
+                if not clean:
+                    continue
+                raw_lines.append(clean)
+                try:
+                    evt = json.loads(clean)
+                except json.JSONDecodeError:
+                    collected_text.append(clean)
+                    on_log(f"[agy:out] {clean[:240]}")
+                    continue
+
+                event_name = evt.get("event") or evt.get("type") or ""
+                if event_name == "init":
+                    init_info = evt.get("init") or {}
+                    on_log(
+                        f"[agy:init] cwd={init_info.get('cwd', '')} "
+                        f"mode={init_info.get('permission_mode', '')}"
+                    )
+                elif event_name == "step_update":
+                    su = evt.get("step_update") or {}
+                    idx = int(su.get("step_index", -1))
+                    stype = str(su.get("step_type", "step"))
+                    state = str(su.get("state", ""))
+                    delta = su.get("text_delta")
+                    if isinstance(delta, str) and delta:
+                        step_buffers[idx] = step_buffers.get(idx, "") + delta
+                        collected_text.append(delta)
+                    if state == "DONE":
+                        buffered = step_buffers.pop(idx, "").strip()
+                        if buffered:
+                            on_log(f"[agy:{stype}] {buffered[:400]}")
+                        elif stype != "user_input":
+                            on_log(f"[agy:{stype}] state=DONE")
+                        usage_info = su.get("usage")
+                        if isinstance(usage_info, dict):
+                            on_log(
+                                f"[agy:tokens] in={usage_info.get('input_tokens', 0)} "
+                                f"out={usage_info.get('output_tokens', 0)} "
+                                f"total={usage_info.get('total_tokens', 0)}"
+                            )
+                    elif stype not in ("user_input", "agent_response"):
+                        on_log(f"[agy:{stype}] state={state}")
+                elif event_name == "result":
+                    res_obj = evt.get("result") or {}
+                    status = str(res_obj.get("status", ""))
+                    dur = res_obj.get("duration_seconds")
+                    turns = res_obj.get("num_turns")
+                    resp_text = res_obj.get("response")
+                    if isinstance(resp_text, str) and resp_text.strip():
+                        final_response = resp_text.strip()
+                    on_log(f"[agy:result] status={status} turns={turns} duration={dur}s")
+                    if status and status.upper() != "SUCCESS":
+                        result_failed = True
                 else:
-                    on_log(f"[agy:{event_name or 'event'}] {clean[:200]}")
+                    msg = evt.get("text") or evt.get("delta") or evt.get("message") or ""
+                    if isinstance(msg, str) and msg:
+                        collected_text.append(msg)
+                        on_log(f"[agy:{event_name or 'event'}] {msg[:240]}")
+                    elif evt.get("tool"):
+                        on_log(f"[agy:tool] {evt.get('tool')}")
+                    else:
+                        on_log(f"[agy:{event_name or 'event'}] {clean[:200]}")
 
-        rc = proc.wait()
+            if reader_error:
+                raise reader_error[0]
+
+            wait_remaining = max(0.05, pass_deadline - time.monotonic())
+            try:
+                rc = _wait_process(proc, timeout=wait_remaining)
+            except subprocess.TimeoutExpired:
+                elapsed = time.monotonic() - started_at
+                on_log(
+                    f"[agy:timeout] Process did not exit after stdout closed "
+                    f"(pass limit {self.pass_timeout_sec:.2f}s, elapsed {elapsed:.2f}s); "
+                    "terminating subprocess group."
+                )
+                _terminate_process_group(proc, pgid=pgid, grace_sec=self.terminate_grace_sec)
+                combined = "\n".join(raw_lines)
+                tail = f": {combined[-400:]}" if combined else ""
+                err_msg = (
+                    f"agy CLI did not exit after stdout closed "
+                    f"(pass limit {self.pass_timeout_sec:.2f}s, elapsed {elapsed:.2f}s){tail}"
+                )
+                if QUOTA_OR_AUTH_RE.search(combined):
+                    raise QuotaOrAuthError(err_msg)
+                raise ProviderError(err_msg)
+        finally:
+            if callable(getattr(proc, "poll", None)) and proc.poll() is None:
+                _terminate_process_group(proc, pgid=pgid, grace_sec=self.terminate_grace_sec)
+            if hasattr(proc.stdout, "close"):
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            reader.join(timeout=1.0)
+
         combined = "\n".join(raw_lines)
         if QUOTA_OR_AUTH_RE.search(combined) and (rc != 0 or result_failed):
             raise QuotaOrAuthError(f"agy CLI reported quota/auth failure (rc={rc}): {combined[-400:]}")
@@ -568,16 +807,20 @@ class _JsonApiProviderBase:
         for entry in data1.get("calc_scripts") or []:
             rel = str(entry.get("path", "")).strip().lstrip("/")
             if rel and (ctx.wt_path / rel).is_file():
-                proc = subprocess.run(
-                    ["python3", str(ctx.wt_path / rel)],
-                    cwd=str(ctx.wt_path),
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-                calc_logs.append(f"{rel} rc={proc.returncode}: {(proc.stdout + proc.stderr).strip()[:500]}")
-                on_log(f"[{self.name}] calc {rel} -> rc={proc.returncode}")
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, str(ctx.wt_path / rel)],
+                        cwd=str(ctx.wt_path),
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    calc_logs.append(f"{rel} rc={proc.returncode}: {(proc.stdout + proc.stderr).strip()[:500]}")
+                    on_log(f"[{self.name}] calc {rel} -> rc={proc.returncode}")
+                except subprocess.TimeoutExpired:
+                    calc_logs.append(f"{rel} TIMEOUT after 30s")
+                    on_log(f"[{self.name}] calc {rel} -> TIMEOUT after 30s")
 
         on_log(f"[{self.name}] Running Pass 2 (Anti-Balast Auditor)...")
         system_p2 = (
