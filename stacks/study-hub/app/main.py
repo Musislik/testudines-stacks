@@ -431,6 +431,19 @@ def create_app(ctx: StudyHubContext | None = None) -> Any:
             raise HTTPException(status_code=404, detail="Job not found")
         return job
 
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: int):
+        existing = hub.db.get_job(job_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if not hub.db.cancel_job(job_id):
+            current = hub.db.get_job(job_id) or existing
+            raise HTTPException(
+                status_code=409,
+                detail=f"Job #{job_id} cannot be cancelled in status '{current['status']}'.",
+            )
+        return hub.db.get_job(job_id)
+
     @app.post("/api/queue/trigger-drain")
     def trigger_drain():
         promoted = hub.db.promote_drain_jobs()
