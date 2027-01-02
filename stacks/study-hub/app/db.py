@@ -15,6 +15,12 @@ _UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{10}_")
 RECOVERY_REQUEUE_MARKER = "[recovery] requeued:"
 RECOVERY_FAIL_MARKER = "[recovery] failed:"
 MANUAL_RETRY_MARKER = "[retry] manual retry requested; recovery counter reset."
+CANCEL_MARKER = "[cancel] cancelled by user before execution."
+
+# Statuses in which a job is not executing and may be cancelled safely.
+CANCELLABLE_JOB_STATUSES = ("queued", "paused_quota")
+# Statuses from which a manual retry (re-queue) is allowed.
+RETRYABLE_JOB_STATUSES = ("paused_quota", "failed", "cancelled")
 
 
 def utc_now_iso() -> str:
@@ -504,17 +510,40 @@ class StudyDatabase:
 
     def retry_job(self, job_id: int) -> dict[str, Any] | None:
         now = utc_now_iso()
+        placeholders = ", ".join("?" for _ in RETRYABLE_JOB_STATUSES)
         with self._connect() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE jobs
                 SET status = 'queued', schedule_mode = 'immediate', error_message = '',
                     logs = logs || ?, updated_at = ?
-                WHERE id = ? AND status IN ('paused_quota', 'failed')
+                WHERE id = ? AND status IN ({placeholders})
                 """,
-                (f"{MANUAL_RETRY_MARKER}\n", now, job_id),
+                (f"{MANUAL_RETRY_MARKER}\n", now, job_id, *RETRYABLE_JOB_STATUSES),
             )
         return self.get_job(job_id)
+
+    def cancel_job(self, job_id: int) -> bool:
+        """
+        Atomically cancel a job that has not started executing.
+
+        Only `queued` and `paused_quota` jobs can be cancelled. The status check
+        lives in the UPDATE itself, so it cannot race with `claim_job`: exactly
+        one of the two wins. Returns True when the job was cancelled.
+        """
+        now = utc_now_iso()
+        placeholders = ", ".join("?" for _ in CANCELLABLE_JOB_STATUSES)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"""
+                UPDATE jobs
+                SET status = 'cancelled', error_message = '',
+                    logs = logs || ?, updated_at = ?
+                WHERE id = ? AND status IN ({placeholders})
+                """,
+                (f"{CANCEL_MARKER}\n", now, job_id, *CANCELLABLE_JOB_STATUSES),
+            )
+            return cur.rowcount == 1
 
     # ------------------------------------------------------------------
     # Note Audit & Inbox Triage Tracking

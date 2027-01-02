@@ -478,6 +478,12 @@ class StudyWorker:
 
         lease_blocked_drain = False
         for job in self.db.list_queued_jobs():
+            # The queue snapshot can be stale (job cancelled via the web UI meanwhile);
+            # skip without acquiring an agy-quota lease for a job that will not run.
+            fresh = self.db.get_job(job["id"])
+            if fresh is None or fresh["status"] != "queued":
+                continue
+            job = fresh
             if job["schedule_mode"] != "drain":
                 imm_pool = str(schedule.get("recommended_immediate_pool") or "gemini")
                 imm_model = str(schedule.get("recommended_immediate_model") or "") or None

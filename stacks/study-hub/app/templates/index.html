@@ -158,7 +158,7 @@
     .status-completed, .status-approved { background: #166534; color: #dcfce7; }
     .status-paused_quota, .status-reworking { background: #92400e; color: #fef3c7; }
     .status-failed, .status-rejected, .status-rolled_back { background: #991b1b; color: #fee2e2; }
-    .status-reverted { background: #475569; color: #f1f5f9; }
+    .status-reverted, .status-cancelled { background: #475569; color: #f1f5f9; }
     .status-pending { background: #3730a3; color: #e0e7ff; }
     .muted { color: var(--muted); font-size: 0.88rem; }
     .hidden { display: none; }
@@ -570,9 +570,14 @@
           <summary class="muted" style="cursor:pointer;">Zobrazit log běhu</summary>
           <pre class="diff-box">{{ job.logs }}</pre>
         </details>
-        {% if job.status in ['paused_quota', 'failed'] %}
+        {% if job.status in ['paused_quota', 'failed', 'cancelled', 'queued'] %}
         <div class="btn-row">
+          {% if job.status != 'queued' %}
           <button type="button" class="btn btn-amber" onclick="retryJob({{ job.id }})">Zkusit znovu</button>
+          {% endif %}
+          {% if job.status in ['queued', 'paused_quota'] %}
+          <button type="button" class="btn btn-red" id="cancel-btn-{{ job.id }}" onclick="cancelJob({{ job.id }})">Zrušit úlohu</button>
+          {% endif %}
         </div>
         {% endif %}
       </div>
@@ -947,6 +952,15 @@
     async function retryJob(id) {
       const res = await fetch("/api/jobs/" + id + "/retry", { method: "POST" });
       if (res.ok) location.reload();
+    }
+
+    async function cancelJob(id) {
+      if (!confirm("Zrušit úlohu #" + id + "? Dosud nespuštěná úloha už nebude zpracována.")) return;
+      const res = await fetch("/api/jobs/" + id + "/cancel", { method: "POST" });
+      if (res.ok) return location.reload();
+      const data = await res.json().catch(() => ({}));
+      showFlash("Úlohu nelze zrušit: " + (data.detail || res.statusText));
+      setTimeout(() => location.reload(), 1200);
     }
 
     async function triggerDrain() {
