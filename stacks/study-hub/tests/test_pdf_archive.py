@@ -265,13 +265,14 @@ class PdfArchiveTests(unittest.TestCase):
         old_queued = up / "3333333333_queued.txt"
         old_paused = up / "4444444444_paused.png"
         recent_done = up / "5555555555_recent.png"
-        for f in (old_done, old_failed, old_queued, old_paused, recent_done):
+        old_pdf = up / "6666666666_legacy.pdf"
+        for f in (old_done, old_failed, old_queued, old_paused, recent_done, old_pdf):
             f.write_bytes(b"data")
 
         now_ts = time.time()
         ten_days_ago = now_ts - 10 * 86400
         one_day_ago = now_ts - 86400
-        for f in (old_done, old_failed, old_queued, old_paused):
+        for f in (old_done, old_failed, old_queued, old_paused, old_pdf):
             os.utime(f, (ten_days_ago, ten_days_ago))
         os.utime(recent_done, (one_day_ago, one_day_ago))
 
@@ -295,11 +296,15 @@ class PdfArchiveTests(unittest.TestCase):
             job_type="quick_capture", subject="POVa", title="recent", prompt="x",
             status="completed", attachment_paths=[str(recent_done)],
         )
+        self.ctx.db.create_job(
+            job_type="ingest_pdf", subject="PSO", title="legacy-pdf", prompt="x",
+            status="completed", attachment_paths=[str(old_pdf)],
+        )
 
         res = self.mgr.cleanup_old_ephemeral_uploads(max_age_days=7, now_ts=now_ts)
         self.assertEqual(res["removed"], ["1111111111_done.png"])
         self.assertFalse(old_done.exists())
-        for kept in (old_failed, old_queued, old_paused, recent_done):
+        for kept in (old_failed, old_queued, old_paused, recent_done, old_pdf):
             self.assertTrue(kept.exists(), f"{kept.name} must be preserved")
 
     def test_8_migrate_legacy_pdfs_dry_run_live_and_idempotent(self) -> None:
@@ -340,10 +345,20 @@ class PdfArchiveTests(unittest.TestCase):
                 "/work/uploads/587e818515_MPCPSOcv5_2026_final.pdf",
             ],
         )
+        self.ctx.db.create_job(
+            job_type="ingest_pdf",
+            subject="PSO",
+            title="Missing legacy",
+            prompt="p",
+            status="completed",
+            attachment_paths=["/work/uploads/9999999999_missing.pdf"],
+        )
 
         # Dry run leaves filesystem untouched.
         dry = self.mgr.migrate_legacy_pdfs(dry_run=True)
         self.assertEqual(dry["errors"], [])
+        self.assertEqual(len(dry["missing_legacy_uploads"]), 1)
+        self.assertIn("9999999999_missing.pdf", dry["missing_legacy_uploads"][0])
         self.assertEqual(len(dry["vault_pdfs_migrated"]), 1)
         self.assertEqual(len(dry["upload_pdfs_migrated"]), 3)
         self.assertTrue(pova_pdf.is_file())
@@ -352,6 +367,7 @@ class PdfArchiveTests(unittest.TestCase):
         # Live migration archives all PDFs, rewrites both DB jobs, removes uploads and un-synced vault dir.
         live = self.mgr.migrate_legacy_pdfs(dry_run=False)
         self.assertEqual(live["errors"], [])
+        self.assertEqual(len(live["missing_legacy_uploads"]), 1)
         self.assertEqual(live["jobs_updated"], 2)
         self.assertFalse(pova_dir.exists())
         self.assertFalse(cv3.exists())

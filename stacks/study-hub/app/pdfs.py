@@ -659,6 +659,9 @@ class PdfArchiveManager:
         for item in sorted(uploads_dir.iterdir()):
             if not item.is_file():
                 continue
+            if item.suffix.lower() == ".pdf":
+                kept += 1
+                continue
             item_res = ""
             try:
                 item_res = str(item.resolve())
@@ -699,6 +702,7 @@ class PdfArchiveManager:
                 "vault_pdfs_migrated": [],
                 "upload_pdfs_migrated": [],
                 "orphan_uploads_migrated": [],
+                "missing_legacy_uploads": [],
                 "jobs_updated": 0,
                 "sync": None,
                 "errors": [],
@@ -763,7 +767,7 @@ class PdfArchiveManager:
                         continue
                     src = self._locate_legacy_upload(raw_p)
                     if src is None:
-                        report["errors"].append(f"job #{job['id']}: missing upload PDF {raw_p}")
+                        report["missing_legacy_uploads"].append(f"job #{job['id']}: missing upload PDF {raw_p}")
                         new_paths.append(raw_p)
                         continue
                     try:
