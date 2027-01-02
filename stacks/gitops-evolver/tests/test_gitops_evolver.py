@@ -435,6 +435,66 @@ class GitOpsDeployerTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        self.ssh_dir = self.base / "ssh"
+        self.ssh_dir.mkdir(parents=True, exist_ok=True)
+        self.deploy_key = self.ssh_dir / "id_ed25519_deploy_pyxis"
+        self.deploy_key.write_text("DUMMY-KEY", encoding="utf-8")
+        self.deploy_kh = self.ssh_dir / "known_hosts_deploy"
+        self.deploy_kh.write_text("10.20.0.10 ssh-ed25519 AAAA\n", encoding="utf-8")
+
+        self.targets_file = self.base / "targets.yaml"
+        self.targets_file.write_text(
+            f"""version: 1
+targets:
+  study-hub:
+    enabled: true
+    git:
+      remote: forgejo
+      default_branch: master
+    deploy:
+      mode: local_compose
+      stack: study-hub
+      health_url: http://study-web:3040/api/health
+      health_timeout_sec: 5
+  gitops-evolver:
+    enabled: true
+    deploy:
+      mode: local_compose
+      stack: gitops-evolver
+  pyxis-tlm:
+    enabled: true
+    git:
+      remote: forgejo
+      default_branch: master
+    deploy:
+      mode: ssh_script
+      host: 10.20.0.10
+      port: 22
+      user: torizon
+      ssh_key_path: {self.deploy_key}
+      known_hosts_path: {self.deploy_kh}
+      remote_script: /home/torizon/pyxis-tlm/deploy.sh
+      health_timeout_sec: 30
+  bad-ssh-key:
+    enabled: true
+    deploy:
+      mode: ssh_script
+      host: 10.20.0.11
+      port: 22
+      user: torizon
+      ssh_key_path: /etc/passwd
+      known_hosts_path: {self.deploy_kh}
+      remote_script: /home/torizon/deploy.sh
+  bad-health-url:
+    enabled: true
+    deploy:
+      mode: local_compose
+      stack: study-hub
+      health_url: http://169.254.169.254/latest/meta-data
+""",
+            encoding="utf-8",
+        )
+
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
@@ -464,7 +524,8 @@ class GitOpsDeployerTests(unittest.TestCase):
 
         svc = self.dep_mod.create_service(
             stacks_root=self.stacks_root,
-            allowed_stacks={"study-hub", "gitops-evolver"},
+            targets_file=self.targets_file,
+            ssh_dir=self.ssh_dir,
             internal_token="secret-deploy-token",
             cmd_runner=fake_runner,
             http_checker=lambda _url, _t: (health_ok["val"], "ok" if health_ok["val"] else "500 error"),
@@ -473,26 +534,63 @@ class GitOpsDeployerTests(unittest.TestCase):
         HttpExc = self.dep_mod.HTTPException
 
         with self.assertRaises(HttpExc) as e_self:
-            svc.deploy_stack(Req(stack="gitops-evolver"))
+            svc.deploy(Req(target="gitops-evolver"))
         self.assertEqual(e_self.exception.status_code, 403)
 
-        with self.assertRaises(HttpExc) as e_ref:
-            svc.deploy_stack(Req(stack="study-hub", branch="--evil"))
-        self.assertEqual(e_ref.exception.status_code, 400)
+        with self.assertRaises(HttpExc) as e_unknown:
+            svc.deploy(Req(target="unregistered"))
+        self.assertEqual(e_unknown.exception.status_code, 403)
 
         with self.assertRaises(HttpExc) as e_ssrf:
-            svc.deploy_stack(Req(stack="study-hub", health_url="http://169.254.169.254/latest/meta-data"))
+            svc.deploy(Req(target="bad-health-url"))
         self.assertEqual(e_ssrf.exception.status_code, 400)
 
-        ok = svc.deploy_stack(Req(stack="study-hub", health_timeout_sec=5))
+        with self.assertRaises(HttpExc) as e_bad_key:
+            svc.deploy(Req(target="bad-ssh-key"))
+        self.assertEqual(e_bad_key.exception.status_code, 403)
+
+        ok = svc.deploy(Req(target="study-hub"))
         self.assertEqual(ok["status"], "deployed")
         self.assertTrue(any("study-hub-web:rollback" in c for c in executed_cmds))
 
         executed_cmds.clear()
         health_ok["val"] = False
-        rb = svc.deploy_stack(Req(stack="study-hub", health_timeout_sec=2))
+        rb = svc.deploy(Req(target="study-hub"))
         self.assertEqual(rb["status"], "rolled_back")
         self.assertTrue(any("reset" in c and "--hard" in c for c in executed_cmds))
+
+        # ssh_script modes: deployed (rc=0), failed (rc=1), unreachable (rc=255)
+        ssh_mode = {"rc": 0, "stderr": ""}
+        ssh_cmds: list[list[str]] = []
+
+        def fake_ssh_runner(cmd: list[str], *, cwd=None, env=None, timeout=300.0):
+            ssh_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, ssh_mode["rc"], stdout="remote-out", stderr=ssh_mode["stderr"])
+
+        svc_ssh = self.dep_mod.create_service(
+            stacks_root=self.stacks_root,
+            targets_file=self.targets_file,
+            ssh_dir=self.ssh_dir,
+            internal_token="secret-deploy-token",
+            cmd_runner=fake_ssh_runner,
+        )
+        res_ok = svc_ssh.deploy(Req(target="pyxis-tlm", expected_commit="abcdef123456"))
+        self.assertEqual(res_ok["status"], "deployed")
+        self.assertIn("StrictHostKeyChecking=yes", ssh_cmds[0])
+        self.assertIn("BatchMode=yes", ssh_cmds[0])
+        self.assertIn("/home/torizon/pyxis-tlm/deploy.sh abcdef123456", ssh_cmds[0])
+
+        ssh_mode.update(rc=1, stderr="compose up failed")
+        res_fail = svc_ssh.deploy(Req(target="pyxis-tlm", expected_commit="abcdef123456"))
+        self.assertEqual(res_fail["status"], "failed")
+
+        ssh_mode.update(rc=255, stderr="ssh: connect to host 10.20.0.10 port 22: No route to host")
+        res_unreach = svc_ssh.deploy(Req(target="pyxis-tlm", expected_commit="abcdef123456"))
+        self.assertEqual(res_unreach["status"], "unreachable")
+
+        listed = {row["stack"]: row for row in svc_ssh.list_stacks()}
+        self.assertIn("study-hub", listed)
+        self.assertEqual(listed["pyxis-tlm"]["mode"], "ssh_script")
 
     @unittest.skipIf(TestClient is None, "FastAPI TestClient not installed")
     def test_auth_allowlist_self_deploy_guard_and_auto_rollback(self) -> None:
@@ -521,7 +619,8 @@ class GitOpsDeployerTests(unittest.TestCase):
 
         svc = self.dep_mod.create_service(
             stacks_root=self.stacks_root,
-            allowed_stacks={"study-hub", "gitops-evolver"},  # gitops-evolver MUST still be stripped!
+            targets_file=self.targets_file,
+            ssh_dir=self.ssh_dir,
             internal_token="secret-deploy-token",
             cmd_runner=fake_runner,
             http_checker=lambda _url, _t: (health_ok["val"], "ok" if health_ok["val"] else "500 error"),
@@ -530,20 +629,20 @@ class GitOpsDeployerTests(unittest.TestCase):
         client = TestClient(app)
 
         # 1. Missing/wrong token rejected
-        self.assertEqual(client.post("/api/deploy", json={"stack": "study-hub"}).status_code, 401)
+        self.assertEqual(client.post("/api/deploy", json={"target": "study-hub"}).status_code, 401)
         self.assertEqual(
-            client.post("/api/deploy", json={"stack": "study-hub"}, headers={"Authorization": "Bearer wrong"}).status_code,
+            client.post("/api/deploy", json={"target": "study-hub"}, headers={"Authorization": "Bearer wrong"}).status_code,
             403,
         )
 
         hdrs = {"Authorization": "Bearer secret-deploy-token"}
 
-        # 2. Protected self-deploy strictly blocked even if configured in allowed_stacks
-        self.assertEqual(client.post("/api/deploy", json={"stack": "gitops-evolver"}, headers=hdrs).status_code, 403)
-        self.assertEqual(client.post("/api/deploy", json={"stack": "minecraft"}, headers=hdrs).status_code, 403)
+        # 2. Protected self-deploy strictly blocked even if present in targets.yaml
+        self.assertEqual(client.post("/api/deploy", json={"target": "gitops-evolver"}, headers=hdrs).status_code, 403)
+        self.assertEqual(client.post("/api/deploy", json={"target": "minecraft"}, headers=hdrs).status_code, 403)
 
-        # 3. Happy path deploy
-        r_ok = client.post("/api/deploy", json={"stack": "study-hub", "health_timeout_sec": 5}, headers=hdrs)
+        # 3. Happy path deploy (using legacy `stack` alias works too)
+        r_ok = client.post("/api/deploy", json={"stack": "study-hub"}, headers=hdrs)
         self.assertEqual(r_ok.status_code, 200)
         body = r_ok.json()
         self.assertEqual(body["status"], "deployed")
@@ -555,10 +654,9 @@ class GitOpsDeployerTests(unittest.TestCase):
         executed_cmds.clear()
         head_sha["val"] = "bbbb2222"
         health_ok["val"] = False
-        r_rb = client.post("/api/deploy", json={"stack": "study-hub", "health_timeout_sec": 5}, headers=hdrs)
+        r_rb = client.post("/api/deploy", json={"target": "study-hub"}, headers=hdrs)
         self.assertEqual(r_rb.status_code, 200)
-        rb_body = r_rb.json()
-        self.assertEqual(rb_body["status"], "rolled_back")
+        self.assertEqual(r_rb.json()["status"], "rolled_back")
         self.assertTrue(any("reset" in c and "--hard" in c for c in executed_cmds))
         self.assertTrue(any("up" in c and "--no-build" in c for c in executed_cmds))
 
@@ -568,27 +666,13 @@ class GitOpsDeployerTests(unittest.TestCase):
         health_ok["val"] = True
         r_mis = client.post(
             "/api/deploy",
-            json={"stack": "study-hub", "expected_commit": "deadbeef", "health_timeout_sec": 5},
+            json={"target": "study-hub", "expected_commit": "deadbeef"},
             headers=hdrs,
         )
         self.assertEqual(r_mis.status_code, 200)
         self.assertEqual(r_mis.json()["status"], "failed")
         self.assertIn("expected_commit mismatch", r_mis.json()["reason"])
         self.assertFalse(any("build" in c for c in executed_cmds))
-
-        # 6. Invalid git ref or external health_url rejected with HTTP 400
-        self.assertEqual(
-            client.post("/api/deploy", json={"stack": "study-hub", "branch": "--evil"}, headers=hdrs).status_code,
-            400,
-        )
-        self.assertEqual(
-            client.post(
-                "/api/deploy",
-                json={"stack": "study-hub", "health_url": "http://169.254.169.254/latest/meta-data"},
-                headers=hdrs,
-            ).status_code,
-            400,
-        )
 
 
 class GitOpsEvolverTests(unittest.TestCase):
@@ -601,11 +685,14 @@ class GitOpsEvolverTests(unittest.TestCase):
 
         from evolver.db import EvolverDatabase
         from evolver.sandbox import SandboxManager
-        from evolver.targets import is_allowed_stack_path
+        from evolver.targets import TargetRegistry, is_allowed_path, is_protected_deletion, load_targets_yaml
 
         self.EvolverDatabase = EvolverDatabase
         self.SandboxManager = SandboxManager
-        self.is_allowed_stack_path = is_allowed_stack_path
+        self.TargetRegistry = TargetRegistry
+        self.is_allowed_path = is_allowed_path
+        self.is_protected_deletion = is_protected_deletion
+        self.load_targets_yaml = load_targets_yaml
         if TestClient is not None:
             from evolver.web import create_app, create_context
 
@@ -615,11 +702,13 @@ class GitOpsEvolverTests(unittest.TestCase):
             self.create_app = None
             self.create_context = None
 
-        # Set up isolated testudines-stacks repo with remote + study-hub fixture
+        self.repos_dir = self.base / "repos"
+        self.repos_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. testudines-stacks repo with remote + study-hub fixture
         self.stacks_remote = self.base / "stacks-remote.git"
         subprocess.run(["git", "init", "--bare", str(self.stacks_remote)], check=True, capture_output=True)
-
-        self.stacks_repo = self.base / "repos" / "testudines-stacks"
+        self.stacks_repo = self.repos_dir / "testudines-stacks"
         sh_dir = self.stacks_repo / "stacks" / "study-hub"
         sh_dir.mkdir(parents=True, exist_ok=True)
         shutil.copytree(STUDY_HUB_STACK / "app", sh_dir / "app", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -628,28 +717,177 @@ class GitOpsEvolverTests(unittest.TestCase):
         shutil.copy2(STUDY_HUB_STACK / "requirements-web.txt", sh_dir / "requirements-web.txt")
         (sh_dir / "tests").mkdir(parents=True, exist_ok=True)
         (sh_dir / "tests" / "test_fast.py").write_text(
-            "import unittest\nclass Fast(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+            "import os, unittest\n"
+            "class Fast(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(os.environ.get('EVOLVER_REPO_STUDY_VAULT'))\n"
+            "        self.assertTrue(os.environ.get('EVOLVER_TMP_DIR'))\n",
             encoding="utf-8",
         )
-        subprocess.run(["git", "init", "-b", "master"], cwd=self.stacks_repo, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "test"], cwd=self.stacks_repo, check=True)
-        subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=self.stacks_repo, check=True)
-        subprocess.run(["git", "add", "-A"], cwd=self.stacks_repo, check=True)
-        subprocess.run(["git", "commit", "-m", "chore: init"], cwd=self.stacks_repo, check=True, capture_output=True)
-        subprocess.run(["git", "remote", "add", "forgejo", str(self.stacks_remote)], cwd=self.stacks_repo, check=True)
-        subprocess.run(["git", "push", "forgejo", "master"], cwd=self.stacks_repo, check=True, capture_output=True)
+        self._init_git_repo(self.stacks_repo, self.stacks_remote)
+
+        # 2. study-vault repo with remote
+        self.vault_remote = self.base / "vault-remote.git"
+        subprocess.run(["git", "init", "--bare", str(self.vault_remote)], check=True, capture_output=True)
+        self.vault_repo = self.base / "vault"
+        (self.vault_repo / "scripts").mkdir(parents=True, exist_ok=True)
+        (self.vault_repo / "scripts" / "validate_notes.py").write_text("print('VAULT_OK')\n", encoding="utf-8")
+        (self.vault_repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+        self._init_git_repo(self.vault_repo, self.vault_remote)
+
+        # 3. External C repo (`my-c-app`) with bare remote
+        self.c_remote = self.base / "c-remote.git"
+        subprocess.run(["git", "init", "--bare", str(self.c_remote)], check=True, capture_output=True)
+        self.c_repo = self.base / "seed-c"
+        self.c_repo.mkdir(parents=True, exist_ok=True)
+        (self.c_repo / "main.c").write_text(
+            '#include <stdio.h>\nint main(void) { printf("C_OK\\n"); return 0; }\n',
+            encoding="utf-8",
+        )
+        self._init_git_repo(self.c_repo, self.c_remote)
+
+        self.approve_sentinel = self.base / "approve_check_ran"
+        self.targets_file = self.base / "targets.yaml"
+        self.targets_file.write_text(
+            f"""version: 1
+targets:
+  study-hub:
+    enabled: true
+    description: "Study Hub"
+    companion_targets:
+      - study-vault
+    git:
+      repo_key: testudines-stacks
+      remote: forgejo
+      default_branch: master
+      subdir: stacks/study-hub
+    paths:
+      allowed:
+        - "README.md"
+        - "compose.yaml"
+        - "Dockerfile*"
+        - "requirements*.txt"
+        - "**/*.py"
+        - "**/*.md"
+      protected:
+        - "secrets/**"
+      protected_deletions:
+        - "compose.yaml"
+    verify:
+      compile_check: true
+      checks:
+        - 'touch {self.approve_sentinel} && PYTHONPATH="$EVOLVER_TARGET_DIR" python3 -m unittest discover -s tests -p "test_*.py"'
+    deploy:
+      mode: local_compose
+      stack: study-hub
+      health_url: http://study-web:3040/api/health
+  study-vault:
+    enabled: true
+    description: "Study Vault"
+    git:
+      local_path: {self.vault_repo}
+      remote: forgejo
+      default_branch: master
+      subdir: ""
+    paths:
+      allowed:
+        - "AGENTS.md"
+        - "scripts/**/*.py"
+      protected: []
+      protected_deletions:
+        - "scripts/validate_notes.py"
+    verify:
+      compile_check: true
+      checks:
+        - "python3 scripts/validate_notes.py"
+    deploy:
+      mode: none
+  my-c-app:
+    enabled: true
+    description: "External C app"
+    git:
+      repo_key: my-c-app
+      remote: forgejo
+      repo_url: {self.c_remote}
+      default_branch: master
+      subdir: ""
+    paths:
+      allowed:
+        - "*.c"
+        - "*.h"
+        - "README.md"
+      protected: []
+      protected_deletions: []
+    verify:
+      compile_check: false
+      checks:
+        - 'gcc -Wall -Wextra -o "$EVOLVER_TMP_DIR/app" main.c && "$EVOLVER_TMP_DIR/app"'
+    deploy:
+      mode: ssh_script
+      host: 10.20.0.10
+      port: 22
+      user: torizon
+      ssh_key_path: /ssh/id_ed25519_deploy
+      known_hosts_path: /ssh/known_hosts_deploy
+      remote_script: /home/torizon/c-app/deploy.sh
+  disabled-ext:
+    enabled: false
+    description: "Disabled repo"
+    git:
+      repo_key: disabled-ext
+      remote: forgejo
+      repo_url: {self.c_remote}
+    paths:
+      allowed:
+        - "*.py"
+    deploy:
+      mode: none
+""",
+            encoding="utf-8",
+        )
+        self.registry = self.TargetRegistry(self.targets_file)
+
+    @staticmethod
+    def _init_git_repo(repo: Path, remote: Path) -> None:
+        subprocess.run(["git", "init", "-b", "master"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: init"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "forgejo", str(remote)], cwd=repo, check=True)
+        subprocess.run(["git", "push", "forgejo", "master"], cwd=repo, check=True, capture_output=True)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_target_whitelist_allows_dockerfile_and_compose_blocks_env_and_self(self) -> None:
-        self.assertTrue(self.is_allowed_stack_path("study-hub", "Dockerfile.web"))
-        self.assertTrue(self.is_allowed_stack_path("study-hub", "requirements-web.txt"))
-        self.assertTrue(self.is_allowed_stack_path("study-hub", "compose.yaml"))
-        self.assertFalse(self.is_allowed_stack_path("study-hub", ".env"))
-        self.assertFalse(self.is_allowed_stack_path("gitops-evolver", "compose.yaml"))
+    def test_target_registry_glob_guards_and_protected_stacks(self) -> None:
+        tgt = self.registry.get("study-hub")
+        self.assertTrue(self.is_allowed_path(tgt, "Dockerfile.web"))
+        self.assertTrue(self.is_allowed_path(tgt, "requirements-web.txt"))
+        self.assertTrue(self.is_allowed_path(tgt, "compose.yaml"))
+        self.assertTrue(self.is_allowed_path(tgt, "app/main.py"))
+        self.assertFalse(self.is_allowed_path(tgt, ".env"))
+        self.assertFalse(self.is_allowed_path(tgt, "sub/.env.local"))
+        self.assertFalse(self.is_allowed_path(tgt, "secrets/token.py"))
+        self.assertFalse(self.is_allowed_path(tgt, "../escape.py"))
+        self.assertFalse(self.is_allowed_path(tgt, "id_rsa.key"))
+        self.assertTrue(self.is_protected_deletion(tgt, "compose.yaml"))
 
-    def test_five_gates_approve_deploy_and_auto_revert_on_deployer_rollback(self) -> None:
+        # Disabled target cannot be fetched by default
+        with self.assertRaises(ValueError):
+            self.registry.get("disabled-ext")
+        self.assertEqual(self.registry.get("disabled-ext", include_disabled=True).name, "disabled-ext")
+
+        # Hardcoded PROTECTED_STACKS rejected even if written into targets.yaml
+        bad_yaml = self.base / "bad_targets.yaml"
+        bad_yaml.write_text(
+            "version: 1\ntargets:\n  gitops-evolver:\n    enabled: true\n    deploy:\n      mode: local_compose\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError):
+            self.load_targets_yaml(bad_yaml)
+
+    def test_multi_target_gates_approve_skips_checks_and_auto_revert(self) -> None:
         db = self.EvolverDatabase(self.base / "data" / "evolver.db")
 
         class _FakeDeployer:
@@ -677,59 +915,71 @@ class GitOpsEvolverTests(unittest.TestCase):
                 on_log("[mock] running")
                 return self.fn(sb_ctx)
 
-        # 1. Invalid YAML in compose.yaml MUST fail Gate 1
-        def bad_yaml_agent(sb_ctx):
-            (sb_ctx.stack_sandbox_dir / "compose.yaml").write_text("not_services: [1, 2]\n", encoding="utf-8")
-            return {"title": "Bad compose", "rationale": "Broken", "commit_message": "fix(study-hub): break compose"}
-
         mgr_ok = self.SandboxManager(
             db=db,
-            vault_dir=None,
-            stacks_src_dir=self.stacks_repo,
+            registry=self.registry,
+            repos_dir=self.repos_dir,
             work_dir=self.base / "work",
-            stacks_repo_dir=self.stacks_repo,
-            allowed_stacks={"study-hub"},
             deployer=_FakeDeployer("deployed"),
         )
+
+        # 1. Invalid YAML in compose.yaml MUST fail Gate 1
+        def bad_yaml_agent(sb_ctx):
+            (sb_ctx.repo_dirs["study-hub"] / "compose.yaml").write_text("not_services: [1, 2]\n", encoding="utf-8")
+            return {"title": "Bad compose", "rationale": "Broken", "commit_message": "fix(study-hub): break compose"}
+
         j_bad = db.create_job(job_type="auto_system_improve", target="study-hub", title="Bad", prompt="x")
         with self.assertRaises(ValueError) as ctx_err:
             mgr_ok.execute_sandbox_job(job=j_bad, provider=_MockProvider(bad_yaml_agent), on_log=lambda _m: None)
         self.assertIn("Gate 1 FAILED", str(ctx_err.exception))
 
-        # 2. Valid Dockerfile.web comment + README change passes ALL 5 gates and deploys cleanly!
-        def good_docker_agent(sb_ctx):
-            df = sb_ctx.stack_sandbox_dir / "Dockerfile.web"
+        # 2. Multi-target edit (study-hub + companion study-vault) passes Gates 1-3 in worker!
+        def multi_agent(sb_ctx):
+            df = sb_ctx.repo_dirs["study-hub"] / "Dockerfile.web"
             df.write_text(df.read_text(encoding="utf-8") + "# evolved via gitops-evolver\n", encoding="utf-8")
+            ag = sb_ctx.repo_dirs["study-vault"] / "AGENTS.md"
+            ag.write_text(ag.read_text(encoding="utf-8") + "\n- evolved\n", encoding="utf-8")
             return {
-                "title": "Uprava Dockerfile.web",
-                "rationale": "Overuje moznost upravy Dockerfile nad kontejnery.",
-                "commit_message": "chore(study-hub): document Dockerfile.web evolution",
+                "title": "Uprava study-hub + vault",
+                "rationale": "Overuje jednotny multi-target sandbox.",
+                "commit_message": "chore(system): evolve study-hub and study-vault",
             }
 
         j_ok = db.create_job(job_type="auto_system_improve", target="study-hub", title="Good", prompt="x")
-        prop = mgr_ok.execute_sandbox_job(job=j_ok, provider=_MockProvider(good_docker_agent), on_log=lambda _m: None)
+        prop = mgr_ok.execute_sandbox_job(job=j_ok, provider=_MockProvider(multi_agent), on_log=lambda _m: None)
         self.assertEqual(prop["status"], "pending")
-        self.assertIn("Gate 5 OK", prop["test_output"])
+        self.assertEqual(prop["scope"], "study-hub+study-vault")
+        self.assertTrue(self.approve_sentinel.exists())
 
+        # Remove sentinel and verify approve_proposal in evolver-web NEVER executes verify.checks!
+        self.approve_sentinel.unlink()
         approved = mgr_ok.approve_proposal(prop["id"])
+        self.assertFalse(self.approve_sentinel.exists(), "evolver-web approve_proposal must NOT run verify.checks!")
         self.assertEqual(approved["status"], "approved")
         self.assertEqual(approved["deploy_status"], "deployed")
         self.assertEqual(approved["push_status"], "pushed")
         self.assertIn("# evolved via gitops-evolver", (self.stacks_repo / "stacks/study-hub/Dockerfile.web").read_text())
+        self.assertIn("- evolved", (self.vault_repo / "AGENTS.md").read_text())
+        self.assertIn("study-hub", approved["applied_commits"])
+        self.assertIn("study-vault", approved["applied_commits"])
 
-        # 3. If deployer rolls back, evolver automatically reverts the Git merge commit and marks proposal rolled_back!
+        # Revert both repos cleanly
+        reverted = mgr_ok.revert_proposal(prop["id"])
+        self.assertEqual(reverted["status"], "reverted")
+        self.assertNotIn("# evolved via gitops-evolver", (self.stacks_repo / "stacks/study-hub/Dockerfile.web").read_text())
+        self.assertNotIn("- evolved", (self.vault_repo / "AGENTS.md").read_text())
+
+        # 3. If local_compose deployer rolls back, evolver automatically reverts the Git merge commit!
         mgr_rb = self.SandboxManager(
             db=db,
-            vault_dir=None,
-            stacks_src_dir=self.stacks_repo,
+            registry=self.registry,
+            repos_dir=self.repos_dir,
             work_dir=self.base / "work",
-            stacks_repo_dir=self.stacks_repo,
-            allowed_stacks={"study-hub"},
             deployer=_FakeDeployer("rolled_back"),
         )
 
         def second_agent(sb_ctx):
-            df = sb_ctx.stack_sandbox_dir / "Dockerfile.web"
+            df = sb_ctx.repo_dirs["study-hub"] / "Dockerfile.web"
             df.write_text(df.read_text(encoding="utf-8") + "# will rollback\n", encoding="utf-8")
             return {
                 "title": "Rollback test",
@@ -742,6 +992,94 @@ class GitOpsEvolverTests(unittest.TestCase):
         res_rb = mgr_rb.approve_proposal(prop2["id"])
         self.assertEqual(res_rb["status"], "rolled_back")
         self.assertNotIn("# will rollback", (self.stacks_repo / "stacks/study-hub/Dockerfile.web").read_text())
+
+    def test_manual_edit_enqueues_worker_verify_and_c_repo_unreachable_retry(self) -> None:
+        from evolver.worker import EvolverWorker
+
+        db = self.EvolverDatabase(self.base / "data_c" / "evolver.db")
+
+        class _ToggleDeployer:
+            token = "tok"
+
+            def __init__(self) -> None:
+                self.status = "unreachable"
+                self.calls: list[dict[str, Any]] = []
+
+            def deploy(self, **kwargs):
+                self.calls.append(kwargs)
+                return {
+                    "status": self.status,
+                    "previous_commit": "",
+                    "deployed_commit": kwargs.get("expected_commit", "") if self.status == "deployed" else "",
+                    "reason": self.status,
+                    "logs": f"[ssh] {self.status}",
+                }
+
+        class _MockProvider:
+            def __init__(self, fn):
+                self.fn = fn
+
+            def run_sandbox(self, sb_ctx, on_log):
+                return self.fn(sb_ctx)
+
+        dep = _ToggleDeployer()
+        mgr = self.SandboxManager(
+            db=db,
+            registry=self.registry,
+            repos_dir=self.repos_dir,
+            work_dir=self.base / "work_c",
+            deployer=dep,
+        )
+
+        # Clone external C repo via sync_all_targets
+        sync_res = {r["target"]: r["status"] for r in mgr.sync_all_targets()}
+        self.assertEqual(sync_res["my-c-app"], "cloned")
+
+        def c_agent(sb_ctx):
+            mc = sb_ctx.repo_dirs["my-c-app"] / "main.c"
+            mc.write_text('#include <stdio.h>\nint main(void) { printf("C_V1\\n"); return 0; }\n', encoding="utf-8")
+            return {"title": "C V1", "rationale": "Update C output", "commit_message": "feat(c-app): print C_V1"}
+
+        j_c = db.create_job(job_type="auto_system_improve", target="my-c-app", title="C", prompt="x")
+        db.claim_job(j_c["id"])
+        prop = mgr.execute_sandbox_job(job=j_c, provider=_MockProvider(c_agent), on_log=lambda _m: None)
+        db.update_job(j_c["id"], status="completed")
+        self.assertIn("C_V1", prop["test_output"])
+
+        # Manual edit validates Gate 1 only, marks verifying, and queues verify_proposal (no LLM!)
+        me = mgr.manual_edit_proposal(
+            prop["id"],
+            [
+                {
+                    "target": "my-c-app",
+                    "path": "main.c",
+                    "proposed_content": '#include <stdio.h>\nint main(void) { printf("C_V2\\n"); return 0; }\n',
+                }
+            ],
+        )
+        self.assertEqual(me["proposal"]["status"], "verifying")
+        self.assertEqual(me["job"]["job_type"], "verify_proposal")
+
+        # Worker runs verify_proposal with NO quota client and NO LLM provider -> returns to pending
+        worker = EvolverWorker(db=db, sandbox=mgr, quota_client=None)
+        self.assertEqual(worker.process_once(), 1)
+        verified = db.get_proposal(prop["id"])
+        assert verified is not None
+        self.assertEqual(verified["status"], "pending")
+        self.assertEqual(verified["push_status"], "pending_branch_sync")
+        self.assertIn("C_V2", verified["test_output"])
+
+        # Approve when ssh_script host is unreachable -> Git merge MUST be preserved!
+        approved = mgr.approve_proposal(prop["id"])
+        self.assertEqual(approved["status"], "approved")
+        self.assertEqual(approved["deploy_status"], "unreachable")
+        self.assertIn("C_V2", (self.repos_dir / "my-c-app" / "main.c").read_text(encoding="utf-8"))
+
+        # Retry deploy once host is back
+        dep.status = "deployed"
+        retried = mgr.retry_deploy(prop["id"])
+        self.assertEqual(retried["deploy_status"], "deployed")
+        self.assertEqual(len(dep.calls), 2)
 
     def test_rework_updates_existing_branch_and_push_failure_skips_deploy(self) -> None:
         db = self.EvolverDatabase(self.base / "data2" / "evolver.db")
@@ -772,19 +1110,16 @@ class GitOpsEvolverTests(unittest.TestCase):
         dep = _CountingDeployer()
         mgr = self.SandboxManager(
             db=db,
-            vault_dir=None,
-            stacks_src_dir=self.stacks_repo,
+            registry=self.registry,
+            repos_dir=self.repos_dir,
             work_dir=self.base / "work2",
-            stacks_repo_dir=self.stacks_repo,
-            allowed_stacks={"study-hub"},
             deployer=dep,
         )
 
-        # 1. Generate v1 (with an extra file JUNK_V1.md) and sync its branch so agent/proposal-<id> already exists
         def v1_agent(sb_ctx):
-            df = sb_ctx.stack_sandbox_dir / "Dockerfile.web"
+            df = sb_ctx.repo_dirs["study-hub"] / "Dockerfile.web"
             df.write_text(df.read_text(encoding="utf-8") + "# marker-v1\n", encoding="utf-8")
-            (sb_ctx.stack_sandbox_dir / "JUNK_V1.md").write_text("temporary v1 file\n", encoding="utf-8")
+            (sb_ctx.repo_dirs["study-hub"] / "JUNK_V1.md").write_text("temporary v1 file\n", encoding="utf-8")
             return {"title": "V1", "rationale": "V1", "commit_message": "chore(study-hub): v1 marker"}
 
         j1 = db.create_job(job_type="auto_system_improve", target="study-hub", title="V1", prompt="x")
@@ -792,14 +1127,12 @@ class GitOpsEvolverTests(unittest.TestCase):
         p1_synced = mgr.sync_proposal_branch(p1["id"])
         self.assertEqual(p1_synced["push_status"], "pushed")
 
-        # 2. Rework proposal to v2 (dropping JUNK_V1.md!) -> JUNK_V1.md MUST NOT leak into master on approve!
         rw = mgr.rework_proposal(p1["id"], "Replace v1 with v2 and remove JUNK_V1.md")
 
         def v2_agent(sb_ctx):
-            df = sb_ctx.stack_sandbox_dir / "Dockerfile.web"
-            txt = df.read_text(encoding="utf-8").replace("# marker-v1", "# marker-v2")
-            df.write_text(txt, encoding="utf-8")
-            (sb_ctx.stack_sandbox_dir / "JUNK_V1.md").unlink()
+            df = sb_ctx.repo_dirs["study-hub"] / "Dockerfile.web"
+            df.write_text(df.read_text(encoding="utf-8").replace("# marker-v1", "# marker-v2"), encoding="utf-8")
+            (sb_ctx.repo_dirs["study-hub"] / "JUNK_V1.md").unlink()
             return {"title": "V2", "rationale": "V2", "commit_message": "chore(study-hub): v2 marker"}
 
         p2 = mgr.execute_sandbox_job(
@@ -817,7 +1150,7 @@ class GitOpsEvolverTests(unittest.TestCase):
         self.assertFalse((self.stacks_repo / "stacks/study-hub/JUNK_V1.md").exists())
         self.assertEqual(len(dep.calls), 1)
 
-        # 3. Break remote URL so git push fails -> deployer MUST NOT be called and merge commit MUST be reverted
+        # Break remote URL so git push fails -> deployer MUST NOT be called and merge commit MUST be reverted
         subprocess.run(
             ["git", "remote", "set-url", "forgejo", str(self.base / "nonexistent-remote.git")],
             cwd=self.stacks_repo,
@@ -825,7 +1158,7 @@ class GitOpsEvolverTests(unittest.TestCase):
         )
 
         def v3_agent(sb_ctx):
-            df = sb_ctx.stack_sandbox_dir / "Dockerfile.web"
+            df = sb_ctx.repo_dirs["study-hub"] / "Dockerfile.web"
             df.write_text(df.read_text(encoding="utf-8") + "# marker-v3-unpushed\n", encoding="utf-8")
             return {"title": "V3", "rationale": "V3", "commit_message": "chore(study-hub): v3 marker"}
 
@@ -834,7 +1167,7 @@ class GitOpsEvolverTests(unittest.TestCase):
         res3 = mgr.approve_proposal(p3["id"])
         self.assertEqual(res3["status"], "rolled_back")
         self.assertIn("push_failed_before_deploy", res3["deploy_status"])
-        self.assertEqual(len(dep.calls), 1)  # Still 1: deploy was NOT invoked!
+        self.assertEqual(len(dep.calls), 1)
         self.assertNotIn(
             "# marker-v3-unpushed",
             (self.stacks_repo / "stacks/study-hub/Dockerfile.web").read_text(encoding="utf-8"),
@@ -858,7 +1191,6 @@ class GitOpsEvolverTests(unittest.TestCase):
         self.assertEqual(revived, [j["id"]])
         self.assertEqual(db.get_job(j["id"])["status"], "queued")
 
-        # Orphan recovery: requeues twice then marks failed.
         self.assertTrue(db.claim_job(j["id"]))
         self.assertEqual(db.recover_orphaned_running_jobs(max_recoveries=2)["requeued"], [j["id"]])
         self.assertTrue(db.claim_job(j["id"]))
@@ -869,15 +1201,12 @@ class GitOpsEvolverTests(unittest.TestCase):
 
         mgr = self.SandboxManager(
             db=db,
-            vault_dir=None,
-            stacks_src_dir=self.stacks_repo,
+            registry=self.registry,
+            repos_dir=self.repos_dir,
             work_dir=self.base / "work3",
-            stacks_repo_dir=None,
-            allowed_stacks={"study-hub"},
             deployer=None,
         )
         worker = EvolverWorker(db=db, sandbox=mgr, quota_client=None)
-        # No sandbox_window check: daytime 10:00 is allowed whenever agy-quota-evolver grants can_drain.
         self.assertTrue(worker._can_spawn_autonomous(now=datetime(2026, 12, 14, 10, 0)))
 
     @unittest.skipIf(TestClient is None, "FastAPI TestClient not installed")
@@ -910,10 +1239,8 @@ class GitOpsEvolverTests(unittest.TestCase):
         ctx = self.create_context(
             data_dir=self.base / "wdata",
             work_dir=self.base / "wwork",
-            vault_dir=self.base / "missing-vault",
-            stacks_src_dir=self.stacks_repo,
-            stacks_repo_dir=self.stacks_repo,
-            allowed_stacks={"study-hub"},
+            repos_dir=self.repos_dir,
+            targets_file=self.targets_file,
             quota_url="",
             deployer_url="",
             deployer_token="",
@@ -925,18 +1252,29 @@ class GitOpsEvolverTests(unittest.TestCase):
 
         self.assertEqual(client.get("/api/health").status_code, 200)
         self.assertEqual(client.get("/").status_code, 200)
+
+        r_tgts = client.get("/api/targets?include_disabled=true")
+        self.assertEqual(r_tgts.status_code, 200)
+        t_names = [t["name"] for t in r_tgts.json()["targets"]]
+        self.assertIn("study-hub", t_names)
+        self.assertIn("disabled-ext", t_names)
+
+        r_sync = client.post("/api/targets/sync")
+        self.assertEqual(r_sync.status_code, 200)
+
         r_trig = client.post(
             "/api/proposals/trigger",
-            json={"target": "study-hub", "schedule_mode": "immediate", "hint": "Optimize Dockerfile"},
+            json={"target": "study-hub", "targets": ["study-hub", "my-c-app"], "schedule_mode": "immediate", "hint": "Optimize"},
         )
         self.assertEqual(r_trig.status_code, 201)
         self.assertEqual(r_trig.json()["target"], "study-hub")
+        self.assertIn("study-vault", r_trig.json()["targets"])
+        self.assertIn("my-c-app", r_trig.json()["targets"])
 
         r_sum = client.get("/api/proposals/summary")
         self.assertEqual(r_sum.status_code, 200)
         self.assertEqual(r_sum.json()["pending"], 0)
 
-        # Updating agy_* settings forwards to agy-quota-evolver without colliding with direct API gemini_model.
         r_set = client.post(
             "/api/settings",
             json={

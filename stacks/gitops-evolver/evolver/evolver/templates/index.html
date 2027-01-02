@@ -104,7 +104,7 @@
         </p>
         <div class="grid-2" style="margin-bottom:0.75rem;">
           <div>
-            <label for="trigger-target">Cílový stack / repozitář</label>
+            <label for="trigger-target">Hlavní cílový repozitář</label>
             <select id="trigger-target">
               {% for t in targets %}
               <option value="{{ t.name }}" {% if t.name == settings.default_target %}selected{% endif %}>{{ t.name }} — {{ t.description }}</option>
@@ -116,6 +116,19 @@
             <input id="trigger-hint" type="text" placeholder="Např. Přidej filtrování diffů podle předmětu nebo optimalizuj Dockerfile.web..." />
           </div>
         </div>
+        {% if targets|length > 1 %}
+        <div style="margin-bottom:0.75rem;">
+          <span class="muted">Další cíle v jednom sandboxu (volitelné):</span>
+          <div class="row" style="gap:1rem; margin-top:0.25rem;">
+            {% for t in targets %}
+            <label class="check-label" style="margin:0; font-size:0.85rem;">
+              <input type="checkbox" class="trigger-extra-target" value="{{ t.name }}" />
+              {{ t.name }}
+            </label>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
         <div class="row">
           <button class="btn btn-primary" onclick="triggerProposal('drain')">Naplánovat na večerní Drain (Tier 3)</button>
           <button class="btn btn-warn" onclick="triggerProposal('immediate')">Spustit hned (Tier 0)</button>
@@ -160,6 +173,9 @@
           <button class="btn btn-warn" onclick="toggleBox('rework-{{ prop.id }}')">Přepracovat agentem</button>
           <button class="btn btn-err" onclick="rejectProposal({{ prop.id }})">Zamítnout</button>
           {% elif prop.status == 'approved' %}
+          {% if 'unreachable' in (prop.deploy_status or '') %}
+          <button class="btn btn-warn" onclick="retryDeploy({{ prop.id }})">Znovu nasadit</button>
+          {% endif %}
           <button class="btn btn-err" onclick="revertProposal({{ prop.id }})">Revertovat a přenasadit</button>
           {% endif %}
           <button class="btn btn-ghost" onclick="pushProposal({{ prop.id }})">Sync / Push Forgejo</button>
@@ -182,7 +198,28 @@
     <!-- TAB: STACKS & DEPLOYS -->
     <section id="tab-stacks" class="panel">
       <div class="card">
-        <h3 style="margin-top:0;">Spravované stacky (gitops-deployer allowlist)</h3>
+        <div class="row" style="justify-content: space-between; margin-bottom:0.5rem;">
+          <h3 style="margin:0;">Registrované targety (read-only z <code>targets.yaml</code>)</h3>
+          <button class="btn btn-primary" onclick="syncTargets()">Sync Repos</button>
+        </div>
+        {% for t in all_targets %}
+        <div class="row" style="justify-content: space-between; padding: 0.45rem 0; border-bottom: 1px solid var(--border);">
+          <div>
+            <strong>{{ t.name }}</strong>
+            <span class="badge">{{ t.deploy_mode }}</span>
+            {% if t.subdir %}<span class="muted">subdir: <code>{{ t.subdir }}</code></span>{% endif %}
+            {% if t.companion_targets %}<span class="muted">companions: {{ t.companion_targets|join(', ') }}</span>{% endif %}
+            <div class="muted">{{ t.repo_url or t.local_path or t.repo_key }} ({{ t.default_branch }})</div>
+          </div>
+          <span class="badge {% if t.enabled %}status-approved{% else %}status-queued{% endif %}">{% if t.enabled %}enabled{% else %}disabled{% endif %}</span>
+        </div>
+        {% else %}
+        <p class="muted">V targets.yaml nejsou žádné cíle.</p>
+        {% endfor %}
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">Stav nasazovacích cílů (gitops-deployer)</h3>
         {% for s in stacks_status %}
         <div class="row" style="justify-content: space-between; padding: 0.45rem 0; border-bottom: 1px solid var(--border);">
           <div><strong>{{ s.stack }}</strong> <span class="muted">({{ s.detail }})</span></div>
@@ -412,14 +449,37 @@
     }
     async function triggerProposal(mode) {
       try {
+        const primary = document.getElementById("trigger-target").value;
+        const extras = Array.from(document.querySelectorAll(".trigger-extra-target:checked"))
+          .map(el => el.value)
+          .filter(v => v !== primary);
+        const targets = [primary, ...extras];
         const res = await apiPost("/api/proposals/trigger", {
-          target: document.getElementById("trigger-target").value,
+          target: primary,
+          targets: targets,
           hint: document.getElementById("trigger-hint").value,
           schedule_mode: mode,
         });
-        flash("Zařazena úloha #" + res.id + " (" + mode + ").");
+        flash("Zařazena úloha #" + res.id + " (" + mode + ", cíle: " + targets.join(", ") + ").");
         setTimeout(() => location.reload(), 800);
       } catch (e) { flash("Chyba: " + e.message); }
+    }
+    async function syncTargets() {
+      flash("Synchronizuji targets.yaml a Git repozitáře...");
+      try {
+        const res = await apiPost("/api/targets/sync");
+        const summary = (res.results || []).map(r => r.target + ":" + r.status).join(", ");
+        flash("Sync dokončen: " + summary);
+        setTimeout(() => location.reload(), 900);
+      } catch (e) { flash("Chyba syncu: " + e.message); }
+    }
+    async function retryDeploy(id) {
+      flash("Opakuji nasazení návrhu #" + id + "...");
+      try {
+        const res = await apiPost("/api/proposals/" + id + "/retry-deploy");
+        flash("Deploy stav návrhu #" + id + ": " + res.deploy_status);
+        setTimeout(() => location.reload(), 900);
+      } catch (e) { flash("Chyba nasazení: " + e.message); }
     }
     async function approveProposal(id) {
       if (!confirm("Spustit 5-gate verifikaci, Git merge a atomický Docker Compose rollout návrhu #" + id + "?")) return;

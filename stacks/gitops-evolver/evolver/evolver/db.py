@@ -88,7 +88,8 @@ class EvolverDatabase:
                     logs TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
                     result_summary TEXT NOT NULL DEFAULT '',
-                    quota_snapshot_json TEXT NOT NULL DEFAULT '{}'
+                    quota_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                    targets_json TEXT NOT NULL DEFAULT '[]'
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_evolver_jobs_status
@@ -114,7 +115,8 @@ class EvolverDatabase:
                     vault_applied_commit TEXT NOT NULL DEFAULT '',
                     stacks_applied_commit TEXT NOT NULL DEFAULT '',
                     deploy_status TEXT NOT NULL DEFAULT '',
-                    deploy_logs TEXT NOT NULL DEFAULT ''
+                    deploy_logs TEXT NOT NULL DEFAULT '',
+                    applied_commits_json TEXT NOT NULL DEFAULT '{}'
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_proposals_status
@@ -150,6 +152,11 @@ class EvolverDatabase:
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(evolver_jobs)").fetchall()}
             if "quota_snapshot_json" not in cols:
                 conn.execute("ALTER TABLE evolver_jobs ADD COLUMN quota_snapshot_json TEXT NOT NULL DEFAULT '{}'")
+            if "targets_json" not in cols:
+                conn.execute("ALTER TABLE evolver_jobs ADD COLUMN targets_json TEXT NOT NULL DEFAULT '[]'")
+            pcols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(proposals)").fetchall()}
+            if "applied_commits_json" not in pcols:
+                conn.execute("ALTER TABLE proposals ADD COLUMN applied_commits_json TEXT NOT NULL DEFAULT '{}'")
 
     # ---- Settings ----
     def get_setting(self, key: str, default: str = "") -> str:
@@ -182,6 +189,21 @@ class EvolverDatabase:
         return self.get_all_settings()
 
     # ---- Jobs ----
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            parsed = json.loads(d.get("targets_json") or "[]")
+            targets = [str(t).strip() for t in parsed if str(t).strip()] if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            targets = []
+        if not targets and d.get("target"):
+            targets = [str(d["target"])]
+        d["targets"] = targets
+        return d
+
     def create_job(
         self,
         *,
@@ -192,17 +214,30 @@ class EvolverDatabase:
         provider: str = "agy",
         schedule_mode: str = "drain",
         rework_proposal_id: int | None = None,
+        targets: list[str] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
+        target_list = [str(t).strip() for t in (targets or []) if str(t).strip()] or [target]
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO evolver_jobs (
                     created_at, updated_at, job_type, target, title, prompt,
-                    provider, schedule_mode, rework_proposal_id, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')
+                    provider, schedule_mode, rework_proposal_id, status, targets_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
                 """,
-                (now, now, job_type, target, title, prompt, provider, schedule_mode, rework_proposal_id),
+                (
+                    now,
+                    now,
+                    job_type,
+                    target,
+                    title,
+                    prompt,
+                    provider,
+                    schedule_mode,
+                    rework_proposal_id,
+                    json.dumps(target_list, ensure_ascii=False),
+                ),
             )
             job_id = int(cur.lastrowid)
         job = self.get_job(job_id)
@@ -212,12 +247,12 @@ class EvolverDatabase:
     def get_job(self, job_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM evolver_jobs WHERE id = ?", (job_id,)).fetchone()
-        return dict(row) if row else None
+        return self._row_to_job(row)
 
     def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM evolver_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        return [dict(r) for r in rows]
+        return [self._row_to_job(r) for r in rows if r is not None]
 
     def list_queued_jobs(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -228,14 +263,14 @@ class EvolverDatabase:
                 ORDER BY CASE WHEN schedule_mode = 'immediate' THEN 0 ELSE 1 END, id ASC
                 """
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._row_to_job(r) for r in rows if r is not None]
 
     def list_active_jobs(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM evolver_jobs WHERE status IN ('queued', 'running') ORDER BY id ASC"
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._row_to_job(r) for r in rows if r is not None]
 
     def claim_job(self, job_id: int) -> bool:
         now = utc_now_iso()
@@ -385,6 +420,11 @@ class EvolverDatabase:
             d["files"] = json.loads(d.get("files_json") or "[]")
         except json.JSONDecodeError:
             d["files"] = []
+        try:
+            parsed_commits = json.loads(d.get("applied_commits_json") or "{}")
+            d["applied_commits"] = parsed_commits if isinstance(parsed_commits, dict) else {}
+        except json.JSONDecodeError:
+            d["applied_commits"] = {}
         return d
 
     def create_proposal(
@@ -455,6 +495,8 @@ class EvolverDatabase:
             return self.get_proposal(proposal_id)
         if "files" in fields:
             fields["files_json"] = json.dumps(fields.pop("files"), ensure_ascii=False)
+        if "applied_commits" in fields:
+            fields["applied_commits_json"] = json.dumps(fields.pop("applied_commits"), ensure_ascii=False)
         allowed = {
             "job_id",
             "target",
@@ -471,6 +513,7 @@ class EvolverDatabase:
             "push_status",
             "vault_applied_commit",
             "stacks_applied_commit",
+            "applied_commits_json",
             "deploy_status",
             "deploy_logs",
         }

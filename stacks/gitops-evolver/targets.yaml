@@ -1,0 +1,142 @@
+version: 1
+targets:
+  study-hub:
+    enabled: true
+    description: "Modular Study Hub (study-web, study-worker, study-syncthing)"
+    companion_targets:
+      - study-vault
+    git:
+      repo_key: testudines-stacks
+      remote: forgejo
+      repo_url: ""
+      default_branch: master
+      subdir: "stacks/study-hub"
+    paths:
+      allowed:
+        - "README.md"
+        - "compose.yaml"
+        - "Dockerfile*"
+        - "requirements*.txt"
+        - "**/*.py"
+        - "**/*.html"
+        - "**/*.css"
+        - "**/*.js"
+        - "**/*.yaml"
+        - "**/*.yml"
+        - "**/*.json"
+        - "**/*.md"
+        - "**/*.sh"
+        - "**/*.toml"
+      protected: []
+      protected_deletions:
+        - "compose.yaml"
+        - "app/main.py"
+        - "app/worker.py"
+        - "app/db.py"
+        - "app/vault.py"
+    verify:
+      compile_check: true
+      env:
+        AGY_QUOTA_URL: ""
+        EVOLVER_INTERNAL_URL: ""
+      checks:
+        - >-
+          PYTHONPATH="$EVOLVER_TARGET_DIR"
+          STUDY_VAULT_DIR="$EVOLVER_REPO_STUDY_VAULT"
+          STUDY_HUB_DATA_DIR="$EVOLVER_TMP_DIR/data"
+          STUDY_HUB_WORK_DIR="$EVOLVER_TMP_DIR/work"
+          STUDY_HUB_HOME_DIR="$EVOLVER_TMP_DIR/home"
+          pytest tests -q
+        - |
+          PYTHONPATH="$EVOLVER_TARGET_DIR" python3 - <<'PY'
+          import sys, tempfile
+          from pathlib import Path
+          try:
+              from fastapi.testclient import TestClient
+          except ImportError:
+              print("SKIP_NO_FASTAPI")
+              sys.exit(0)
+          from app.main import create_app, create_context
+          with tempfile.TemporaryDirectory() as raw:
+              base = Path(raw)
+              (base / "vault").mkdir(parents=True, exist_ok=True)
+              ctx = create_context(vault_dir=base / "vault", data_dir=base / "data", work_dir=base / "work", quota_url="")
+              client = TestClient(create_app(ctx))
+              for ep in ("/", "/api/health", "/api/settings", "/api/diffs"):
+                  r = client.get(ep)
+                  assert r.status_code == 200, f"{ep} returned {r.status_code}: {r.text[:200]}"
+          print("FASTAPI_SMOKE_OK")
+          PY
+    deploy:
+      mode: local_compose
+      stack: study-hub
+      health_url: "http://study-web:3040/api/health"
+      health_timeout_sec: 90
+
+  study-vault:
+    enabled: true
+    description: "Study Vault tooling (scripts/, .agents/skills/, 98_Sablony/, docs/, AGENTS.md)"
+    git:
+      local_path: "/vault"
+      remote: forgejo
+      default_branch: master
+      subdir: ""
+    paths:
+      allowed:
+        - "AGENTS.md"
+        - "README.md"
+        - "LaTeX Makra.md"
+        - "scripts/**/*.py"
+        - "scripts/**/*.sh"
+        - ".agents/skills/**/*.md"
+        - ".agents/skills/**/*.py"
+        - ".agents/skills/**/*.sh"
+        - "98_Sablony/**/*.md"
+        - "docs/**/*.md"
+      protected: []
+      protected_deletions:
+        - "scripts/validate_notes.py"
+    verify:
+      compile_check: true
+      checks:
+        - "python3 scripts/validate_notes.py --root . --verify-calc"
+    deploy:
+      mode: none
+
+  tortoises-pyxis-tlm:
+    enabled: false
+    description: "Pyxis telemetry Streamlit app on Toradex Verdin i.MX8MP"
+    git:
+      repo_key: tortoises-pyxis-tlm
+      remote: forgejo
+      repo_url: "ssh://git@forgejo:2222/Musislik/tortoises-pyxis-tlm.git"
+      default_branch: master
+      subdir: ""
+    paths:
+      allowed:
+        - "src/**"
+        - "tests/**"
+        - "test_*.py"
+        - "requirements*.txt"
+        - "Dockerfile"
+        - "docker-compose*.yml"
+        - "docs/**"
+        - "README.md"
+      protected:
+        - "data/**"
+        - "ts-data/**"
+      protected_deletions: []
+    verify:
+      compile_check: true
+      checks:
+        - "uv run --with-requirements requirements.txt --with pytest pytest -q"
+    deploy:
+      mode: ssh_script
+      host: "10.20.0.10"
+      port: 22
+      user: "torizon"
+      ssh_key_path: "/ssh/id_ed25519_deploy_pyxis"
+      known_hosts_path: "/ssh/known_hosts_deploy"
+      remote_script: "/home/torizon/pyxis-tlm/deploy.sh"
+      health_url: ""
+      health_timeout_sec: 90

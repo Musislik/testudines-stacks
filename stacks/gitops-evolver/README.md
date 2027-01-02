@@ -2,6 +2,7 @@
 
 Top-level homelab GitOps evolution platform for `testudines-stacks` and `study-vault`.
 For the complete 2-layer per-pool quota scheduling and model selection specification, see [QUOTA_ALGORITHM.md](QUOTA_ALGORITHM.md).
+For the planned external repository targets (`kind: repo`, `targets.yaml`, conditional `deploy` branch, and SSH deploy) design, see [EXTERNAL_TARGETS.md](EXTERNAL_TARGETS.md).
 
 ## Host Setup
 

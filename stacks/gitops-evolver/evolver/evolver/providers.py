@@ -86,48 +86,41 @@ def _strip_json_fences(raw: str) -> str:
 
 
 def build_sandbox_instructions(sb_ctx: "SandboxContext") -> str:
-    """Build prompt instructions for isolated homelab stack / vault evolution."""
+    """Build prompt instructions dynamically from unified `TargetConfig` entries."""
     history_lines: list[str] = []
     for p in sb_ctx.proposal_history[:20]:
         fb = f" | user_feedback: {p['feedback']}" if p.get("feedback") else ""
         history_lines.append(f"- #{p['id']} [{p['status']}] ({p['scope']}): {p['title']}{fb}")
 
     trees: list[str] = []
-    if sb_ctx.vault_sandbox_dir is not None:
-        trees.append(
-            "- `vault/` -- disposable copy of study-vault (`scripts/*.py`, `.agents/skills/**`, `98_Sablony/*.md`, `AGENTS.md`, `LaTeX Makra.md`)."
-        )
-    if sb_ctx.stack_sandbox_dir is not None:
-        trees.append(
-            f"- `stack/` -- disposable copy of `stacks/{sb_ctx.target.name}` (`app/`, `tests/`, `Dockerfile*`, `requirements*.txt`, `compose.yaml`, `README.md`)."
-        )
+    check_lines: list[str] = []
+    for tgt in sb_ctx.targets:
+        allowed_desc = ", ".join(tgt.paths.allowed[:8])
+        if len(tgt.paths.allowed) > 8:
+            allowed_desc += ", ..."
+        trees.append(f"- `repos/{tgt.name}/` -- {tgt.description or tgt.name} (allowed: {allowed_desc})")
+        for cmd in tgt.verify.checks:
+            short_cmd = " ".join(cmd.strip().splitlines())[:160]
+            check_lines.append(f"   - In `repos/{tgt.name}/`: `{short_cmd}`")
 
     lines = [
-        f"You are an autonomous Staff Engineer improving the `{sb_ctx.target.name}` system via GitOps Evolver.",
+        f"You are an autonomous Staff Engineer improving `{sb_ctx.primary_target.name}` via GitOps Evolver.",
         "You are running inside a 100% ISOLATED DEVELOPMENT SANDBOX directory containing:",
         *trees,
         "",
         "STRICT PRODUCTION-SAFETY & SCOPE RULES:",
         "1. NEVER modify files outside the current sandbox directory.",
-        "2. Because deployment runs ABOVE the application containers via GitOps Deployer, you MAY safely update `Dockerfile*`, `requirements*.txt`, `compose.yaml`, application code, templates, and tests inside `stack/` (NEVER add `.env*` or secrets, and NEVER delete `compose.yaml` or core modules).",
-        "3. In `vault/`, NEVER edit user study notes (`00_Inbox/`..`05_Priklady/`, `99_Prilohy/`) -- only system tooling, validators, templates, skills, and docs.",
-        "4. Write all code, docstrings, and comments in ASCII-safe technical English (Czech allowed only in Czech HTML UI labels).",
-        "5. Keep FastAPI Pydantic `BaseModel` request classes at module scope (never inside `create_app()`).",
-        "6. Every feature or bugfix MUST include automated unit tests in `stack/tests/` (or `vault/scripts/`).",
-        "7. Run and pass all relevant test commands before finishing:",
+        "2. Only modify paths allowed for each target above. NEVER add `.env*`, secrets, keys, or `.db` files.",
+        "3. Write all code, docstrings, and comments in ASCII-safe technical English (Czech allowed only in Czech HTML UI labels).",
+        "4. Keep FastAPI Pydantic `BaseModel` request classes at module scope (never inside `create_app()`).",
+        "5. Every feature or bugfix MUST include automated tests matching the target's verification suite.",
+        "6. Run and pass all relevant test commands before finishing:",
+        *check_lines,
+        "7. Write `PROPOSAL.json` in the sandbox root (`./PROPOSAL.json`) with UTF-8 JSON:",
+        '   `{"title": "Strucny cesky nazev vylepseni", "rationale": "2-4 vety cesky: jaky konkretni problem to resi, co se zmenilo a jak to bylo otestovano.", "commit_message": "feat(scope): imperative ASCII Conventional Commit summary\\n\\nOptional short English body explaining why."}`',
+        "   - `commit_message` MUST be ASCII-safe English in Conventional Commits format (`feat|fix|refactor|docs|test|chore|perf|ci|build`, header <= 72 chars).",
+        "8. NEVER run `git commit`, `git checkout`, or `git push` yourself -- GitOps Evolver manages branches, commits, push, and deploy automatically after all gates pass.",
     ]
-    if sb_ctx.stack_sandbox_dir is not None and (sb_ctx.stack_sandbox_dir / "tests").is_dir():
-        lines.append("   - `PYTHONPATH=stack pytest stack/tests -q`")
-    if sb_ctx.vault_sandbox_dir is not None:
-        lines.append("   - `python3 vault/scripts/validate_notes.py --root vault --verify-calc`")
-    lines.extend(
-        [
-            "8. Write `PROPOSAL.json` in the sandbox root (`./PROPOSAL.json`) with UTF-8 JSON:",
-            '   `{"title": "Strucny cesky nazev vylepseni", "rationale": "2-4 vety cesky: jaky konkretni problem to resi, co se zmenilo a jak to bylo otestovano.", "commit_message": "feat(scope): imperative ASCII Conventional Commit summary\\n\\nOptional short English body explaining why."}`',
-            "   - `commit_message` MUST be ASCII-safe English in Conventional Commits format (`feat|fix|refactor|docs|test|chore|perf|ci|build`, header <= 72 chars).",
-            "9. NEVER run `git commit`, `git checkout`, or `git push` yourself -- GitOps Evolver manages branches, commits, Forgejo push, and Docker Compose rollout automatically after all 5 gates pass.",
-        ]
-    )
 
     if history_lines:
         lines.append("\nPrevious proposals (DO NOT duplicate existing or rejected ideas):")
@@ -147,7 +140,7 @@ def build_sandbox_instructions(sb_ctx: "SandboxContext") -> str:
         user_hint = (sb_ctx.job.get("prompt") or "").strip()
         lines.extend(
             [
-                f"\nTASK: Inspect the `{sb_ctx.target.name}` codebase and tooling inside this sandbox.",
+                f"\nTASK: Inspect `{sb_ctx.primary_target.name}` (and companion repos if present) inside this sandbox.",
                 "Identify ONE high-leverage, self-contained bugfix, UX improvement, reliability hardening, or workflow upgrade.",
                 "Implement it cleanly, add thorough tests, verify 0 failures, and write `./PROPOSAL.json`.",
             ]
@@ -295,11 +288,10 @@ class _JsonSandboxProviderBase:
             "Respond ONLY with valid JSON matching:\n"
             '{"title": "Czech title", "rationale": "Czech rationale", '
             '"commit_message": "feat(scope): imperative ASCII Conventional Commit summary", '
-            '"vault_files": [{"path": "98_Sablony/...", "content": "full file"}], '
-            '"stack_files": [{"path": "app/...", "content": "full file"}]}'
+            '"files": [{"target": "' + sb_ctx.primary_target.name + '", "path": "app/...", "content": "full file"}]}'
         )
         raw = self._call_model(
-            "You improve homelab stacks and study vault tooling cleanly and return strict JSON.",
+            "You improve repositories cleanly and return strict JSON.",
             sanitize_cli_text(build_sandbox_instructions(sb_ctx) + "\n\n" + schema),
         )
         try:
@@ -307,23 +299,35 @@ class _JsonSandboxProviderBase:
         except json.JSONDecodeError as exc:
             raise ProviderError(f"{self.name} sandbox returned invalid JSON: {exc}") from exc
 
-        if sb_ctx.vault_sandbox_dir is not None:
+        for entry in payload.get("files") or []:
+            tname = str(entry.get("target") or sb_ctx.primary_target.name).strip()
+            rel = str(entry.get("path") or "").strip().lstrip("/")
+            rdir = sb_ctx.repo_dirs.get(tname)
+            if rdir is not None and rel:
+                dst = rdir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(str(entry.get("content") or ""), encoding="utf-8")
+                on_log(f"[{self.name}:sandbox] wrote repos/{tname}/{rel}")
+
+        # Legacy JSON fallback (`vault_files` / `stack_files`)
+        if "study-vault" in sb_ctx.repo_dirs:
             for entry in payload.get("vault_files") or []:
                 rel = str(entry.get("path") or "").strip().lstrip("/")
                 if rel:
-                    dst = sb_ctx.vault_sandbox_dir / rel
+                    dst = sb_ctx.repo_dirs["study-vault"] / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst.write_text(str(entry.get("content") or ""), encoding="utf-8")
-                    on_log(f"[{self.name}:sandbox] wrote vault/{rel}")
+                    on_log(f"[{self.name}:sandbox] wrote repos/study-vault/{rel}")
 
-        if sb_ctx.stack_sandbox_dir is not None:
+        primary_dir = sb_ctx.repo_dirs.get(sb_ctx.primary_target.name)
+        if primary_dir is not None:
             for entry in (payload.get("stack_files") or payload.get("hub_files") or []):
                 rel = str(entry.get("path") or "").strip().lstrip("/")
                 if rel:
-                    dst = sb_ctx.stack_sandbox_dir / rel
+                    dst = primary_dir / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst.write_text(str(entry.get("content") or ""), encoding="utf-8")
-                    on_log(f"[{self.name}:sandbox] wrote stack/{rel}")
+                    on_log(f"[{self.name}:sandbox] wrote repos/{sb_ctx.primary_target.name}/{rel}")
 
         return {
             "title": str(payload.get("title") or "").strip(),

@@ -2,16 +2,22 @@ FROM python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    UV_CACHE_DIR=/work/uv-cache \
     PATH="/usr/local/bin:/agy-home/.local/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash \
+        build-essential \
         ca-certificates \
+        cmake \
         curl \
         git \
         libsecret-1-0 \
         openssh-client \
+        pkg-config \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # Install Antigravity CLI (agy) for evolver-worker sandbox runs.
 RUN set -eux; \

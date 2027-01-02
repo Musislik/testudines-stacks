@@ -26,7 +26,7 @@ from evolver.providers import (
 )
 from evolver.quota_client import LeaseKeeper, QuotaClient
 from evolver.sandbox import SandboxManager
-from evolver.targets import parse_allowed_stacks
+from evolver.targets import TargetRegistry
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 _WINDOW_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
@@ -159,6 +159,16 @@ class EvolverWorker:
             meta += f", model={chosen_model}"
         self.db.append_job_log(job_id, f"[evolver-worker] Claimed job #{job_id} ({job['job_type']} {meta})")
         try:
+            if job["job_type"] == "verify_proposal":
+                prop_id = int(job["rework_proposal_id"])
+                proposal = self.sandbox.verify_existing_proposal(
+                    prop_id,
+                    on_log=lambda line: self.db.append_job_log(job_id, line),
+                )
+                summary = f"Verified proposal #{proposal['id']} [{proposal['scope']}]"
+                self.db.append_job_log(job_id, f"[done] {summary}")
+                return self.db.update_job(job_id, status="completed", result_summary=summary)
+
             provider = self._get_provider(
                 job["provider"],
                 preferred_pool=preferred_pool,
@@ -195,6 +205,10 @@ class EvolverWorker:
                 quota_status = None
 
         for job in self.db.list_queued_jobs():
+            if job["job_type"] == "verify_proposal":
+                self.run_job(job["id"])
+                processed += 1
+                continue
             is_immediate = job["schedule_mode"] == "immediate"
             tier = 0 if is_immediate else 3
             if job["provider"] == "agy" and self.quota_client is not None and self.quota_client.enabled:
@@ -287,20 +301,20 @@ class EvolverWorker:
 def main() -> int:
     data_dir = Path(os.environ.get("EVOLVER_DATA_DIR", "/data"))
     work_dir = Path(os.environ.get("EVOLVER_WORK_DIR", "/work"))
-    vault_dir = Path(os.environ.get("STUDY_VAULT_DIR", "/vault"))
+    repos_dir = Path(os.environ.get("EVOLVER_REPOS_DIR", "/data/repos"))
     stacks_src = Path(os.environ.get("EVOLVER_STACKS_SRC_DIR", "/stacks-src"))
     home_dir = Path(os.environ.get("HOME", "/agy-home"))
-    allowed = parse_allowed_stacks()
+    targets_file = Path(os.environ.get("EVOLVER_TARGETS_FILE", "/config/targets.yaml"))
+    registry = TargetRegistry(targets_file)
 
     ensure_agy_nosync_links(home_dir, work_dir)
     db = EvolverDatabase(data_dir / "evolver.db", default_provider=os.environ.get("DEFAULT_PROVIDER", "agy"))
     sandbox = SandboxManager(
         db=db,
-        vault_dir=vault_dir if vault_dir.is_dir() else None,
+        registry=registry,
+        repos_dir=repos_dir,
         stacks_src_dir=stacks_src,
         work_dir=work_dir,
-        stacks_repo_dir=None,  # Worker never writes to Git repos or holds SSH keys!
-        allowed_stacks=allowed,
         deployer=None,  # Worker never talks to gitops-deployer!
     )
     quota_url = os.environ.get("AGY_QUOTA_URL", "http://agy-quota-evolver:8090").strip()

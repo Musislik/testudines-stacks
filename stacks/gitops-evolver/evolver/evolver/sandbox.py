@@ -1,13 +1,14 @@
-"""Isolated Sandbox Verification, GitOps Branching, and Deployer Integration for GitOps Evolver.
+"""Unified Isolated Sandbox Verification, GitOps Branching, and Deployer Integration.
 
 Key design invariants:
-- `evolver-worker` calls `execute_sandbox_job()` strictly inside `/work/dev-sandboxes/` with ZERO
-  `docker.sock`, ZERO Forgejo SSH keys, and ZERO direct writes to `/vault` or live stacks.
-- `evolver-web` calls `approve_proposal()`, `manual_edit_proposal()`, `revert_proposal()`, and
-  `retry_proposal_push()`, holding the Forgejo SSH key and `DEPLOYER_INTERNAL_TOKEN`.
-- Cross-process Git writes to `/vault` are serialized via `fcntl.flock` on `/vault/.git/study-vault.lock`.
-- No `supervisor.py` or `PYTHONPATH` overlay hacks: approved stack changes are merged to Git and
-  rolled out by `gitops-deployer` via `docker compose build && up -d` with automatic tag rollback.
+- `evolver-worker` is the ONLY container that runs LLM agents and `verify.checks` (inside
+  `/work/dev-sandboxes/` with ZERO `docker.sock`, ZERO Forgejo SSH keys, and ZERO deployer token).
+- `evolver-web` holds the Forgejo SSH key and `DEPLOYER_INTERNAL_TOKEN`, and NEVER executes
+  repository code (`py_compile` / `verify.checks`). On Approve it performs only pure-Python
+  SHA-256 drift detection + Gate 1 path/YAML checks before merging and calling `gitops-deployer`.
+- Manual edits in the Web UI enqueue a fast, LLM-free `verify_proposal` job on `evolver-worker`
+  which returns the proposal to `pending` once verification finishes.
+- All targets share one uniform GitOps pipeline (no `stack` / `vault` / `repo` branching).
 """
 
 from __future__ import annotations
@@ -36,10 +37,10 @@ import yaml
 from evolver.db import EvolverDatabase
 from evolver.targets import (
     SANDBOX_STRIP_ENV_VARS,
-    EvolutionTarget,
-    get_target,
-    is_allowed_stack_path,
-    is_allowed_vault_system_path,
+    TargetConfig,
+    TargetRegistry,
+    env_var_name_for_target,
+    is_allowed_path,
     is_protected_deletion,
 )
 
@@ -48,6 +49,9 @@ LogCallback = Callable[[str], None]
 CONVENTIONAL_HEADER_RE = re.compile(
     r"^(feat|fix|refactor|docs|test|chore|perf|ci|build)(\([a-z0-9._/-]+\))?!?: [^\s].{2,71}$"
 )
+
+_IGNORED_SNAPSHOT_SUFFIXES = frozenset({".pyc", ".pdf", ".apkg", ".png", ".jpg", ".jpeg", ".webp", ".db"})
+_COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".env*", "*.db", ".pytest_cache", "*.pdf", "*.apkg")
 
 
 def normalize_conventional_commit(
@@ -79,7 +83,7 @@ def normalize_conventional_commit(
     suffix = f" (#{proposal_id})" if proposal_id is not None else ""
     max_len = max(16, 72 - len("feat(system): ") - len(suffix))
     summary = ascii_title[:max_len].strip() or (
-        f"apply proposal {proposal_id}" if proposal_id is not None else "improve homelab stack"
+        f"apply proposal {proposal_id}" if proposal_id is not None else "improve target repository"
     )
     return f"feat(system): {summary}{suffix}"
 
@@ -88,11 +92,7 @@ def _combine_push_statuses(statuses: list[str]) -> str:
     unique = list(dict.fromkeys(s for s in statuses if s))
     if not unique:
         return ""
-    failures = [
-        s
-        for s in unique
-        if s.startswith("push_failed:") or s.startswith("merge_failed:") or s == "stacks_repo_out_of_sync"
-    ]
+    failures = [s for s in unique if s.startswith("push_failed:") or s.startswith("merge_failed:")]
     if failures:
         return "; ".join(failures)
     if "pushed" in unique:
@@ -100,21 +100,32 @@ def _combine_push_statuses(statuses: list[str]) -> str:
     return unique[0]
 
 
-def _snapshot_tree_text(root: Path, filter_fn: Callable[[str], bool] | None = None) -> dict[str, str]:
+def _entry_target_name(entry: dict[str, Any], default_target: str) -> str:
+    t = str(entry.get("target") or "").strip()
+    if t:
+        return t
+    repo = str(entry.get("repo") or "").strip()
+    if repo == "vault":
+        return "study-vault"
+    stack = str(entry.get("stack") or "").strip()
+    if stack:
+        return stack
+    return default_target
+
+
+def _snapshot_tree_text(root: Path) -> dict[str, str]:
     files: dict[str, str] = {}
     if not root.is_dir():
         return files
     for path in sorted(root.rglob("*")):
-        if not path.is_file():
+        if not path.is_file() or path.is_symlink():
             continue
         rel_parts = path.relative_to(root).parts
-        if "__pycache__" in rel_parts or any(p == ".git" for p in rel_parts):
+        if "__pycache__" in rel_parts or ".pytest_cache" in rel_parts or any(p == ".git" for p in rel_parts):
             continue
-        if path.suffix.lower() in {".pyc", ".pdf", ".apkg", ".png", ".jpg", ".jpeg", ".webp", ".db"}:
+        if path.suffix.lower() in _IGNORED_SNAPSHOT_SUFFIXES:
             continue
         rel = path.relative_to(root).as_posix()
-        if filter_fn is not None and not filter_fn(rel):
-            continue
         try:
             files[rel] = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -127,9 +138,9 @@ def _sha256_text(text: str) -> str:
 
 
 def _safe_join(root: Path, rel_path: str) -> Path:
-    """Resolve `root / rel_path` and reject path traversal outside `root`."""
+    """Resolve `root / rel_path` and reject path traversal or symlink escapes outside `root`."""
     rel = (rel_path or "").strip().lstrip("/")
-    if not rel or ".." in Path(rel).parts:
+    if not rel or "\\" in rel or ".." in Path(rel).parts:
         raise ValueError(f"Unsafe relative path: '{rel_path}'")
     root_resolved = root.resolve()
     dst = (root_resolved / rel).resolve()
@@ -138,9 +149,9 @@ def _safe_join(root: Path, rel_path: str) -> Path:
     return dst
 
 
-def _unified_repo_diff(repo_prefix: str, rel_path: str, orig: str, prop: str) -> str:
-    a_name = "/dev/null" if orig == "" else f"a/{repo_prefix}/{rel_path}"
-    b_name = "/dev/null" if prop == "" else f"b/{repo_prefix}/{rel_path}"
+def _unified_repo_diff(prefix: str, rel_path: str, orig: str, prop: str) -> str:
+    a_name = "/dev/null" if orig == "" else f"a/{prefix}/{rel_path}"
+    b_name = "/dev/null" if prop == "" else f"b/{prefix}/{rel_path}"
     return "".join(
         difflib.unified_diff(
             orig.splitlines(keepends=True),
@@ -152,7 +163,7 @@ def _unified_repo_diff(repo_prefix: str, rel_path: str, orig: str, prop: str) ->
 
 
 @contextlib.contextmanager
-def cross_process_git_lock(repo_dir: Path, lock_name: str = "study-vault.lock") -> Iterator[None]:
+def cross_process_git_lock(repo_dir: Path, lock_name: str = "evolver.lock") -> Iterator[None]:
     """Acquire an OS-level flock inside `<repo>/.git/<lock_name>` to serialize multi-container Git ops."""
     git_dir = repo_dir / ".git"
     lock_path = (git_dir / lock_name) if git_dir.is_dir() else (repo_dir / f".{lock_name}")
@@ -165,13 +176,55 @@ def cross_process_git_lock(repo_dir: Path, lock_name: str = "study-vault.lock") 
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+def validate_entries_gate1(
+    targets_by_name: dict[str, TargetConfig],
+    entries: list[dict[str, Any]],
+    *,
+    default_target: str = "",
+) -> list[str]:
+    """Pure-Python Gate 1 check shared by `evolver-worker` and `evolver-web`.
+
+    Enforces non-empty diff, max 20 files, path allow/protect globs, protected deletions,
+    and YAML validity (including top-level `services` mapping for `compose.yaml`).
+    Returns the ordered list of touched target names.
+    """
+    if not entries:
+        raise ValueError("[Gate 1 FAILED] Sandbox produced zero file changes.")
+    if len(entries) > 20:
+        raise ValueError(f"[Gate 1 FAILED] Proposal touched {len(entries)} files (max 20 allowed).")
+
+    touched: list[str] = []
+    for entry in entries:
+        tname = _entry_target_name(entry, default_target)
+        tgt = targets_by_name.get(tname)
+        if tgt is None:
+            raise ValueError(f"[Gate 1 FAILED] Unknown or disabled target '{tname}' in proposal entry.")
+        rel = str(entry.get("path") or "").strip().lstrip("/")
+        if not is_allowed_path(tgt, rel):
+            raise ValueError(f"[Gate 1 FAILED] Forbidden modification in '{tgt.name}' path '{rel}'.")
+        orig = str(entry.get("original_content") or "")
+        prop = str(entry.get("proposed_content") or "")
+        if orig != "" and prop == "" and is_protected_deletion(tgt, rel):
+            raise ValueError(f"[Gate 1 FAILED] Deleting protected file '{rel}' in target '{tgt.name}' is forbidden.")
+        if Path(rel).suffix.lower() in {".yaml", ".yml"} and prop.strip():
+            try:
+                parsed = yaml.safe_load(prop)
+                if Path(rel).name == "compose.yaml" and (not isinstance(parsed, dict) or "services" not in parsed):
+                    raise ValueError("compose.yaml must define a top-level 'services' mapping")
+            except Exception as exc:
+                raise ValueError(f"[Gate 1 FAILED] Invalid YAML in '{tgt.name}/{rel}': {exc}") from exc
+        if tgt.name not in touched:
+            touched.append(tgt.name)
+    return touched
+
+
 @dataclass
 class SandboxContext:
     job: dict[str, Any]
-    target: EvolutionTarget
+    targets: list[TargetConfig]
+    primary_target: TargetConfig
     sandbox_dir: Path
-    vault_sandbox_dir: Path | None
-    stack_sandbox_dir: Path | None
+    repo_dirs: dict[str, Path]
     proposal_history: list[dict[str, Any]]
     rework_proposal: dict[str, Any] | None = None
 
@@ -201,19 +254,16 @@ class DeployerClient:
     def deploy(
         self,
         *,
-        stack: str,
-        remote: str = "forgejo",
-        branch: str = "master",
+        target: str = "",
+        stack: str = "",
         expected_commit: str = "",
-        health_url: str = "",
         skip_git_pull: bool = False,
     ) -> dict[str, Any]:
+        clean_target = (target or stack).strip()
         payload = {
-            "stack": stack,
-            "remote": remote,
-            "branch": branch,
+            "target": clean_target,
+            "stack": clean_target,
             "expected_commit": expected_commit,
-            "health_url": health_url,
             "skip_git_pull": skip_git_pull,
         }
         with httpx.Client(timeout=self.timeout) as client:
@@ -222,12 +272,9 @@ class DeployerClient:
                 raise RuntimeError(f"gitops-deployer HTTP {resp.status_code}: {resp.text[:300]}")
             return resp.json()
 
-    def rollback(self, *, stack: str, target_commit: str = "", health_url: str = "") -> dict[str, Any]:
-        payload = {
-            "stack": stack,
-            "target_commit": target_commit,
-            "health_url": health_url,
-        }
+    def rollback(self, *, target: str = "", stack: str = "", target_commit: str = "") -> dict[str, Any]:
+        clean_target = (target or stack).strip()
+        payload = {"target": clean_target, "stack": clean_target, "target_commit": target_commit}
         with httpx.Client(timeout=self.timeout) as client:
             resp = client.post(f"{self.base_url}/api/rollback", json=payload, headers=self._headers())
             if resp.status_code >= 400:
@@ -236,30 +283,26 @@ class DeployerClient:
 
 
 class SandboxManager:
-    """Manages isolated `/work/dev-sandboxes` runs, 5-gate verification, Git branching, and GitOps rollout."""
+    """Manages unified `/work/dev-sandboxes` runs, verification, Git branching, and deployment."""
 
     def __init__(
         self,
         *,
         db: EvolverDatabase,
-        vault_dir: Path | str | None,
-        stacks_src_dir: Path | str,
-        work_dir: Path | str,
-        stacks_repo_dir: Path | str | None = None,
-        allowed_stacks: set[str] | None = None,
-        forgejo_remote: str = "forgejo",
+        registry: TargetRegistry,
+        repos_dir: Path | str = "/data/repos",
+        stacks_src_dir: Path | str | None = None,
+        work_dir: Path | str = "/work",
         ssh_key_path: Path | str | None = None,
         known_hosts_path: Path | str | None = None,
         deployer: DeployerClient | None = None,
     ):
         self.db = db
-        self.vault_dir = Path(vault_dir) if vault_dir else None
-        self.stacks_src_dir = Path(stacks_src_dir)
+        self.registry = registry
+        self.repos_dir = Path(repos_dir)
+        raw_src = stacks_src_dir if stacks_src_dir is not None else os.environ.get("EVOLVER_STACKS_SRC_DIR", "")
+        self.stacks_src_dir: Path | None = Path(raw_src) if str(raw_src).strip() else None
         self.work_dir = Path(work_dir)
-        raw_repo = stacks_repo_dir if stacks_repo_dir is not None else os.environ.get("EVOLVER_STACKS_REPO_DIR", "")
-        self.stacks_repo_dir: Path | None = Path(raw_repo) if str(raw_repo).strip() else None
-        self.allowed_stacks = allowed_stacks if allowed_stacks is not None else {"study-hub"}
-        self.forgejo_remote = (forgejo_remote or "forgejo").strip()
         raw_key = ssh_key_path if ssh_key_path is not None else os.environ.get("EVOLVER_GIT_SSH_KEY", "")
         self.ssh_key_path: Path | None = Path(raw_key) if str(raw_key).strip() else None
         raw_kh = known_hosts_path if known_hosts_path is not None else os.environ.get("EVOLVER_GIT_KNOWN_HOSTS", "")
@@ -270,7 +313,7 @@ class SandboxManager:
         self._thread_lock = threading.RLock()
 
     # ------------------------------------------------------------------
-    # Git Helpers (used by control plane / vault snapshot)
+    # Git Helpers & Repository Resolution / Sync
     # ------------------------------------------------------------------
     def _git_env(self, *, use_ssh: bool = False) -> dict[str, str]:
         env = os.environ.copy()
@@ -334,26 +377,24 @@ class SandboxManager:
             raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
         return proc
 
-    def _has_remote(self, repo_dir: Path, remote: str | None = None) -> bool:
-        rem = (remote or self.forgejo_remote).strip()
-        if not rem:
-            return False
+    def _has_remote(self, repo_dir: Path, remote: str) -> bool:
+        rem = (remote or "forgejo").strip()
         return self._run_git(repo_dir, ["remote", "get-url", rem], check=False).returncode == 0
 
-    def _current_branch(self, repo_dir: Path) -> str:
+    def _current_branch(self, repo_dir: Path, fallback: str = "master") -> str:
         proc = self._run_git(repo_dir, ["symbolic-ref", "--short", "HEAD"], check=False)
-        return proc.stdout.strip() or "main"
+        return proc.stdout.strip() or fallback
 
-    def _best_effort_push(self, repo_dir: Path, refspecs: list[str]) -> tuple[str, str]:
-        if not refspecs or not self._has_remote(repo_dir):
+    def _best_effort_push(self, repo_dir: Path, remote: str, refspecs: list[str]) -> tuple[str, str]:
+        if not refspecs or not self._has_remote(repo_dir, remote):
             return "local_only", ""
         try:
             proc = self._run_git(
                 repo_dir,
-                ["push", self.forgejo_remote, *refspecs],
+                ["push", remote, *refspecs],
                 check=False,
                 use_ssh=True,
-                timeout=25.0,
+                timeout=30.0,
             )
         except subprocess.TimeoutExpired as exc:
             err = f"git push timed out after {exc.timeout}s"
@@ -363,71 +404,129 @@ class SandboxManager:
         err = (proc.stderr or proc.stdout or "git push failed").strip().replace("\n", " ")
         return f"push_failed: {err[:180]}", err
 
-    def _stacks_repo_ready(self) -> Path | None:
-        if self.stacks_repo_dir is None:
-            return None
-        if (self.stacks_repo_dir / ".git").exists():
-            return self.stacks_repo_dir
-        return None
+    def _resolve_repo_root(self, target: TargetConfig) -> Path:
+        if target.git.local_path:
+            return Path(target.git.local_path)
+        key = target.git.repo_key or target.name
+        return self.repos_dir / key
 
-    def _sync_stacks_repo(self, repo_dir: Path) -> None:
-        with self._thread_lock, cross_process_git_lock(repo_dir, "stacks-repo.lock"):
-            if not self._has_remote(repo_dir):
-                return
-            try:
-                self._run_git(repo_dir, ["fetch", self.forgejo_remote], check=False, use_ssh=True, timeout=20.0)
-            except subprocess.TimeoutExpired:
-                return
-            if self._run_git(repo_dir, ["status", "--porcelain"], check=False).stdout.strip():
-                return
-            cur = self._current_branch(repo_dir)
-            remote_ref = f"refs/remotes/{self.forgejo_remote}/{cur}"
-            if self._run_git(repo_dir, ["show-ref", "--verify", "--quiet", remote_ref], check=False).returncode == 0:
-                self._run_git(repo_dir, ["merge", "--ff-only", f"{self.forgejo_remote}/{cur}"], check=False)
+    def _resolve_target_dir_in_repo(self, target: TargetConfig) -> Path:
+        root = self._resolve_repo_root(target)
+        return (root / target.git.subdir) if target.git.subdir else root
 
-    def _resolve_stack_source(self, target: EvolutionTarget) -> Path:
-        repo = self._stacks_repo_ready()
-        if repo is not None and (repo / target.stack_dir).is_dir():
-            return repo / target.stack_dir
-        cand = self.stacks_src_dir / target.stack_dir
+    def _resolve_worker_source(self, target: TargetConfig) -> Path:
+        root = self._resolve_repo_root(target)
+        cand = (root / target.git.subdir) if target.git.subdir else root
         if cand.is_dir():
             return cand
-        raise FileNotFoundError(f"Target stack directory not found: {target.stack_dir}")
+        if not target.git.local_path and target.git.repo_key == "testudines-stacks" and self.stacks_src_dir is not None:
+            fb = (self.stacks_src_dir / target.git.subdir) if target.git.subdir else self.stacks_src_dir
+            if fb.is_dir():
+                return fb
+        raise FileNotFoundError(f"Target '{target.name}' source directory not found: {cand}")
+
+    def _lock_name(self, target: TargetConfig) -> str:
+        key = re.sub(r"[^A-Za-z0-9._-]+", "_", target.git.repo_key or target.name)
+        return f"{key}.lock"
+
+    def sync_target_repo(self, target: TargetConfig) -> dict[str, str]:
+        """Clone (if missing and `repo_url` configured) or fetch & ff-only `default_branch`."""
+        repo_root = self._resolve_repo_root(target)
+        remote = target.git.remote or "forgejo"
+        branch = target.git.default_branch or "master"
+
+        with self._thread_lock:
+            if not (repo_root / ".git").exists():
+                if target.git.local_path or not target.git.repo_url:
+                    return {"target": target.name, "status": "missing_repo", "detail": str(repo_root)}
+                repo_root.parent.mkdir(parents=True, exist_ok=True)
+                proc = subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "safe.directory=*",
+                        "clone",
+                        "--origin",
+                        remote,
+                        "--branch",
+                        branch,
+                        target.git.repo_url,
+                        str(repo_root),
+                    ],
+                    env=self._git_env(use_ssh=True),
+                    timeout=90.0,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout).strip()[:200]
+                    return {"target": target.name, "status": "clone_failed", "detail": err}
+                return {"target": target.name, "status": "cloned", "detail": str(repo_root)}
+
+            with cross_process_git_lock(repo_root, self._lock_name(target)):
+                if not self._has_remote(repo_root, remote):
+                    return {"target": target.name, "status": "local_only", "detail": str(repo_root)}
+                try:
+                    fproc = self._run_git(
+                        repo_root, ["fetch", "--prune", remote], check=False, use_ssh=True, timeout=30.0
+                    )
+                except subprocess.TimeoutExpired:
+                    return {"target": target.name, "status": "fetch_timeout", "detail": remote}
+                if fproc.returncode != 0:
+                    return {
+                        "target": target.name,
+                        "status": "fetch_failed",
+                        "detail": (fproc.stderr or fproc.stdout).strip()[:200],
+                    }
+                if self._run_git(repo_root, ["status", "--porcelain"], check=False).stdout.strip():
+                    return {"target": target.name, "status": "dirty_skipped", "detail": "uncommitted local changes"}
+                cur = self._current_branch(repo_root, branch)
+                remote_ref = f"refs/remotes/{remote}/{cur}"
+                if self._run_git(repo_root, ["show-ref", "--verify", "--quiet", remote_ref], check=False).returncode == 0:
+                    mproc = self._run_git(repo_root, ["merge", "--ff-only", f"{remote}/{cur}"], check=False)
+                    if mproc.returncode != 0:
+                        return {
+                            "target": target.name,
+                            "status": "ff_failed",
+                            "detail": (mproc.stderr or mproc.stdout).strip()[:200],
+                        }
+                return {"target": target.name, "status": "synced", "detail": cur}
+
+    def sync_all_targets(self) -> list[dict[str, str]]:
+        self.registry.reload()
+        results: list[dict[str, str]] = []
+        seen_roots: set[Path] = set()
+        for tgt in self.registry.list_targets():
+            root = self._resolve_repo_root(tgt)
+            if root in seen_roots:
+                results.append({"target": tgt.name, "status": "shared_repo_synced", "detail": str(root)})
+                continue
+            seen_roots.add(root)
+            results.append(self.sync_target_repo(tgt))
+        return results
 
     # ------------------------------------------------------------------
-    # Sandbox Workspace Setup (Read-Only Source Copy -> /work/dev-sandboxes)
+    # Sandbox Workspace Setup (`evolver-worker`)
     # ------------------------------------------------------------------
     def _prepare_sandbox_workspace(
         self,
         sandbox_id: str,
-        target: EvolutionTarget,
-    ) -> tuple[Path, Path | None, Path | None]:
+        targets: list[TargetConfig],
+    ) -> tuple[Path, dict[str, Path]]:
         sb_dir = self.sandboxes_root / sandbox_id
         if sb_dir.exists():
             shutil.rmtree(sb_dir, ignore_errors=True)
-        sb_dir.mkdir(parents=True, exist_ok=True)
         (sb_dir / "tmp").mkdir(parents=True, exist_ok=True)
+        (sb_dir / "repos").mkdir(parents=True, exist_ok=True)
 
-        vault_sb: Path | None = None
-        if target.include_vault and self.vault_dir is not None and self.vault_dir.is_dir():
-            vault_sb = sb_dir / "vault"
-            shutil.copytree(
-                self.vault_dir,
-                vault_sb,
-                ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "*.pdf", "*.apkg"),
-            )
-
-        stack_sb: Path | None = None
-        if target.kind == "stack" and target.stack_dir:
-            src_stack = self._resolve_stack_source(target)
-            stack_sb = sb_dir / "stack"
-            shutil.copytree(
-                src_stack,
-                stack_sb,
-                ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".env*", "*.db", ".pytest_cache"),
-            )
-
-        return sb_dir, vault_sb, stack_sb
+        repo_dirs: dict[str, Path] = {}
+        for tgt in targets:
+            src = self._resolve_worker_source(tgt)
+            dst = sb_dir / "repos" / tgt.name
+            shutil.copytree(src, dst, ignore=_COPY_IGNORE)
+            repo_dirs[tgt.name] = dst
+        return sb_dir, repo_dirs
 
     def _cleanup_sandbox_workspace(self, sb_dir: Path) -> None:
         shutil.rmtree(sb_dir, ignore_errors=True)
@@ -435,22 +534,22 @@ class SandboxManager:
     @staticmethod
     def _apply_entries_to_sandbox(
         entries: list[dict[str, Any]],
-        vault_sb: Path | None,
-        stack_sb: Path | None,
+        repo_dirs: dict[str, Path],
         *,
+        default_target: str = "",
         strict_roots: bool = False,
     ) -> None:
         for entry in entries:
-            repo = entry.get("repo")
+            tname = _entry_target_name(entry, default_target)
+            root = repo_dirs.get(tname)
+            if root is None:
+                if strict_roots:
+                    raise ValueError(f"Missing sandbox directory for target '{tname}'")
+                continue
             rel = str(entry.get("path") or "").lstrip("/")
             if not rel:
                 continue
-            target_root = vault_sb if repo == "vault" else stack_sb
-            if target_root is None:
-                if strict_roots:
-                    raise ValueError(f"Missing target sandbox root for repo '{repo}'")
-                continue
-            dst = _safe_join(target_root, rel)
+            dst = _safe_join(root, rel)
             prop_text = str(entry.get("proposed_content") or "")
             if prop_text == "":
                 dst.unlink(missing_ok=True)
@@ -459,101 +558,93 @@ class SandboxManager:
                 dst.write_text(prop_text, encoding="utf-8")
 
     # ------------------------------------------------------------------
-    # 5-Gate Independent Pre-Flight Verification
+    # Worker-Only Multi-Gate Verification
     # ------------------------------------------------------------------
+    def _resolve_proposal_targets(self, prop: dict[str, Any], extra_targets: list[str] | None = None) -> list[TargetConfig]:
+        names: list[str] = []
+        primary = str(prop.get("target") or "").strip()
+        if primary:
+            names.append(primary)
+        for t in extra_targets or []:
+            if t not in names:
+                names.append(t)
+        for entry in prop.get("files") or []:
+            tname = _entry_target_name(entry, primary)
+            if tname and tname not in names:
+                names.append(tname)
+        return self.registry.resolve_job_targets(names, include_companions=True)
+
     def collect_and_verify_changes(
         self,
         *,
-        target: EvolutionTarget,
-        vault_sb: Path | None,
-        stack_sb: Path | None,
-        before_vault_all: dict[str, str],
-        before_stack_all: dict[str, str],
+        targets: list[TargetConfig],
+        sb_dir: Path,
+        repo_dirs: dict[str, Path],
+        before_snapshots: dict[str, dict[str, str]],
         on_log: LogCallback | None = None,
     ) -> tuple[list[dict[str, Any]], str, str, str]:
         log = on_log or (lambda _msg: None)
         report_lines: list[str] = []
-
-        after_vault_all = _snapshot_tree_text(vault_sb) if vault_sb is not None else {}
-        after_stack_all = _snapshot_tree_text(stack_sb) if stack_sb is not None else {}
+        targets_by_name = {t.name: t for t in targets}
 
         changed_entries: list[dict[str, Any]] = []
         diff_chunks: list[str] = []
-        touched_vault = False
-        touched_stack = False
+        touched_names: list[str] = []
 
-        # Gate 1: Strict Path Whitelist, YAML Syntax, & Atomic Diff Bounds
-        for rel in sorted(set(before_vault_all.keys()) | set(after_vault_all.keys())):
-            orig = before_vault_all.get(rel, "")
-            prop = after_vault_all.get(rel, "")
-            if orig == prop:
-                continue
-            if not is_allowed_vault_system_path(rel):
-                raise ValueError(
-                    f"[Gate 1 FAILED] Forbidden modification in vault path '{rel}' "
-                    "(only scripts/, .agents/skills/, 98_Sablony/, docs/, AGENTS.md, README.md, LaTeX Makra.md allowed)."
+        for tgt in targets:
+            rdir = repo_dirs[tgt.name]
+            before = before_snapshots.get(tgt.name, {})
+            after = _snapshot_tree_text(rdir)
+            prefix = f"{tgt.name}/{tgt.git.subdir}".strip("/") if tgt.git.subdir else tgt.name
+            tgt_changed = False
+            for rel in sorted(set(before.keys()) | set(after.keys())):
+                orig = before.get(rel, "")
+                prop = after.get(rel, "")
+                if orig == prop:
+                    continue
+                tgt_changed = True
+                changed_entries.append(
+                    {
+                        "target": tgt.name,
+                        "path": rel,
+                        "original_sha256": _sha256_text(orig),
+                        "original_content": orig,
+                        "proposed_content": prop,
+                    }
                 )
-            if rel == "scripts/validate_notes.py" and prop == "":
-                raise ValueError("[Gate 1 FAILED] Deleting scripts/validate_notes.py is forbidden.")
-            touched_vault = True
-            changed_entries.append(
-                {
-                    "repo": "vault",
-                    "stack": "",
-                    "path": rel,
-                    "original_sha256": _sha256_text(orig),
-                    "original_content": orig,
-                    "proposed_content": prop,
-                }
-            )
-            diff_chunks.append(_unified_repo_diff("study-vault", rel, orig, prop))
+                diff_chunks.append(_unified_repo_diff(prefix, rel, orig, prop))
+            if tgt_changed:
+                touched_names.append(tgt.name)
 
-        for rel in sorted(set(before_stack_all.keys()) | set(after_stack_all.keys())):
-            orig = before_stack_all.get(rel, "")
-            prop = after_stack_all.get(rel, "")
-            if orig == prop:
-                continue
-            if not is_allowed_stack_path(target.name, rel):
-                raise ValueError(f"[Gate 1 FAILED] Forbidden modification in stack '{target.name}' path '{rel}'.")
-            if orig != "" and prop == "" and is_protected_deletion(target.name, rel):
-                raise ValueError(f"[Gate 1 FAILED] Deleting protected file '{rel}' in stack '{target.name}' is forbidden.")
-            if Path(rel).suffix.lower() in {".yaml", ".yml"} and prop.strip():
-                try:
-                    parsed = yaml.safe_load(prop)
-                    if rel == "compose.yaml" and (not isinstance(parsed, dict) or "services" not in parsed):
-                        raise ValueError("compose.yaml must define a top-level 'services' mapping")
-                except Exception as exc:
-                    raise ValueError(f"[Gate 1 FAILED] Invalid YAML in '{rel}': {exc}") from exc
-            touched_stack = True
-            changed_entries.append(
-                {
-                    "repo": "stack",
-                    "stack": target.name,
-                    "path": rel,
-                    "original_sha256": _sha256_text(orig),
-                    "original_content": orig,
-                    "proposed_content": prop,
-                }
-            )
-            diff_chunks.append(_unified_repo_diff(target.stack_dir or f"stacks/{target.name}", rel, orig, prop))
-
-        if not changed_entries:
-            raise ValueError("[Gate 1 FAILED] Sandbox produced zero file changes.")
-        if len(changed_entries) > 20:
-            raise ValueError(f"[Gate 1 FAILED] Proposal touched {len(changed_entries)} files (max 20 allowed).")
-
-        report_lines.append(f"[Gate 1 OK] Whitelist, YAML & bounds verified ({len(changed_entries)} file(s)).")
+        # Gate 1: Pure-Python allow/protect/YAML/bounds validation
+        validate_entries_gate1(
+            targets_by_name,
+            changed_entries,
+            default_target=targets[0].name if targets else "",
+        )
+        report_lines.append(
+            f"[Gate 1 OK] Whitelist, YAML & bounds verified ({len(changed_entries)} file(s) across {touched_names})."
+        )
         log(report_lines[-1])
 
-        # Gate 2: Python Bytecode / Syntax Compilation
-        py_targets: list[Path] = []
-        if stack_sb is not None:
-            py_targets.extend(sorted(stack_sb.rglob("*.py")))
-        if vault_sb is not None and (vault_sb / "scripts").is_dir():
-            py_targets.extend(sorted((vault_sb / "scripts").rglob("*.py")))
-        if py_targets:
+        # Gate 2: Python syntax compilation for modified .py files
+        for tname in touched_names:
+            tgt = targets_by_name[tname]
+            if not tgt.verify.compile_check:
+                continue
+            rdir = repo_dirs[tname]
+            py_files = [
+                rdir / str(e["path"])
+                for e in changed_entries
+                if e["target"] == tname
+                and str(e["path"]).endswith(".py")
+                and str(e.get("proposed_content") or "") != ""
+                and (rdir / str(e["path"])).is_file()
+            ]
+            if not py_files:
+                continue
             proc_compile = subprocess.run(
-                [sys.executable, "-m", "py_compile", *[str(p) for p in py_targets]],
+                [sys.executable, "-m", "py_compile", *[str(p) for p in py_files]],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -561,123 +652,54 @@ class SandboxManager:
             )
             if proc_compile.returncode != 0:
                 raise ValueError(
-                    f"[Gate 2 FAILED] Python syntax check failed:\n{(proc_compile.stdout + proc_compile.stderr).strip()}"
+                    f"[Gate 2 FAILED] py_compile failed for '{tname}':\n{(proc_compile.stdout + proc_compile.stderr).strip()}"
                 )
-        report_lines.append(f"[Gate 2 OK] py_compile passed on {len(py_targets)} Python file(s).")
-        log(report_lines[-1])
+            report_lines.append(f"[Gate 2 OK] {tname}: py_compile passed on {len(py_files)} file(s).")
+            log(report_lines[-1])
 
-        # Gate 3: Stack Unit & Integration Test Suite
-        if stack_sb is not None and (stack_sb / "tests").is_dir():
-            with tempfile.TemporaryDirectory(dir=str(self.sandboxes_root)) as test_iso_raw:
-                test_iso = Path(test_iso_raw)
-                test_env = os.environ.copy()
-                for var in SANDBOX_STRIP_ENV_VARS:
-                    test_env.pop(var, None)
-                test_env["PYTHONPATH"] = str(stack_sb)
-                if vault_sb is not None:
-                    test_env["STUDY_VAULT_DIR"] = str(vault_sb)
-                test_env["STUDY_HUB_DATA_DIR"] = str(test_iso / "data")
-                test_env["STUDY_HUB_WORK_DIR"] = str(test_iso / "work")
-                test_env["STUDY_HUB_HOME_DIR"] = str(test_iso / "home")
-                test_env["AGY_QUOTA_URL"] = ""
-                test_env["EVOLVER_INTERNAL_URL"] = ""
+        # Gate 3: Generic target verify.checks executed strictly inside worker sandbox
+        base_env = os.environ.copy()
+        for var in SANDBOX_STRIP_ENV_VARS:
+            base_env.pop(var, None)
+        base_env["EVOLVER_SANDBOX_DIR"] = str(sb_dir)
+        for r_name, r_path in repo_dirs.items():
+            base_env[env_var_name_for_target(r_name)] = str(r_path)
 
-                has_pytest = (
-                    subprocess.run([sys.executable, "-c", "import pytest"], capture_output=True, check=False).returncode
-                    == 0
-                )
-                test_cmd = (
-                    [sys.executable, "-m", "pytest", str(stack_sb / "tests"), "-q"]
-                    if has_pytest
-                    else [sys.executable, "-m", "unittest", "discover", "-s", str(stack_sb / "tests"), "-p", "test_*.py"]
-                )
-                proc_tests = subprocess.run(
-                    test_cmd,
-                    cwd=str(stack_sb),
-                    env=test_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=240,
-                    check=False,
-                )
-                out_tail = (proc_tests.stdout + "\n" + proc_tests.stderr).strip()[-1200:]
-                if proc_tests.returncode != 0:
-                    raise ValueError(f"[Gate 3 FAILED] tests failed (rc={proc_tests.returncode}):\n{out_tail}")
-                runner_name = "pytest" if has_pytest else "unittest"
-                report_lines.append(f"[Gate 3 OK] {runner_name} suite passed:\n{out_tail[-350:]}")
-                log(f"[Gate 3 OK] {runner_name} suite passed.")
+        for tname in touched_names:
+            tgt = targets_by_name[tname]
+            if not tgt.verify.checks:
+                continue
+            rdir = repo_dirs[tname]
+            with tempfile.TemporaryDirectory(dir=str(self.sandboxes_root)) as tmp_raw:
+                check_env = dict(base_env)
+                check_env["EVOLVER_TARGET_DIR"] = str(rdir)
+                check_env["EVOLVER_TMP_DIR"] = tmp_raw
+                for k, v in tgt.verify.env.items():
+                    check_env[k] = v
 
-        # Gate 4: Production Vault Dry-Run Validation (`validate_notes.py --verify-calc`)
-        if vault_sb is not None and (vault_sb / "scripts" / "validate_notes.py").is_file():
-            validator_script = vault_sb / "scripts" / "validate_notes.py"
-            proc_val = subprocess.run(
-                [sys.executable, str(validator_script), "--root", str(vault_sb), "--verify-calc"],
-                cwd=str(vault_sb),
-                capture_output=True,
-                text=True,
-                timeout=90,
-                check=False,
-            )
-            val_out = (proc_val.stdout + "\n" + proc_val.stderr).strip()
-            if proc_val.returncode != 0:
-                raise ValueError(f"[Gate 4 FAILED] Vault validation failed:\n{val_out[-1200:]}")
-            report_lines.append(f"[Gate 4 OK] validate_notes.py --verify-calc passed ({val_out[-240:]})")
-            log("[Gate 4 OK] Production vault validation passed.")
+                for idx, cmd in enumerate(tgt.verify.checks, start=1):
+                    proc = subprocess.run(
+                        ["bash", "-lc", cmd],
+                        cwd=str(rdir),
+                        env=check_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=240,
+                        check=False,
+                    )
+                    out_tail = (proc.stdout + "\n" + proc.stderr).strip()[-1200:]
+                    if proc.returncode != 0:
+                        raise ValueError(
+                            f"[Gate 3 FAILED] {tname} check #{idx} failed (rc={proc.returncode}):\n{out_tail}"
+                        )
+                    report_lines.append(f"[Gate 3 OK] {tname} check #{idx} passed:\n{out_tail[-300:]}")
+                    log(f"[Gate 3 OK] {tname} check #{idx} passed.")
 
-        # Gate 5: FastAPI HTTP Smoke Check (for study-hub)
-        if stack_sb is not None and target.name == "study-hub" and (stack_sb / "app" / "main.py").is_file():
-            with tempfile.TemporaryDirectory(dir=str(self.sandboxes_root)) as smoke_raw:
-                smoke_code = (
-                    "import sys\n"
-                    "from pathlib import Path\n"
-                    "try:\n"
-                    "    from fastapi.testclient import TestClient\n"
-                    "except ImportError:\n"
-                    "    print('SKIP_NO_FASTAPI')\n"
-                    "    sys.exit(0)\n"
-                    "from app.main import create_app, create_context\n"
-                    "base = Path(sys.argv[1])\n"
-                    "(base / 'vault').mkdir(parents=True, exist_ok=True)\n"
-                    "ctx = create_context(vault_dir=base/'vault', data_dir=base/'data', work_dir=base/'work', quota_url='')\n"
-                    "app = create_app(ctx)\n"
-                    "client = TestClient(app)\n"
-                    "for ep in ('/', '/api/health', '/api/settings', '/api/diffs'):\n"
-                    "    r = client.get(ep)\n"
-                    "    assert r.status_code == 200, f'{ep} returned {r.status_code}: {r.text[:200]}'\n"
-                    "print('FASTAPI_SMOKE_OK')\n"
-                )
-                smoke_env = os.environ.copy()
-                for var in SANDBOX_STRIP_ENV_VARS:
-                    smoke_env.pop(var, None)
-                smoke_env["PYTHONPATH"] = str(stack_sb)
-                smoke_env["AGY_QUOTA_URL"] = ""
-                smoke_env["EVOLVER_INTERNAL_URL"] = ""
-                proc_smoke = subprocess.run(
-                    [sys.executable, "-c", smoke_code, smoke_raw],
-                    cwd=str(stack_sb),
-                    env=smoke_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=45,
-                    check=False,
-                )
-                smoke_out = (proc_smoke.stdout + "\n" + proc_smoke.stderr).strip()
-                if proc_smoke.returncode != 0:
-                    raise ValueError(f"[Gate 5 FAILED] FastAPI HTTP smoke test failed:\n{smoke_out[-800:]}")
-                report_lines.append(f"[Gate 5 OK] HTTP boot check: {smoke_out.splitlines()[-1] if smoke_out else 'OK'}")
-                log(report_lines[-1])
-
-        if touched_vault and touched_stack:
-            scope = f"{target.name}+vault"
-        elif touched_stack:
-            scope = target.name
-        else:
-            scope = "study-vault"
-
+        scope = "+".join(touched_names)
         return changed_entries, scope, "\n".join(diff_chunks), "\n".join(report_lines)
 
     # ------------------------------------------------------------------
-    # Worker-Side: Unprivileged Sandbox Execution
+    # Worker-Side Execution (`evolver-worker`)
     # ------------------------------------------------------------------
     def execute_sandbox_job(
         self,
@@ -687,27 +709,31 @@ class SandboxManager:
         on_log: LogCallback,
         rework_proposal_id: int | None = None,
     ) -> dict[str, Any]:
-        target = get_target(str(job.get("target") or "study-hub"), allowed_stacks=self.allowed_stacks)
-        sb_dir, vault_sb, stack_sb = self._prepare_sandbox_workspace(f"job-{job['id']}", target)
-        try:
-            before_vault_all = _snapshot_tree_text(vault_sb) if vault_sb is not None else {}
-            before_stack_all = _snapshot_tree_text(stack_sb) if stack_sb is not None else {}
+        job_target_names = job.get("targets") or [str(job.get("target") or "")]
+        targets = self.registry.resolve_job_targets(job_target_names, include_companions=True)
+        primary = targets[0]
 
+        sb_dir, repo_dirs = self._prepare_sandbox_workspace(f"job-{job['id']}", targets)
+        try:
+            before_snapshots = {name: _snapshot_tree_text(rdir) for name, rdir in repo_dirs.items()}
             rework_prop = self.db.get_proposal(rework_proposal_id) if rework_proposal_id else None
             if rework_prop:
-                self._apply_entries_to_sandbox(rework_prop.get("files") or [], vault_sb, stack_sb)
+                self._apply_entries_to_sandbox(
+                    rework_prop.get("files") or [],
+                    repo_dirs,
+                    default_target=primary.name,
+                )
 
             sb_ctx = SandboxContext(
                 job=job,
-                target=target,
+                targets=targets,
+                primary_target=primary,
                 sandbox_dir=sb_dir,
-                vault_sandbox_dir=vault_sb,
-                stack_sandbox_dir=stack_sb,
+                repo_dirs=repo_dirs,
                 proposal_history=self.db.list_proposals(limit=30),
                 rework_proposal=rework_prop,
             )
-
-            on_log(f"[sandbox] Initialized isolated dev sandbox for target='{target.name}' at {sb_dir}")
+            on_log(f"[sandbox] Initialized sandbox for targets={[t.name for t in targets]} at {sb_dir}")
             meta = provider.run_sandbox(sb_ctx, on_log)
 
             meta_file = sb_dir / "PROPOSAL.json"
@@ -720,21 +746,20 @@ class SandboxManager:
                 meta_file.unlink(missing_ok=True)
 
             changed_entries, scope, unified_diff, test_report = self.collect_and_verify_changes(
-                target=target,
-                vault_sb=vault_sb,
-                stack_sb=stack_sb,
-                before_vault_all=before_vault_all,
-                before_stack_all=before_stack_all,
+                targets=targets,
+                sb_dir=sb_dir,
+                repo_dirs=repo_dirs,
+                before_snapshots=before_snapshots,
                 on_log=on_log,
             )
 
             title = (
                 str(file_meta.get("title") or meta.get("title") or "").strip()
-                or (rework_prop["title"] if rework_prop else f"Vylepseni {target.name}")
+                or (rework_prop["title"] if rework_prop else f"Vylepseni {primary.name}")
             )
             rationale = (
                 str(file_meta.get("rationale") or meta.get("rationale") or "").strip()
-                or str(meta.get("summary") or "Overeno 5stupnovou sandbox branou.")
+                or str(meta.get("summary") or "Overeno sandbox branami.")
             )
             raw_commit_msg = str(file_meta.get("commit_message") or meta.get("commit_message") or "").strip()
 
@@ -742,7 +767,7 @@ class SandboxManager:
                 proposal = self.db.update_proposal(
                     int(rework_prop["id"]),
                     job_id=job["id"],
-                    target=target.name,
+                    target=primary.name,
                     scope=scope,
                     title=title,
                     rationale=rationale,
@@ -755,7 +780,7 @@ class SandboxManager:
             else:
                 proposal = self.db.create_proposal(
                     job_id=job["id"],
-                    target=target.name,
+                    target=primary.name,
                     scope=scope,
                     title=title,
                     rationale=rationale,
@@ -779,6 +804,53 @@ class SandboxManager:
         finally:
             self._cleanup_sandbox_workspace(sb_dir)
 
+    def verify_existing_proposal(self, proposal_id: int, on_log: LogCallback) -> dict[str, Any]:
+        """Re-run full Gates 1-3 on an edited proposal inside `evolver-worker` (no LLM)."""
+        prop = self.db.get_proposal(proposal_id)
+        if not prop:
+            raise KeyError(f"Proposal #{proposal_id} not found")
+        targets = self._resolve_proposal_targets(prop)
+        primary = targets[0]
+
+        sb_dir, repo_dirs = self._prepare_sandbox_workspace(f"verify-{proposal_id}-{uuid.uuid4().hex[:6]}", targets)
+        try:
+            before_snapshots = {name: _snapshot_tree_text(rdir) for name, rdir in repo_dirs.items()}
+            self._apply_entries_to_sandbox(
+                prop.get("files") or [],
+                repo_dirs,
+                default_target=primary.name,
+                strict_roots=True,
+            )
+            try:
+                verified_entries, scope, unified_diff, test_report = self.collect_and_verify_changes(
+                    targets=targets,
+                    sb_dir=sb_dir,
+                    repo_dirs=repo_dirs,
+                    before_snapshots=before_snapshots,
+                    on_log=on_log,
+                )
+            except Exception as exc:
+                self.db.update_proposal(
+                    proposal_id,
+                    status="pending",
+                    test_output=f"[verify_proposal FAILED]\n{exc}",
+                )
+                raise
+
+            updated = self.db.update_proposal(
+                proposal_id,
+                scope=scope,
+                files=verified_entries,
+                unified_diff=unified_diff,
+                test_output=test_report,
+                status="pending",
+                push_status="pending_branch_sync",
+            )
+            assert updated is not None
+            return updated
+        finally:
+            self._cleanup_sandbox_workspace(sb_dir)
+
     # ------------------------------------------------------------------
     # Control-Plane Git Operations (`evolver-web` with SSH + Deployer)
     # ------------------------------------------------------------------
@@ -787,22 +859,19 @@ class SandboxManager:
         repo_dir: Path,
         lock_name: str,
         branch_name: str,
-        entries: list[dict[str, Any]],
+        items: list[tuple[str, dict[str, Any]]],  # (subdir_prefix, entry)
         commit_msg: str,
-        path_prefix: str = "",
     ) -> str:
-        prefix = path_prefix.strip("/")
         with self._thread_lock, cross_process_git_lock(repo_dir, lock_name):
             wt_dir = self.sandboxes_root / f"git-op-{uuid.uuid4().hex[:8]}"
             self._run_git(repo_dir, ["worktree", "prune"], check=False)
-            # Always reset proposal branch cleanly to HEAD so files dropped during rework never leak from v1.
             self._run_git(repo_dir, ["worktree", "add", "-B", branch_name, str(wt_dir), "HEAD"])
-
             try:
                 target_paths: set[str] = set()
-                for e in entries:
+                for prefix, e in items:
                     rel = str(e["path"]).lstrip("/")
-                    repo_rel = f"{prefix}/{rel}" if prefix else rel
+                    clean_prefix = prefix.strip("/")
+                    repo_rel = f"{clean_prefix}/{rel}" if clean_prefix else rel
                     target_paths.add(repo_rel)
                     dst = _safe_join(wt_dir, repo_rel)
                     new_text = str(e.get("proposed_content") or "")
@@ -837,7 +906,6 @@ class SandboxManager:
                     raise ValueError(
                         f"Uncommitted local changes on target file(s): {st.stdout.strip()}. Commit/discard first."
                     )
-
             proc = self._run_git(
                 repo_dir,
                 ["merge", "--no-ff", "--no-edit", "-m", merge_msg, branch_name],
@@ -860,41 +928,57 @@ class SandboxManager:
                 raise ValueError(f"Git revert of {commit_sha[:8]} failed: {(proc.stderr or proc.stdout).strip()}")
             return self._run_git(repo_dir, ["rev-parse", "HEAD"]).stdout.strip()
 
+    def _group_entries_by_repo(
+        self,
+        targets_by_name: dict[str, TargetConfig],
+        entries: list[dict[str, Any]],
+        default_target: str,
+    ) -> dict[Path, dict[str, Any]]:
+        """Group proposal entries by underlying Git repo root to handle shared monorepos cleanly."""
+        groups: dict[Path, dict[str, Any]] = {}
+        for entry in entries:
+            tname = _entry_target_name(entry, default_target)
+            tgt = targets_by_name[tname]
+            root = self._resolve_repo_root(tgt)
+            if root not in groups:
+                groups[root] = {
+                    "repo_root": root,
+                    "lock_name": self._lock_name(tgt),
+                    "remote": tgt.git.remote or "forgejo",
+                    "default_branch": tgt.git.default_branch or "master",
+                    "targets": [],
+                    "items": [],
+                }
+            if tgt not in groups[root]["targets"]:
+                groups[root]["targets"].append(tgt)
+            groups[root]["items"].append((tgt.git.subdir, entry))
+        return groups
+
     def sync_proposal_branch(self, proposal_id: int) -> dict[str, Any]:
-        """Commit a verified proposal onto `agent/proposal-<id>` and push best-effort to Forgejo."""
+        """Commit a verified proposal onto `agent/proposal-<id>` and push best-effort."""
         prop = self.db.get_proposal(proposal_id)
         if not prop:
             raise KeyError(f"Proposal #{proposal_id} not found")
-        target = get_target(str(prop.get("target") or "study-hub"), allowed_stacks=self.allowed_stacks)
         files = prop.get("files") or []
+        targets = self._resolve_proposal_targets(prop)
+        targets_by_name = {t.name: t for t in targets}
         branch_name = str(prop.get("branch_name") or f"agent/proposal-{proposal_id}")
         commit_msg = normalize_conventional_commit(
             str(prop.get("commit_message") or ""), str(prop.get("title") or ""), proposal_id
         )
 
-        vault_entries = [e for e in files if e.get("repo") == "vault"]
-        stack_entries = [e for e in files if e.get("repo") in {"stack", "hub"}]
+        groups = self._group_entries_by_repo(targets_by_name, files, targets[0].name)
         push_statuses: list[str] = []
 
-        if vault_entries and self.vault_dir is not None and (self.vault_dir / ".git").exists():
-            self._commit_proposal_branch(self.vault_dir, "study-vault.lock", branch_name, vault_entries, commit_msg)
-            st_v, _ = self._best_effort_push(self.vault_dir, [f"+{branch_name}"])
-            push_statuses.append(st_v)
-
-        if stack_entries:
-            stacks_repo = self._stacks_repo_ready()
-            if stacks_repo is not None:
-                self._sync_stacks_repo(stacks_repo)
-                self._commit_proposal_branch(
-                    stacks_repo,
-                    "stacks-repo.lock",
-                    branch_name,
-                    stack_entries,
-                    commit_msg,
-                    path_prefix=target.stack_dir,
-                )
-                st_s, _ = self._best_effort_push(stacks_repo, [f"+{branch_name}"])
-                push_statuses.append(st_s)
+        for grp in groups.values():
+            repo_root: Path = grp["repo_root"]
+            if not (repo_root / ".git").exists():
+                push_statuses.append("local_only")
+                continue
+            self.sync_target_repo(grp["targets"][0])
+            self._commit_proposal_branch(repo_root, grp["lock_name"], branch_name, grp["items"], commit_msg)
+            st, _ = self._best_effort_push(repo_root, grp["remote"], [f"+{branch_name}"])
+            push_statuses.append(st)
 
         updated = self.db.update_proposal(
             proposal_id,
@@ -906,7 +990,7 @@ class SandboxManager:
         return updated
 
     # ------------------------------------------------------------------
-    # 1-Click User Actions (Approve & Deploy / Rework / Manual Edit / Reject / Revert)
+    # 1-Click User Actions (`evolver-web` — ZERO repo code execution!)
     # ------------------------------------------------------------------
     def approve_proposal(self, proposal_id: int) -> dict[str, Any]:
         prop = self.db.get_proposal(proposal_id)
@@ -918,47 +1002,36 @@ class SandboxManager:
         if not files:
             raise ValueError("Proposal contains no file changes.")
 
-        target = get_target(str(prop.get("target") or "study-hub"), allowed_stacks=self.allowed_stacks)
-        vault_entries = [e for e in files if e.get("repo") == "vault"]
-        stack_entries = [e for e in files if e.get("repo") in {"stack", "hub"}]
+        targets = self._resolve_proposal_targets(prop)
+        targets_by_name = {t.name: t for t in targets}
+        default_target = targets[0].name
 
-        # Pre-flight repo readiness & sync before sandbox verification
-        if vault_entries and (self.vault_dir is None or not (self.vault_dir / ".git").exists()):
-            raise ValueError("Study vault Git repository is not mounted.")
-        stacks_repo: Path | None = None
-        if stack_entries:
-            stacks_repo = self._stacks_repo_ready()
-            if stacks_repo is None:
-                raise ValueError("testudines-stacks Git repository is not configured for Evolver.")
-            self._sync_stacks_repo(stacks_repo)
+        # 1. Pure-Python Gate 1 validation (NO py_compile, NO verify.checks in evolver-web!)
+        touched_names = validate_entries_gate1(targets_by_name, files, default_target=default_target)
+        groups = self._group_entries_by_repo(targets_by_name, files, default_target)
 
-        # 1. Fresh 5-gate verification against current live state
-        sb_dir, vault_sb, stack_sb = self._prepare_sandbox_workspace(f"approve-{proposal_id}", target)
-        try:
-            before_vault_all = _snapshot_tree_text(vault_sb) if vault_sb is not None else {}
-            before_stack_all = _snapshot_tree_text(stack_sb) if stack_sb is not None else {}
+        for grp in groups.values():
+            repo_root: Path = grp["repo_root"]
+            if not (repo_root / ".git").exists():
+                raise ValueError(f"Git repository not mounted/cloned: {repo_root}")
+            self.sync_target_repo(grp["targets"][0])
 
-            for entry in files:
-                repo = entry.get("repo")
-                rel = str(entry.get("path") or "").lstrip("/")
-                expected_sha = str(entry.get("original_sha256") or "")
-                current_text = before_vault_all.get(rel, "") if repo == "vault" else before_stack_all.get(rel, "")
-                if expected_sha and _sha256_text(current_text) != expected_sha:
-                    raise ValueError(
-                        f"Conflict on '{rel}': underlying file changed since proposal #{proposal_id} was generated. "
-                        "Use 'Prepracovat agentem' to rebase it cleanly."
-                    )
-            self._apply_entries_to_sandbox(files, vault_sb, stack_sb, strict_roots=True)
-
-            _entries, _scope, _diff, test_report = self.collect_and_verify_changes(
-                target=target,
-                vault_sb=vault_sb,
-                stack_sb=stack_sb,
-                before_vault_all=before_vault_all,
-                before_stack_all=before_stack_all,
-            )
-        finally:
-            self._cleanup_sandbox_workspace(sb_dir)
+        # 2. Pure-Python SHA-256 conflict detection against current HEAD working tree
+        for entry in files:
+            tname = _entry_target_name(entry, default_target)
+            tgt = targets_by_name[tname]
+            rel = str(entry.get("path") or "").lstrip("/")
+            expected_sha = str(entry.get("original_sha256") or "")
+            if not expected_sha:
+                continue
+            target_dir = self._resolve_target_dir_in_repo(tgt)
+            disk_file = _safe_join(target_dir, rel)
+            current_text = disk_file.read_text(encoding="utf-8") if disk_file.is_file() else ""
+            if _sha256_text(current_text) != expected_sha:
+                raise ValueError(
+                    f"Conflict on '{tgt.name}/{rel}': underlying file changed since proposal #{proposal_id} "
+                    "was verified. Use 'Prepracovat agentem' to rebase it cleanly."
+                )
 
         branch_name = str(prop.get("branch_name") or "").strip() or f"agent/proposal-{proposal_id}"
         commit_msg = normalize_conventional_commit(
@@ -966,134 +1039,171 @@ class SandboxManager:
         )
         merge_header = commit_msg.splitlines()[0]
 
-        vault_commit = ""
-        stacks_commit = ""
+        applied_repo_commits: list[tuple[Path, str, str, str, str]] = []  # (root, lock, remote, branch, sha)
+        applied_commits_by_target: dict[str, str] = {}
         push_statuses: list[str] = []
-        deploy_status = "not_needed"
-        deploy_logs = ""
+        deploy_statuses: list[str] = []
+        deploy_logs_chunks: list[str] = []
+        final_status = "approved"
 
-        def _rollback_vault_if_applied() -> None:
-            if vault_commit and self.vault_dir is not None and (self.vault_dir / ".git").exists():
+        def _rollback_all_git(*, push_revert: bool) -> None:
+            nonlocal final_status
+            for root, lock_name, remote, br, sha in reversed(applied_repo_commits):
                 try:
-                    self._revert_commit(self.vault_dir, "study-vault.lock", vault_commit)
-                    self._best_effort_push(self.vault_dir, [self._current_branch(self.vault_dir)])
+                    self._revert_commit(root, lock_name, sha)
+                    if push_revert:
+                        self._best_effort_push(root, remote, [br])
                 except Exception:
                     pass
+            final_status = "rolled_back"
 
-        # 2. Commit latest proposal content & merge vault changes under cross-process flock
-        if vault_entries:
-            assert self.vault_dir is not None
-            self._commit_proposal_branch(self.vault_dir, "study-vault.lock", branch_name, vault_entries, commit_msg)
-            vault_rels = [str(e["path"]).lstrip("/") for e in vault_entries]
-            vault_commit = self._merge_proposal_branch(
-                self.vault_dir,
-                "study-vault.lock",
-                branch_name,
-                vault_rels,
-                f"merge: {merge_header} (#{proposal_id})",
-            )
-            cur_v = self._current_branch(self.vault_dir)
-            st_v, _ = self._best_effort_push(self.vault_dir, [cur_v, f"+{branch_name}"])
-            push_statuses.append(st_v)
-
-        # 3. Commit latest proposal content, merge into testudines-stacks, push to Forgejo, and deploy
-        final_status = "approved"
-        if stack_entries:
-            assert stacks_repo is not None
-            self._commit_proposal_branch(
-                stacks_repo,
-                "stacks-repo.lock",
-                branch_name,
-                stack_entries,
-                commit_msg,
-                path_prefix=target.stack_dir,
-            )
-            touched_s = [f"{target.stack_dir}/{str(e['path']).lstrip('/')}" for e in stack_entries]
+        # 3. Commit & merge per Git repository
+        pushed_by_repo: dict[Path, tuple[str, str]] = {}
+        for root, grp in groups.items():
             try:
-                stacks_commit = self._merge_proposal_branch(
-                    stacks_repo,
-                    "stacks-repo.lock",
+                self._commit_proposal_branch(root, grp["lock_name"], branch_name, grp["items"], commit_msg)
+                touched_rels = [
+                    f"{prefix.strip('/')}/{str(e['path']).lstrip('/')}".strip("/") for prefix, e in grp["items"]
+                ]
+                sha = self._merge_proposal_branch(
+                    root,
+                    grp["lock_name"],
                     branch_name,
-                    touched_s,
+                    touched_rels,
                     f"merge: {merge_header} (#{proposal_id})",
                 )
             except Exception:
-                _rollback_vault_if_applied()
+                _rollback_all_git(push_revert=True)
                 raise
-            cur_s = self._current_branch(stacks_repo)
-            st_s, push_err = self._best_effort_push(stacks_repo, [cur_s, f"+{branch_name}"])
-            push_statuses.append(st_s)
 
-            def _rollback_stacks_and_vault(*, push_revert: bool) -> None:
-                nonlocal final_status
-                self._revert_commit(stacks_repo, "stacks-repo.lock", stacks_commit)
-                if push_revert:
-                    self._best_effort_push(stacks_repo, [cur_s])
-                _rollback_vault_if_applied()
-                final_status = "rolled_back"
+            cur_br = self._current_branch(root, grp["default_branch"])
+            st_p, push_err = self._best_effort_push(root, grp["remote"], [cur_br, f"+{branch_name}"])
+            push_statuses.append(st_p)
+            pushed_by_repo[root] = (st_p, push_err)
+            applied_repo_commits.append((root, grp["lock_name"], grp["remote"], cur_br, sha))
+            for tgt in grp["targets"]:
+                applied_commits_by_target[tgt.name] = sha
 
-            if self.deployer is not None and self.deployer.token:
-                if st_s.startswith("push_failed:"):
-                    deploy_status = f"push_failed_before_deploy: {push_err[:160]}"
-                    deploy_logs = push_err
-                    _rollback_stacks_and_vault(push_revert=False)
-                    self.db.record_deploy(
-                        proposal_id=proposal_id,
-                        stack=target.name,
-                        action="deploy",
-                        status="rolled_back",
-                        reason=f"Skipped deploy because Forgejo push failed: {push_err[:180]}",
-                        logs=deploy_logs,
-                    )
-                else:
-                    try:
-                        dep_res = self.deployer.deploy(
-                            stack=target.name,
-                            remote=self.forgejo_remote,
-                            branch=cur_s,
-                            expected_commit=stacks_commit,
-                            health_url=target.health_url,
-                        )
-                        deploy_status = str(dep_res.get("status") or "unknown")
-                        deploy_logs = str(dep_res.get("logs") or "")
-                        self.db.record_deploy(
-                            proposal_id=proposal_id,
-                            stack=target.name,
-                            action="deploy",
-                            status=deploy_status,
-                            previous_commit=str(dep_res.get("previous_commit") or ""),
-                            deployed_commit=str(dep_res.get("deployed_commit") or ""),
-                            reason=str(dep_res.get("reason") or ""),
-                            logs=deploy_logs,
-                        )
-                        if deploy_status != "deployed":
-                            _rollback_stacks_and_vault(push_revert=True)
-                    except Exception as exc:
-                        deploy_status = f"deploy_error: {str(exc)[:180]}"
-                        deploy_logs = str(exc)
-                        _rollback_stacks_and_vault(push_revert=True)
-                        self.db.record_deploy(
-                            proposal_id=proposal_id,
-                            stack=target.name,
-                            action="deploy",
-                            status="rolled_back",
-                            reason=str(exc)[:200],
-                            logs=deploy_logs,
-                        )
-            else:
-                deploy_status = "git_merged_only"
+        # 4. Dispatch deploy per deployable touched target
+        for tname in touched_names:
+            tgt = targets_by_name[tname]
+            if tgt.deploy.mode == "none":
+                continue
+            root = self._resolve_repo_root(tgt)
+            st_p, push_err = pushed_by_repo.get(root, ("local_only", ""))
+            commit_sha = applied_commits_by_target.get(tname, "")
+
+            if self.deployer is None or not self.deployer.token:
+                deploy_statuses.append(f"{tname}:git_merged_only")
+                continue
+
+            if st_p.startswith("push_failed:"):
+                reason = f"Skipped deploy because push failed: {push_err[:180]}"
+                deploy_statuses.append(f"push_failed_before_deploy: {push_err[:160]}")
+                deploy_logs_chunks.append(f"[{tname}] {reason}")
+                if tgt.deploy.mode == "local_compose":
+                    _rollback_all_git(push_revert=False)
+                self.db.record_deploy(
+                    proposal_id=proposal_id,
+                    stack=tname,
+                    action="deploy",
+                    status="rolled_back" if tgt.deploy.mode == "local_compose" else "skipped",
+                    reason=reason,
+                    logs=push_err,
+                )
+                break
+
+            try:
+                dep_res = self.deployer.deploy(target=tname, expected_commit=commit_sha)
+                d_status = str(dep_res.get("status") or "unknown")
+                d_logs = str(dep_res.get("logs") or "")
+                deploy_statuses.append(d_status)
+                if d_logs:
+                    deploy_logs_chunks.append(f"[{tname}]\n{d_logs}")
+                self.db.record_deploy(
+                    proposal_id=proposal_id,
+                    stack=tname,
+                    action="deploy",
+                    status=d_status,
+                    previous_commit=str(dep_res.get("previous_commit") or ""),
+                    deployed_commit=str(dep_res.get("deployed_commit") or commit_sha),
+                    reason=str(dep_res.get("reason") or ""),
+                    logs=d_logs,
+                )
+                if d_status != "deployed":
+                    if tgt.deploy.mode == "local_compose":
+                        _rollback_all_git(push_revert=True)
+                    elif tgt.deploy.mode == "ssh_script" and d_status == "unreachable":
+                        # Keep Git merge so user can click Retry Deploy once remote host is back.
+                        pass
+            except Exception as exc:
+                err_txt = str(exc)
+                deploy_statuses.append(f"deploy_error: {err_txt[:160]}")
+                deploy_logs_chunks.append(f"[{tname}] {err_txt}")
+                self.db.record_deploy(
+                    proposal_id=proposal_id,
+                    stack=tname,
+                    action="deploy",
+                    status="rolled_back" if tgt.deploy.mode == "local_compose" else "failed",
+                    reason=err_txt[:200],
+                    logs=err_txt,
+                )
+                if tgt.deploy.mode == "local_compose":
+                    _rollback_all_git(push_revert=True)
 
         updated = self.db.update_proposal(
             proposal_id,
-            test_output=test_report,
             status=final_status,
             branch_name=branch_name,
             commit_message=commit_msg,
             push_status=_combine_push_statuses(push_statuses) or str(prop.get("push_status") or ""),
-            vault_applied_commit=vault_commit,
-            stacks_applied_commit=stacks_commit,
-            deploy_status=deploy_status,
-            deploy_logs=deploy_logs,
+            applied_commits=applied_commits_by_target,
+            deploy_status=", ".join(deploy_statuses) if deploy_statuses else "not_needed",
+            deploy_logs="\n\n".join(deploy_logs_chunks),
+        )
+        assert updated is not None
+        return updated
+
+    def retry_deploy(self, proposal_id: int) -> dict[str, Any]:
+        """Re-trigger deployer for an already-approved proposal (e.g. after `unreachable` SSH host)."""
+        prop = self.db.get_proposal(proposal_id)
+        if not prop:
+            raise KeyError(f"Proposal #{proposal_id} not found")
+        if prop["status"] != "approved":
+            raise ValueError(f"Proposal #{proposal_id} must be 'approved' to retry deploy (got '{prop['status']}').")
+        if self.deployer is None or not self.deployer.token:
+            raise ValueError("gitops-deployer is not configured.")
+
+        targets = self._resolve_proposal_targets(prop)
+        applied_commits: dict[str, str] = dict(prop.get("applied_commits") or {})
+        deploy_statuses: list[str] = []
+        deploy_logs_chunks: list[str] = []
+
+        for tgt in targets:
+            if tgt.deploy.mode == "none":
+                continue
+            commit_sha = str(applied_commits.get(tgt.name) or "")
+            dep_res = self.deployer.deploy(target=tgt.name, expected_commit=commit_sha)
+            d_status = str(dep_res.get("status") or "unknown")
+            d_logs = str(dep_res.get("logs") or "")
+            deploy_statuses.append(d_status)
+            if d_logs:
+                deploy_logs_chunks.append(f"[{tgt.name}]\n{d_logs}")
+            self.db.record_deploy(
+                proposal_id=proposal_id,
+                stack=tgt.name,
+                action="retry_deploy",
+                status=d_status,
+                previous_commit=str(dep_res.get("previous_commit") or ""),
+                deployed_commit=str(dep_res.get("deployed_commit") or commit_sha),
+                reason=str(dep_res.get("reason") or ""),
+                logs=d_logs,
+            )
+
+        updated = self.db.update_proposal(
+            proposal_id,
+            deploy_status=", ".join(deploy_statuses) if deploy_statuses else "not_needed",
+            deploy_logs="\n\n".join(deploy_logs_chunks),
         )
         assert updated is not None
         return updated
@@ -1105,9 +1215,11 @@ class SandboxManager:
         if not feedback.strip():
             raise ValueError("Rework feedback cannot be empty.")
         chosen_provider = provider or self.db.get_setting("default_provider", "agy")
+        targets = self._resolve_proposal_targets(prop)
         job = self.db.create_job(
             job_type="rework_proposal",
-            target=str(prop.get("target") or "study-hub"),
+            target=targets[0].name,
+            targets=[t.name for t in targets],
             title=f"Rework proposal #{proposal_id}: {prop['title'][:48]}",
             prompt=feedback.strip(),
             provider=chosen_provider,
@@ -1121,9 +1233,8 @@ class SandboxManager:
         self,
         proposal_id: int,
         edited_files: list[dict[str, str]],
-        *,
-        approve_immediately: bool = True,
     ) -> dict[str, Any]:
+        """Validate Gate 1 in pure Python and enqueue a worker-only `verify_proposal` job (no auto-approve)."""
         prop = self.db.get_proposal(proposal_id)
         if not prop:
             raise KeyError(f"Proposal #{proposal_id} not found")
@@ -1132,47 +1243,41 @@ class SandboxManager:
         if not edited_files:
             raise ValueError("No edited files supplied.")
 
-        target = get_target(str(prop.get("target") or "study-hub"), allowed_stacks=self.allowed_stacks)
+        targets = self._resolve_proposal_targets(prop)
+        targets_by_name = {t.name: t for t in targets}
+        default_target = targets[0].name
+
         edits_map = {
-            (str(f.get("repo")), str(f.get("path")).lstrip("/")): str(f.get("proposed_content", ""))
+            (_entry_target_name(f, default_target), str(f.get("path")).lstrip("/")): str(f.get("proposed_content", ""))
             for f in edited_files
         }
-        sb_dir, vault_sb, stack_sb = self._prepare_sandbox_workspace(f"manual-{proposal_id}", target)
-        try:
-            before_vault_all = _snapshot_tree_text(vault_sb) if vault_sb is not None else {}
-            before_stack_all = _snapshot_tree_text(stack_sb) if stack_sb is not None else {}
-
-            merged_files: list[dict[str, Any]] = []
-            for entry in prop.get("files") or []:
-                key = (str(entry.get("repo")), str(entry.get("path")).lstrip("/"))
-                merged_files.append({**entry, "proposed_content": edits_map.get(key, str(entry.get("proposed_content") or ""))})
-
-            self._apply_entries_to_sandbox(merged_files, vault_sb, stack_sb)
-
-            verified_entries, scope, unified_diff, test_report = self.collect_and_verify_changes(
-                target=target,
-                vault_sb=vault_sb,
-                stack_sb=stack_sb,
-                before_vault_all=before_vault_all,
-                before_stack_all=before_stack_all,
+        merged_files: list[dict[str, Any]] = []
+        for entry in prop.get("files") or []:
+            tname = _entry_target_name(entry, default_target)
+            rel = str(entry.get("path")).lstrip("/")
+            key = (tname, rel)
+            merged_files.append(
+                {
+                    **entry,
+                    "target": tname,
+                    "path": rel,
+                    "proposed_content": edits_map.get(key, str(entry.get("proposed_content") or "")),
+                }
             )
 
-            updated = self.db.update_proposal(
-                proposal_id,
-                scope=scope,
-                files=verified_entries,
-                unified_diff=unified_diff,
-                test_output=test_report,
-                status="pending",
-            )
-            assert updated is not None
-        finally:
-            self._cleanup_sandbox_workspace(sb_dir)
-
-        updated = self.sync_proposal_branch(proposal_id)
-        if approve_immediately:
-            return self.approve_proposal(proposal_id)
-        return updated
+        validate_entries_gate1(targets_by_name, merged_files, default_target=default_target)
+        updated = self.db.update_proposal(proposal_id, files=merged_files, status="verifying")
+        job = self.db.create_job(
+            job_type="verify_proposal",
+            target=default_target,
+            targets=[t.name for t in targets],
+            title=f"Verify manual edit #{proposal_id}",
+            prompt="Re-verify manual edits inside isolated worker sandbox.",
+            provider="none",
+            schedule_mode="immediate",
+            rework_proposal_id=proposal_id,
+        )
+        return {"proposal": updated, "job": job}
 
     def reject_proposal(self, proposal_id: int, feedback: str = "") -> dict[str, Any]:
         prop = self.db.get_proposal(proposal_id)
@@ -1193,65 +1298,71 @@ class SandboxManager:
         if prop["status"] != "approved":
             raise ValueError(f"Only approved proposals can be reverted (current status: '{prop['status']}').")
 
-        target = get_target(str(prop.get("target") or "study-hub"), allowed_stacks=self.allowed_stacks)
+        targets = self._resolve_proposal_targets(prop)
+        targets_by_name = {t.name: t for t in targets}
+        applied_commits: dict[str, str] = dict(prop.get("applied_commits") or {})
+        if not applied_commits:
+            if prop.get("vault_applied_commit") and "study-vault" in targets_by_name:
+                applied_commits["study-vault"] = str(prop["vault_applied_commit"])
+            if prop.get("stacks_applied_commit"):
+                applied_commits[targets[0].name] = str(prop["stacks_applied_commit"])
+
         push_statuses: list[str] = []
-        deploy_status = str(prop.get("deploy_status") or "")
-        deploy_logs = str(prop.get("deploy_logs") or "")
+        deploy_statuses: list[str] = []
+        deploy_logs_chunks: list[str] = []
+        reverted_repos: set[tuple[Path, str]] = set()
 
-        v_sha = str(prop.get("vault_applied_commit") or "").strip()
-        if v_sha and self.vault_dir is not None and (self.vault_dir / ".git").exists():
-            self._revert_commit(self.vault_dir, "study-vault.lock", v_sha)
-            st_v, _ = self._best_effort_push(self.vault_dir, [self._current_branch(self.vault_dir)])
-            push_statuses.append(st_v)
+        for tname, sha in applied_commits.items():
+            if not sha or tname not in targets_by_name:
+                continue
+            tgt = targets_by_name[tname]
+            root = self._resolve_repo_root(tgt)
+            if not (root / ".git").exists() or (root, sha) in reverted_repos:
+                continue
+            rev_sha = self._revert_commit(root, self._lock_name(tgt), sha)
+            reverted_repos.add((root, sha))
+            cur_br = self._current_branch(root, tgt.git.default_branch)
+            st_p, push_err = self._best_effort_push(root, tgt.git.remote, [cur_br])
+            push_statuses.append(st_p)
 
-        s_sha = str(prop.get("stacks_applied_commit") or "").strip()
-        stacks_repo = self._stacks_repo_ready()
-        if s_sha and stacks_repo is not None:
-            rev_sha = self._revert_commit(stacks_repo, "stacks-repo.lock", s_sha)
-            cur_s = self._current_branch(stacks_repo)
-            st_s, push_err = self._best_effort_push(stacks_repo, [cur_s])
-            push_statuses.append(st_s)
-            if self.deployer is not None and self.deployer.token:
-                if st_s.startswith("push_failed:"):
-                    deploy_status = f"revert_push_failed: {push_err[:160]}"
-                    deploy_logs = push_err
+            if tgt.deploy.mode == "local_compose" and self.deployer is not None and self.deployer.token:
+                if st_p.startswith("push_failed:"):
+                    deploy_statuses.append(f"revert_push_failed: {push_err[:160]}")
+                    deploy_logs_chunks.append(push_err)
                     self.db.record_deploy(
                         proposal_id=proposal_id,
-                        stack=target.name,
+                        stack=tname,
                         action="revert",
                         status="failed",
-                        previous_commit=s_sha,
-                        deployed_commit=s_sha,
-                        reason=f"Skipped revert deploy because Forgejo push failed: {push_err[:180]}",
-                        logs=deploy_logs,
+                        previous_commit=sha,
+                        deployed_commit=sha,
+                        reason=f"Skipped revert deploy because push failed: {push_err[:180]}",
+                        logs=push_err,
                     )
                 else:
-                    dep_res = self.deployer.deploy(
-                        stack=target.name,
-                        remote=self.forgejo_remote,
-                        branch=cur_s,
-                        expected_commit=rev_sha,
-                        health_url=target.health_url,
-                    )
-                    deploy_status = f"reverted:{dep_res.get('status', 'ok')}"
-                    deploy_logs = str(dep_res.get("logs") or "")
+                    dep_res = self.deployer.deploy(target=tname, expected_commit=rev_sha)
+                    d_status = str(dep_res.get("status") or "rolled_back")
+                    d_logs = str(dep_res.get("logs") or "")
+                    deploy_statuses.append(f"reverted:{d_status}")
+                    if d_logs:
+                        deploy_logs_chunks.append(f"[{tname}]\n{d_logs}")
                     self.db.record_deploy(
                         proposal_id=proposal_id,
-                        stack=target.name,
+                        stack=tname,
                         action="revert",
-                        status=str(dep_res.get("status") or "rolled_back"),
-                        previous_commit=s_sha,
+                        status=d_status,
+                        previous_commit=sha,
                         deployed_commit=rev_sha,
                         reason=f"User reverted proposal #{proposal_id}",
-                        logs=deploy_logs,
+                        logs=d_logs,
                     )
 
         updated = self.db.update_proposal(
             proposal_id,
             status="reverted",
             push_status=_combine_push_statuses(push_statuses) or str(prop.get("push_status") or ""),
-            deploy_status=deploy_status,
-            deploy_logs=deploy_logs,
+            deploy_status=", ".join(deploy_statuses) if deploy_statuses else str(prop.get("deploy_status") or ""),
+            deploy_logs="\n\n".join(deploy_logs_chunks) if deploy_logs_chunks else str(prop.get("deploy_logs") or ""),
         )
         assert updated is not None
         return updated

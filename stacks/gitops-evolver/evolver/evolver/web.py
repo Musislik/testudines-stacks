@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from evolver.db import EvolverDatabase
 from evolver.quota_client import AVAILABLE_MODELS, QuotaClient, offline_fallback_status
 from evolver.sandbox import DeployerClient, SandboxManager
-from evolver.targets import PROTECTED_STACKS, get_target, list_targets, parse_allowed_stacks
+from evolver.targets import TargetRegistry
 
 QUOTA_BOOL_FIELDS = (
     "agy_gemini_day_protect_5h",
@@ -46,6 +46,7 @@ QUOTA_VALUE_FIELDS = (
 # ----------------------------------------------------------------------
 class TriggerProposalBody(BaseModel):
     target: str = "study-hub"
+    targets: list[str] | None = None
     schedule_mode: str = "drain"
     hint: str = ""
     provider: str | None = None
@@ -57,14 +58,14 @@ class ProposalReworkBody(BaseModel):
 
 
 class ProposalEditedFilePayload(BaseModel):
-    repo: str
+    target: str = ""
+    repo: str = ""
     path: str
     proposed_content: str
 
 
 class ProposalManualEditBody(BaseModel):
     files: list[ProposalEditedFilePayload]
-    approve_immediately: bool = True
 
 
 class ProposalRejectBody(BaseModel):
@@ -104,10 +105,10 @@ def _bool_setting_str(val: bool | str) -> str:
 @dataclass
 class EvolverWebContext:
     db: EvolverDatabase
+    registry: TargetRegistry
     sandbox: SandboxManager
     quota_client: QuotaClient | None
     deployer: DeployerClient | None
-    allowed_stacks: set[str]
     study_hub_public_url: str
 
 
@@ -115,10 +116,9 @@ def create_context(
     *,
     data_dir: Path | str | None = None,
     work_dir: Path | str | None = None,
-    vault_dir: Path | str | None = None,
+    repos_dir: Path | str | None = None,
     stacks_src_dir: Path | str | None = None,
-    stacks_repo_dir: Path | str | None = None,
-    allowed_stacks: set[str] | None = None,
+    targets_file: Path | str | None = None,
     quota_url: str | None = None,
     deployer_url: str | None = None,
     deployer_token: str | None = None,
@@ -127,18 +127,9 @@ def create_context(
 ) -> EvolverWebContext:
     d_dir = Path(data_dir or os.environ.get("EVOLVER_DATA_DIR", "/data"))
     w_dir = Path(work_dir or os.environ.get("EVOLVER_WORK_DIR", "/work"))
-    v_dir = Path(vault_dir or os.environ.get("STUDY_VAULT_DIR", "/vault"))
+    r_dir = Path(repos_dir or os.environ.get("EVOLVER_REPOS_DIR", "/data/repos"))
     s_src = Path(stacks_src_dir or os.environ.get("EVOLVER_STACKS_SRC_DIR", "/stacks-src"))
-    s_repo = (
-        stacks_repo_dir
-        if stacks_repo_dir is not None
-        else os.environ.get("EVOLVER_STACKS_REPO_DIR", "/data/repos/testudines-stacks")
-    )
-    allowed = (
-        {s for s in allowed_stacks if s not in PROTECTED_STACKS}
-        if allowed_stacks is not None
-        else parse_allowed_stacks()
-    )
+    registry = TargetRegistry(targets_file)
 
     d_dir.mkdir(parents=True, exist_ok=True)
     w_dir.mkdir(parents=True, exist_ok=True)
@@ -153,12 +144,10 @@ def create_context(
 
     sandbox = SandboxManager(
         db=db,
-        vault_dir=v_dir if v_dir.is_dir() else None,
+        registry=registry,
+        repos_dir=r_dir,
         stacks_src_dir=s_src,
         work_dir=w_dir,
-        stacks_repo_dir=s_repo,
-        allowed_stacks=allowed,
-        forgejo_remote=os.environ.get("EVOLVER_FORGEJO_REMOTE", "forgejo"),
         ssh_key_path=ssh_key_path,
         known_hosts_path=known_hosts_path,
         deployer=dep,
@@ -166,10 +155,10 @@ def create_context(
     study_url = os.environ.get("STUDY_HUB_PUBLIC_URL", "").strip()
     return EvolverWebContext(
         db=db,
+        registry=registry,
         sandbox=sandbox,
         quota_client=qc,
         deployer=dep,
-        allowed_stacks=allowed,
         study_hub_public_url=study_url,
     )
 
@@ -190,6 +179,10 @@ def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        try:
+            await asyncio.to_thread(ev.sandbox.sync_all_targets)
+        except Exception as exc:
+            print(f"[evolver-web] initial target repo sync warning: {exc}", flush=True)
         sync_task = asyncio.create_task(_branch_sync_loop())
         try:
             yield
@@ -200,7 +193,7 @@ def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
             except asyncio.CancelledError:
                 pass
 
-    app = FastAPI(title="Testudines GitOps Evolver", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="Testudines GitOps Evolver", version="2.0.0", lifespan=lifespan)
     app.state.ev = ev
 
     def _safe_quota_status() -> dict[str, Any]:
@@ -220,11 +213,12 @@ def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
         proposals = ev.db.list_proposals(limit=50)
         jobs = ev.db.list_jobs(limit=40)
         deploys = ev.db.list_deploys(limit=30)
-        targets = list_targets(ev.allowed_stacks)
+        targets = ev.registry.list_summaries(include_disabled=False)
+        all_targets = ev.registry.list_summaries(include_disabled=True)
         quota_info = await asyncio.to_thread(_safe_quota_status)
         settings = quota_info.get("settings") or ev.db.get_all_settings()
         stacks_status = await asyncio.to_thread(ev.deployer.list_stacks) if ev.deployer else []
-        pending_count = sum(1 for p in proposals if p["status"] in {"pending", "reworking"})
+        pending_count = sum(1 for p in proposals if p["status"] in {"pending", "reworking", "verifying"})
 
         study_url = ev.study_hub_public_url
         if not study_url:
@@ -241,6 +235,7 @@ def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
                 "deploys": deploys,
                 "settings": settings,
                 "targets": targets,
+                "all_targets": all_targets,
                 "agy": quota_info.get("agy") or {},
                 "quota": quota_info.get("schedule") or {},
                 "available_models": quota_info.get("available_models") or AVAILABLE_MODELS,
@@ -255,14 +250,22 @@ def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
         props = ev.db.list_proposals(limit=100)
         return {
             "status": "ok",
-            "pending_proposals": sum(1 for p in props if p["status"] in {"pending", "reworking"}),
+            "pending_proposals": sum(1 for p in props if p["status"] in {"pending", "reworking", "verifying"}),
             "queued_jobs": len(ev.db.list_queued_jobs()),
-            "allowed_stacks": sorted(ev.allowed_stacks),
+            "targets": [t.name for t in ev.registry.list_targets()],
         }
 
     @app.get("/api/targets")
-    def get_targets() -> dict[str, Any]:
-        return {"targets": list_targets(ev.allowed_stacks)}
+    def get_targets(include_disabled: bool = False) -> dict[str, Any]:
+        return {"targets": ev.registry.list_summaries(include_disabled=include_disabled)}
+
+    @app.post("/api/targets/sync")
+    async def sync_targets() -> dict[str, Any]:
+        try:
+            results = await asyncio.to_thread(ev.sandbox.sync_all_targets)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {"results": results, "targets": ev.registry.list_summaries(include_disabled=True)}
 
     @app.get("/api/proposals/summary")
     def proposals_summary() -> dict[str, Any]:
@@ -291,21 +294,24 @@ def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
         mode = (body.schedule_mode or "drain").strip()
         if mode not in {"immediate", "drain"}:
             raise HTTPException(status_code=400, detail="schedule_mode must be 'immediate' or 'drain'")
+        requested = body.targets if body.targets else [body.target]
         try:
-            tgt = get_target(body.target, allowed_stacks=ev.allowed_stacks)
+            resolved = ev.registry.resolve_job_targets(requested, include_companions=True)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        primary = resolved[0]
         hint = (body.hint or "").strip()
         prompt = (
             hint
             if hint
-            else f"Autonomous review of {tgt.name}: propose, implement, and test one high-value upgrade or fix."
+            else f"Autonomous review of {primary.name}: propose, implement, and test one high-value upgrade or fix."
         )
         provider = (body.provider or ev.db.get_setting("default_provider", "agy")).strip()
         job = ev.db.create_job(
             job_type="auto_system_improve",
-            target=tgt.name,
-            title=f"Revize {tgt.name}" + (f": {hint[:42]}" if hint else ""),
+            target=primary.name,
+            targets=[t.name for t in resolved],
+            title=f"Revize {primary.name}" + (f": {hint[:42]}" if hint else ""),
             prompt=prompt,
             provider=provider,
             schedule_mode=mode,
@@ -334,14 +340,19 @@ def create_app(ctx: EvolverWebContext | None = None) -> FastAPI:
     def manual_edit_proposal(proposal_id: int, body: ProposalManualEditBody) -> dict[str, Any]:
         try:
             files_payload = [
-                {"repo": f.repo, "path": f.path, "proposed_content": f.proposed_content}
+                {"target": f.target, "repo": f.repo, "path": f.path, "proposed_content": f.proposed_content}
                 for f in body.files
             ]
-            return ev.sandbox.manual_edit_proposal(
-                proposal_id,
-                files_payload,
-                approve_immediately=body.approve_immediately,
-            )
+            return ev.sandbox.manual_edit_proposal(proposal_id, files_payload)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/proposals/{proposal_id}/retry-deploy")
+    def retry_deploy_proposal(proposal_id: int) -> dict[str, Any]:
+        try:
+            return ev.sandbox.retry_deploy(proposal_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

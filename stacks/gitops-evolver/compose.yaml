@@ -66,13 +66,15 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /opt/testudines-stacks:/opt/testudines-stacks
+      - ./targets.yaml:/config/targets.yaml:ro
       - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/ssh:/ssh:ro
       - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/deployer:/data
     environment:
       - TZ=Europe/Prague
       - STACKS_ROOT=/opt/testudines-stacks
-      - EVOLVER_ALLOWED_STACKS=${EVOLVER_ALLOWED_STACKS:-study-hub}
+      - EVOLVER_TARGETS_FILE=/config/targets.yaml
       - DEPLOYER_INTERNAL_TOKEN=${DEPLOYER_INTERNAL_TOKEN}
+      - DEPLOYER_SSH_DIR=/ssh
       - DEPLOYER_GIT_SSH_KEY=/ssh/id_ed25519_agent
       - DEPLOYER_GIT_KNOWN_HOSTS=/ssh/known_hosts
     healthcheck:
@@ -95,6 +97,7 @@ services:
       - "127.0.0.1:3050:3050"
       - "${TAILSCALE_IP}:3050:3050"
     volumes:
+      - ./targets.yaml:/config/targets.yaml:ro
       - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/db:/data/db
       - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/ssh:/data/ssh:ro
       - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/repos:/data/repos
@@ -103,15 +106,13 @@ services:
       - /opt/testudines-stacks:/stacks-src:ro
     environment:
       - TZ=Europe/Prague
+      - EVOLVER_TARGETS_FILE=/config/targets.yaml
       - EVOLVER_DATA_DIR=/data/db
       - EVOLVER_WORK_DIR=/work
-      - STUDY_VAULT_DIR=/vault
+      - EVOLVER_REPOS_DIR=/data/repos
       - EVOLVER_STACKS_SRC_DIR=/stacks-src
-      - EVOLVER_STACKS_REPO_DIR=/data/repos/testudines-stacks
-      - EVOLVER_FORGEJO_REMOTE=${EVOLVER_FORGEJO_REMOTE:-forgejo}
       - EVOLVER_GIT_SSH_KEY=/data/ssh/id_ed25519_agent
       - EVOLVER_GIT_KNOWN_HOSTS=/data/ssh/known_hosts
-      - EVOLVER_ALLOWED_STACKS=${EVOLVER_ALLOWED_STACKS:-study-hub}
       - AGY_QUOTA_URL=${EVOLVER_AGY_QUOTA_URL:-http://agy-quota-evolver:8090}
       - DEPLOYER_URL=http://gitops-deployer:8095
       - DEPLOYER_INTERNAL_TOKEN=${DEPLOYER_INTERNAL_TOKEN}
@@ -140,19 +141,23 @@ services:
     cpus: 2.0
     pids_limit: 256
     volumes:
+      - ./targets.yaml:/config/targets.yaml:ro
       - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/db:/data/db
+      - ${GITOPS_EVOLVER_DATA_DIR:-/mnt/data-sync/gitops-evolver}/repos:/data/repos:ro
       - ${GITOPS_EVOLVER_WORK_DIR:-/mnt/data-nosync/gitops-evolver-work}:/work
+      - ${EVOLVER_TOOLCHAINS_DIR:-/mnt/data-nosync/evolver-toolchains}:/toolchains:ro
       - ${STUDY_VAULT_DIR:-/mnt/data-sync/study-vault}:/vault:ro
       - ${EVOLVER_AGY_HOME_DIR:-/mnt/data-sync/evolver-agy-home}:/agy-home
       - /opt/testudines-stacks:/stacks-src:ro
     environment:
       - TZ=Europe/Prague
       - HOME=/agy-home
+      - UV_CACHE_DIR=/work/uv-cache
+      - EVOLVER_TARGETS_FILE=/config/targets.yaml
       - EVOLVER_DATA_DIR=/data/db
       - EVOLVER_WORK_DIR=/work
-      - STUDY_VAULT_DIR=/vault
+      - EVOLVER_REPOS_DIR=/data/repos
       - EVOLVER_STACKS_SRC_DIR=/stacks-src
-      - EVOLVER_ALLOWED_STACKS=${EVOLVER_ALLOWED_STACKS:-study-hub}
       - AGY_QUOTA_URL=${EVOLVER_AGY_QUOTA_URL:-http://agy-quota-evolver:8090}
       - DEFAULT_PROVIDER=${EVOLVER_DEFAULT_PROVIDER:-agy}
       - GEMINI_API_KEY=${EVOLVER_GEMINI_API_KEY:-}
