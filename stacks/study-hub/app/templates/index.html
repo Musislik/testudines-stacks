@@ -163,6 +163,29 @@
     .muted { color: var(--muted); font-size: 0.88rem; }
     .hidden { display: none; }
     .flash { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; background: #1e3a8a; color: #dbeafe; }
+    .flash.error { background: #7f1d1d; color: #fee2e2; }
+    .pill-btn { cursor: pointer; text-decoration: none; color: inherit; }
+    .advanced-box {
+      margin-top: 14px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #0f172a;
+      padding: 10px 12px;
+    }
+    .advanced-box > summary {
+      cursor: pointer;
+      list-style: none;
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .advanced-box > summary::-webkit-details-marker { display: none; }
+    .advanced-box > summary::before { content: "\25B8"; font-size: 0.85em; color: var(--accent); }
+    .advanced-box[open] > summary::before { content: "\25BE"; }
+    .advanced-box[open] > summary { margin-bottom: 10px; color: var(--text); }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .batch-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
     .check-label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; margin: 0; color: var(--text); font-size: 0.93rem; }
@@ -185,6 +208,34 @@
     .file-chip button { background: transparent; border: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 1rem; line-height: 1; }
     .file-chip button:hover { color: var(--red); }
     .subject-chip { padding: 6px 12px; border-radius: 10px; background: #0f172a; border: 1px solid var(--border); }
+    .pdf-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-top: 1px solid rgba(51, 65, 85, 0.7);
+    }
+    .pdf-row-meta { min-width: 220px; flex: 1 1 260px; }
+    .pdf-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pdf-manage {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #0f172a;
+      padding: 6px 10px;
+    }
+    .pdf-manage > summary {
+      cursor: pointer;
+      list-style: none;
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .pdf-manage > summary::-webkit-details-marker { display: none; }
+    .pdf-manage[open] > summary { margin-bottom: 8px; color: var(--text); }
+    .pdf-manage-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pdf-manage-controls input[type="text"] { width: 170px; padding: 6px 8px; font-size: 0.86rem; }
   </style>
 </head>
 <body>
@@ -192,9 +243,9 @@
     <div class="brand">Study Hub</div>
     <div class="meta-pills">
       <span class="pill">Poznámek: <strong>{{ notes_count }}</strong></span>
-      <span class="pill {% if pending_count > 0 %}warn{% else %}ok{% endif %}">
-        Diffy poznámek: <strong id="hdr-pending">{{ pending_count }}</strong>
-      </span>
+      <button type="button" class="pill pill-btn {% if pending_count > 0 %}warn{% else %}ok{% endif %}" onclick="activateTab('review')">
+        Diffy: <strong id="hdr-pending">{{ pending_count }}</strong>
+      </button>
       <a class="pill {% if evolver_pending_count > 0 %}warn{% else %}info{% endif %}" href="{{ evolver_url }}" style="text-decoration:none;">
         GitOps Evolver (:3050): <strong>{{ evolver_pending_count }}</strong>
       </a>
@@ -225,15 +276,21 @@
   </header>
 
   <nav class="tabs">
-    <button class="active" data-tab="upload">Nahrát / Zadání</button>
-    <button data-tab="review">Diffy poznámek ({{ pending_count }})</button>
-    <button data-tab="queue">Fronta, Kvóta &amp; Nastavení</button>
-    <button data-tab="pdfs">PDF Archiv ({{ pdf_archive.total_files }})</button>
+    <button class="active" data-tab="upload">Nový úkol</button>
+    <button data-tab="review">Diffy ({{ pending_count }})</button>
+    <button data-tab="queue">Fronta{% if active_jobs_count %} ({{ active_jobs_count }}){% endif %}</button>
+    <button data-tab="pdfs">PDF Archiv{% if pdf_archive.total_files %} ({{ pdf_archive.total_files }}){% endif %}</button>
     <button data-tab="anki">Anki &amp; Výpočty</button>
+    <button data-tab="settings">Nastavení</button>
   </nav>
 
   <main>
     <div id="flash-area" class="flash hidden"></div>
+    <datalist id="subject-suggestions">
+      {% for subj in subject_suggestions %}
+      <option value="{{ subj }}"></option>
+      {% endfor %}
+    </datalist>
 
     <!-- TAB 1: UPLOAD & PROMPT -->
     <section id="tab-upload" class="tab-panel active">
@@ -244,11 +301,6 @@
             <div>
               <label for="subject">Předmět / Téma</label>
               <input id="subject" name="subject" type="text" list="subject-suggestions" placeholder="POVa, PSO, RKO, Zephyr..." required />
-              <datalist id="subject-suggestions">
-                {% for s in subject_suggestions %}
-                <option value="{{ s }}"></option>
-                {% endfor %}
-              </datalist>
             </div>
             <div>
               <label for="job_type">Typ úkolu</label>
@@ -260,46 +312,44 @@
             </div>
           </div>
 
-          <div class="grid-2">
-            <div>
-              <label for="title">Název úkolu</label>
-              <input id="title" name="title" type="text" placeholder="Např. P11 - Stereo vize nebo Bayes příklad" required />
-            </div>
-            <div>
-              <label for="target_path">Cílová poznámka (volitelné — pokud upravuješ existující)</label>
-              <input id="target_path" name="target_path" type="text" placeholder="Např. 02_Koncepty/RANSAC.md" />
-            </div>
-          </div>
+          <label for="title">Název úkolu</label>
+          <input id="title" name="title" type="text" placeholder="Např. P11 - Stereo vize nebo Bayes příklad" required />
 
-          <div class="grid-2">
-            <div>
-              <label for="provider">Provider (AI Model)</label>
-              <select id="provider" name="provider">
-                <option value="agy" {% if settings.default_provider == 'agy' %}selected{% endif %}>Antigravity CLI (agy — 5h + týdenní kvóta)</option>
-                <option value="gemini-api" {% if settings.default_provider == 'gemini-api' %}selected{% endif %}>Google Gemini API</option>
-                <option value="claude-api" {% if settings.default_provider == 'claude-api' %}selected{% endif %}>Anthropic Claude API</option>
-              </select>
-            </div>
-            <div>
-              <label for="schedule_mode">Plánování spuštění</label>
-              <select id="schedule_mode" name="schedule_mode">
-                <option value="immediate">Okamžitě</option>
-                <option value="drain">Chytrý Drain (noční přebytek / hodinu před resetem)</option>
-              </select>
-            </div>
-          </div>
-
-          <label for="files">Přílohy (PDF se automaticky archivují podle předmětu na zálohované úložiště; ostatní soubory jako fotky tabule nebo .txt jsou dočasné)</label>
+          <label for="files">Přílohy (jeden nebo více souborů — PDF slidy, fotky tabule nebo textové soubory)</label>
           <input id="files" name="files" type="file" multiple />
           <div id="selected-files-list" class="file-chips"></div>
 
           <label for="prompt">Instrukce / zadání</label>
           <textarea id="prompt" name="prompt" placeholder="Co má agent zpracovat, spočítat nebo vysvětlit..."></textarea>
 
-          <label style="display:flex; align-items:center; gap:8px; color:var(--text); margin-top:12px;">
-            <input type="checkbox" name="allow_api_fallback" value="true" />
-            Při vyčerpané kvótě agy automaticky přepnout na Gemini/Claude API
-          </label>
+          <details id="upload-advanced" class="advanced-box">
+            <summary id="upload-advanced-summary">Pokročilé volby ({{ settings.default_provider }} · okamžitě)</summary>
+            <label for="target_path">Cílová poznámka (volitelné — pokud upravuješ existující)</label>
+            <input id="target_path" name="target_path" type="text" placeholder="Např. 02_Koncepty/RANSAC.md" />
+
+            <div class="grid-2">
+              <div>
+                <label for="provider">Provider (AI Model)</label>
+                <select id="provider" name="provider">
+                  <option value="agy" {% if settings.default_provider == 'agy' %}selected{% endif %}>Antigravity CLI (agy — 5h + týdenní kvóta)</option>
+                  <option value="gemini-api" {% if settings.default_provider == 'gemini-api' %}selected{% endif %}>Google Gemini API</option>
+                  <option value="claude-api" {% if settings.default_provider == 'claude-api' %}selected{% endif %}>Anthropic Claude API</option>
+                </select>
+              </div>
+              <div>
+                <label for="schedule_mode">Plánování spuštění</label>
+                <select id="schedule_mode" name="schedule_mode">
+                  <option value="immediate">Okamžitě</option>
+                  <option value="drain">Chytrý Drain (noční přebytek / hodinu před resetem)</option>
+                </select>
+              </div>
+            </div>
+
+            <label class="check-label" style="margin-top:12px;">
+              <input type="checkbox" name="allow_api_fallback" value="true" />
+              <span>Při vyčerpané kvótě agy automaticky přepnout na Gemini/Claude API</span>
+            </label>
+          </details>
 
           <div class="btn-row">
             <button type="submit" class="btn btn-primary">Zařadit do fronty</button>
@@ -415,147 +465,25 @@
       {% endfor %}
     </section>
 
-    <!-- TAB 3: QUEUE, QUOTA REGULATOR & SETTINGS -->
+    <!-- TAB 3: JOB QUEUE -->
     <section id="tab-queue" class="tab-panel">
       <div class="card">
-        <h2>Dvouvrstvý regulátor agy kvóty (per-pool Gemini &amp; Claude)</h2>
+        <h2>Fronta úloh</h2>
         <p class="muted">
-          Noční drain okno je nastaveno na <strong>{{ settings.agy_night_window }}</strong> (režim poolů: <strong>{{ settings.agy_pool_mode }}</strong>).
-          Každý pool má vlastní ochranu 5h rezervy přes den, noční drain, denní týdenní rezervu a volitelnou týdenní kotvu.
+          Aktivních úloh: <strong>{{ active_jobs_count }}</strong> ·
+          Noční drain: <strong>{{ settings.agy_night_window }}</strong> ·
+          Režim poolů: <strong>{{ settings.agy_pool_mode }}</strong>
           {% if not agy.has_auth_state %}
           <br />Pro první přihlášení spusť přes SSH: <code>docker exec -it study-worker agy</code> a dokonči OAuth v prohlížeči.
           {% endif %}
         </p>
 
-        <div class="grid-2" style="margin:12px 0;">
-          {% for pool_key, p in (quota.pools or {}).items() %}
-          <div class="subcard">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-              <strong>{{ pool_key | upper }} ({{ p.model }})</strong>
-              <span class="status-badge {% if p.can_drain %}status-completed{% else %}status-queued{% endif %}">
-                {% if p.can_drain %}DRAIN POVOLEN{% else %}CHRÁNĚNO{% endif %}
-              </span>
-            </div>
-            <ul class="kv-list">
-              <li><span>5h limit (podlaha {{ p.min_5h_floor_pct }} %):</span><strong>{{ p.five_hour_pct if p.five_hour_pct is not none else '?' }} % {% if p.is_5h_active %}(reset za {{ p.hours_to_5h_reset }} h){% else %}(neaktivní){% endif %}</strong></li>
-              <li><span>Týdenní limit:</span><strong>{{ p.weekly_pct if p.weekly_pct is not none else '?' }} % {% if p.is_weekly_active %}(za {{ p.hours_to_weekly_reset }} h){% else %}(neaktivní){% endif %}</strong></li>
-              <li><span>Týdenní rezerva (základ / efektivní):</span><strong>{{ p.weekly_reserve_pct }} % / {{ p.effective_weekly_reserve_pct }} %</strong></li>
-              <li><span>Přebytek nad rezervou:</span><strong>{{ p.weekly_surplus_pct }} %</strong></li>
-              <li><span>Týdenní kotva:</span><strong>{{ p.anchor_target_hhmm or 'vypnuto' }}{% if p.is_weekly_anchor %} (aktivní){% endif %}</strong></li>
-              <li><span>Stav:</span><code>{{ p.reason }}</code></li>
-            </ul>
-          </div>
-          {% endfor %}
-        </div>
-
         <div class="btn-row">
           <button type="button" class="btn btn-primary" onclick="triggerDrain()">Spustit drain frontu teď</button>
           <button type="button" class="btn btn-ghost" onclick="triggerNoteReview('immediate')">Zkontrolovat náhodnou poznámku teď</button>
-          <a class="btn btn-ghost" href="{{ evolver_url }}">Systémové návrhy v GitOps Evolveru (:3050)</a>
+          <button type="button" class="btn btn-ghost" onclick="activateTab('settings')">Nastavení kvóty</button>
+          <a class="btn btn-ghost" href="{{ evolver_url }}">GitOps Evolver (:3050)</a>
         </div>
-      </div>
-
-      <div class="card">
-        <h2>Nastavení kvóty, modelů a aktuálních předmětů</h2>
-        <form id="settings-form">
-          <h3>1. Aktuální předměty (pro automatickou kontrolu nedotčených sekcí poznámek)</h3>
-          <p class="muted">
-            Zkontrolováno v aktuální verzi: <strong>{{ audit_progress.audited_targets }}</strong> / <strong>{{ audit_progress.total_targets }}</strong> sekcí
-            (nedotčených zbývá: <strong>{{ audit_progress.untouched_targets }}</strong>).
-          </p>
-          {% if vault_subjects %}
-          <div class="subject-chips">
-            {% for subj, cnt in vault_subjects.items() %}
-            {% set prog = audit_progress.per_subject.get(subj, {}) %}
-            <label class="check-label subject-chip">
-              <input type="checkbox" class="active-subject-cb" value="{{ subj }}" {% if subj.lower() in active_subjects_lower %}checked{% endif %} />
-              <span><strong>{{ subj }}</strong> ({{ cnt }} pozn.{% if prog %} · {{ prog.get('untouched', 0) }} nedotč.{% endif %})</span>
-            </label>
-            {% endfor %}
-          </div>
-          {% else %}
-          <p class="muted">Ve vaultu zatím nebyly detekovány žádné předměty.</p>
-          {% endif %}
-
-          <h3 style="margin-top:18px;">2. Globální režim &amp; Noční drain okno</h3>
-          <div class="grid-3">
-            <div>
-              <label for="agy_night_window">Noční drain okno (HH:MM-HH:MM)</label>
-              <input id="agy_night_window" name="agy_night_window" type="text" value="{{ settings.agy_night_window }}" />
-            </div>
-            <div>
-              <label for="agy_pool_mode">Režim výběru agy poolu</label>
-              <select id="agy_pool_mode" name="agy_pool_mode">
-                <option value="auto" {% if settings.agy_pool_mode == 'auto' %}selected{% endif %}>auto (podle volné kvóty a resetů)</option>
-                <option value="gemini" {% if settings.agy_pool_mode == 'gemini' %}selected{% endif %}>pouze Gemini</option>
-                <option value="claude" {% if settings.agy_pool_mode == 'claude' %}selected{% endif %}>pouze Claude</option>
-              </select>
-            </div>
-            <div>
-              <label for="default_provider">Výchozí provider</label>
-              <select id="default_provider" name="default_provider">
-                <option value="agy" {% if settings.default_provider == 'agy' %}selected{% endif %}>agy</option>
-                <option value="gemini-api" {% if settings.default_provider == 'gemini-api' %}selected{% endif %}>gemini-api</option>
-                <option value="claude-api" {% if settings.default_provider == 'claude-api' %}selected{% endif %}>claude-api</option>
-              </select>
-            </div>
-          </div>
-
-          <h3 style="margin-top:18px;">3. Nastavení poolů (Gemini &amp; Claude)</h3>
-          <div class="grid-2">
-            {% for pool_key, pool_title in [('gemini', 'Gemini pool'), ('claude', 'Claude pool')] %}
-            {% set model_key = 'agy_' ~ pool_key ~ '_model' %}
-            {% set day_prot_key = 'agy_' ~ pool_key ~ '_day_protect_5h' %}
-            {% set day_res_key = 'agy_' ~ pool_key ~ '_day_5h_reserve_pct' %}
-            {% set night_en_key = 'agy_' ~ pool_key ~ '_night_drain_enabled' %}
-            {% set wk_pct_key = 'agy_' ~ pool_key ~ '_weekly_pct_per_day' %}
-            {% set wk_anchor_key = 'agy_' ~ pool_key ~ '_weekly_anchor_time' %}
-            {% set cur_model = settings.get(model_key, '') %}
-            {% set pool_models = (available_models or {}).get(pool_key, []) %}
-            <div class="subcard">
-              <h4>{{ pool_title }}</h4>
-              <label for="{{ model_key }}">Model</label>
-              <select id="{{ model_key }}" name="{{ model_key }}">
-                {% for m in pool_models %}
-                <option value="{{ m }}" {% if cur_model == m %}selected{% endif %}>{{ m }}</option>
-                {% endfor %}
-                {% if cur_model and cur_model not in pool_models %}
-                <option value="{{ cur_model }}" selected>{{ cur_model }} (vlastní)</option>
-                {% endif %}
-              </select>
-              <label class="check-label" style="margin-top:10px;">
-                <input type="checkbox" id="{{ day_prot_key }}" {% if settings.get(day_prot_key, '1') == '1' %}checked{% endif %} />
-                <span>Chránit 5h rezervu přes den</span>
-              </label>
-              <label for="{{ day_res_key }}">Denní 5h rezerva (%)</label>
-              <input id="{{ day_res_key }}" name="{{ day_res_key }}" type="number" min="5" max="95" value="{{ settings.get(day_res_key, '30') }}" />
-              <label class="check-label" style="margin-top:10px;">
-                <input type="checkbox" id="{{ night_en_key }}" {% if settings.get(night_en_key, '1') == '1' %}checked{% endif %} />
-                <span>Povolit noční drain</span>
-              </label>
-              <label for="{{ wk_pct_key }}">Týdenní rezerva (% týdne / den)</label>
-              <input id="{{ wk_pct_key }}" name="{{ wk_pct_key }}" type="number" step="0.5" min="0" max="50" value="{{ settings.get(wk_pct_key, '20') }}" />
-              <label for="{{ wk_anchor_key }}">Týdenní kotva (HH:MM, prázdné = vypnuto)</label>
-              <input id="{{ wk_anchor_key }}" name="{{ wk_anchor_key }}" type="text" placeholder="např. 09:00" value="{{ settings.get(wk_anchor_key, '') }}" />
-            </div>
-            {% endfor %}
-          </div>
-
-          <h3 style="margin-top:18px;">4. Autonomie studijního workeru</h3>
-          <div style="display:flex; flex-direction:column; gap:10px; margin-top:10px;">
-            <label class="check-label">
-              <input type="checkbox" id="auto_idle_enabled" {% if settings.auto_idle_enabled == '1' %}checked{% endif %} />
-              <span>Povolit autonomní práci při volné kvótě (<code>00_Inbox/</code> &rarr; náhodná nedotčená sekce aktivních předmětů)</span>
-            </label>
-            <p class="muted" style="margin:0;">
-              Systémové návrhy (Tier 3 sandbox &amp; GitOps deploy) se nyní spravují v nadřazeném <a href="{{ evolver_url }}" style="color:#38bdf8;">GitOps Evolveru (:3050)</a>.
-            </p>
-          </div>
-
-          <div class="btn-row">
-            <button type="submit" class="btn btn-primary">Uložit nastavení</button>
-          </div>
-        </form>
       </div>
 
       {% for job in jobs %}
@@ -592,106 +520,78 @@
       {% endfor %}
     </section>
 
-    <!-- TAB 4: PDF ARCHIVE & SELECTIVE SYNCTHING SYNC -->
+    <!-- TAB 4: PDF ARCHIVE -->
     <section id="tab-pdfs" class="tab-panel">
       <div class="card">
-        <h2>PDF Archiv &amp; Volitelná Syncthing synchronizace</h2>
+        <h2>Kanonický archiv PDF a výběrový Syncthing</h2>
         <p class="muted">
-          Všechna PDF jsou trvale zálohovaná mimo Git v <code>/mnt/data-sync/study-hub/pdfs/&lt;Predmet&gt;/</code>.
-          Do Obsidian vaultu (<code>99_Prilohy/&lt;Predmet&gt;_PDFs/</code>) a Syncthingu se promítají pouze níže zapnuté předměty — vypnutí nejprve stáhne případné úpravy zpět do archivu a poté složku z vaultu odstraní (uvolní místo na PC i mobilu).
+          Celkem v archivu: <strong>{{ pdf_archive.total_files }}</strong> souborů (<strong>{{ pdf_archive.total_mb }} MB</strong>) ·
+          V Syncthingu: <strong>{{ pdf_archive.synced_files }}</strong> souborů (<strong>{{ pdf_archive.synced_mb }} MB</strong>)
+          {% if pdf_archive.synced_subjects %}
+          · Synchronizované předměty: <strong>{{ pdf_archive.synced_subjects | join(', ') }}</strong>
+          {% endif %}
         </p>
-        <div class="grid-3" style="margin:12px 0;">
-          <div class="subcard">
-            <div class="muted">Celkem v zálohovaném archivu</div>
-            <div style="font-size:1.25rem; font-weight:700;">{{ pdf_archive.total_files }} PDF · {{ pdf_archive.total_mb }} MB</div>
-          </div>
-          <div class="subcard">
-            <div class="muted">Aktuálně v Syncthingu</div>
-            <div style="font-size:1.25rem; font-weight:700;">{{ pdf_archive.synced_files }} PDF · {{ pdf_archive.synced_mb }} MB</div>
-          </div>
-          <div class="subcard">
-            <div class="muted">Synchronizované předměty</div>
-            <div style="font-size:1.05rem; font-weight:600;">
-              {% if pdf_archive.synced_subjects %}{{ pdf_archive.synced_subjects | join(', ') }}{% else %}žádné (0 MB){% endif %}
-            </div>
-          </div>
-        </div>
-        <div class="btn-row">
-          <button type="button" class="btn btn-primary" onclick="reconcilePdfArchive()">Synchronizovat vault nyní</button>
+        <p class="muted">
+          Všechna PDF jsou trvale uložena v zálohovaném archivu <code>/data/pdfs/&lt;Předmět&gt;/</code>.
+          Syncthing zrcadlí pouze vybrané předměty do <code>99_Prilohy/&lt;Předmět&gt;_PDFs/</code>.
+          Při vypnutí synchronizace se novější nebo přidaná PDF nejprve bezpečně stáhnou zpět do archivu, až poté se uvolní místo ve vaultu.
+        </p>
+        <div class="btn-row" style="align-items:center;">
+          <button type="button" class="btn btn-primary" onclick="reconcilePdfArchive()">Synchronizovat úpravy z vaultu</button>
+          {% if pdf_archive.total_files > 0 %}
+          <input id="pdf-filter-input" type="text" placeholder="Filtrovat předmět nebo název souboru..." style="max-width:340px;" oninput="filterPdfArchive(this.value)" />
+          {% endif %}
         </div>
       </div>
 
-      {% for s in pdf_archive.subjects %}
-      <div class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+      {% for group in pdf_archive.subjects %}
+      <div class="card pdf-subject-card" data-subject="{{ group.subject }}">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:8px;">
           <div>
-            <strong>{{ s.subject }}</strong>
-            <span class="muted"> · {{ s.count }} PDF · {{ s.total_mb }} MB</span>
+            <strong>{{ group.subject }}</strong>
+            <span class="muted"> · {{ group.count }} souborů · {{ group.total_mb }} MB</span>
           </div>
-          <label class="check-label">
-            <input
-              type="checkbox"
-              class="pdf-sync-toggle"
-              data-subject="{{ s.subject }}"
-              {% if s.sync_enabled %}checked{% endif %}
-            />
-            <span>Synchronizovat do Obsidianu (Syncthing)</span>
-          </label>
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <span class="status-badge {% if group.sync_enabled %}status-completed{% else %}status-queued{% endif %}">
+              {% if group.sync_enabled %}SYNCTHING{% else %}JEN ARCHIV{% endif %}
+            </span>
+            <label class="check-label">
+              <input type="checkbox" data-subject="{{ group.subject }}" {% if group.sync_enabled %}checked{% endif %} onchange="togglePdfSync(this.dataset.subject, this.checked)" />
+              <span>Synchronizovat do vaultu</span>
+            </label>
+          </div>
         </div>
 
-        {% if s.files %}
-        <details style="margin-top:12px;">
-          <summary class="muted" style="cursor:pointer;">Zobrazit soubory ({{ s.count }})</summary>
-          <div style="display:flex; flex-direction:column; gap:10px; margin-top:10px;">
-            {% for f in s.files %}
-            <div class="subcard">
-              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                <div>
-                  <code>{{ f.filename }}</code>
-                  <div class="muted">{{ f.size_label }} · {{ f.modified_at }} UTC · <code>{{ f.vault_rel_path }}</code></div>
-                </div>
-                <span class="status-badge {% if f.synced_in_vault %}status-completed{% else %}status-queued{% endif %}">
-                  {% if f.synced_in_vault %}V SYNCTHINGU{% else %}JEN ARCHIV{% endif %}
-                </span>
-              </div>
-              <div class="btn-row">
-                <a class="btn btn-ghost" href="/api/pdfs/{{ s.subject | urlencode }}/{{ f.filename | urlencode }}" target="_blank" rel="noopener">Otevřít</a>
-                <a class="btn btn-primary" href="/api/pdfs/{{ s.subject | urlencode }}/{{ f.filename | urlencode }}?download=1">Stáhnout</a>
-                <button
-                  type="button"
-                  class="btn btn-amber pdf-move-toggle-btn"
-                  data-subject="{{ s.subject }}"
-                  data-filename="{{ f.filename }}"
-                >Přesunout</button>
-                <button
-                  type="button"
-                  class="btn btn-red pdf-delete-btn"
-                  data-subject="{{ s.subject }}"
-                  data-filename="{{ f.filename }}"
-                >Smazat</button>
-              </div>
-              <div class="pdf-move-box hidden" style="margin-top:10px;" data-subject="{{ s.subject }}" data-filename="{{ f.filename }}">
-                <label>Cílový předmět</label>
-                <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
-                  <input type="text" class="pdf-move-dst" list="subject-suggestions" value="{{ s.subject }}" style="max-width:260px;" />
-                  <button
-                    type="button"
-                    class="btn btn-amber pdf-move-confirm-btn"
-                    data-subject="{{ s.subject }}"
-                    data-filename="{{ f.filename }}"
-                  >Potvrdit přesun</button>
-                </div>
-              </div>
+        {% for pdf in group.files %}
+        <div class="pdf-row" data-pdf-search="{{ (group.subject ~ ' ' ~ pdf.filename) | lower }}">
+          <div class="pdf-row-meta">
+            <div><strong>{{ pdf.filename }}</strong></div>
+            <div class="muted">
+              {{ pdf.size_label }} · {{ pdf.modified_at }}
+              {% if pdf.synced_in_vault %}
+              · <span class="status-badge status-completed">v Syncthingu</span>
+              {% endif %}
             </div>
-            {% endfor %}
           </div>
-        </details>
+          <div class="pdf-row-actions">
+            <a class="btn btn-primary" href="/api/pdfs/{{ group.subject | urlencode }}/{{ pdf.filename | urlencode }}" target="_blank" rel="noopener">Otevřít</a>
+            <a class="btn btn-ghost" href="/api/pdfs/{{ group.subject | urlencode }}/{{ pdf.filename | urlencode }}?download=1">Stáhnout</a>
+            <details class="pdf-manage">
+              <summary>Správa</summary>
+              <div class="pdf-manage-controls">
+                <input type="text" list="subject-suggestions" placeholder="Cílový předmět..." />
+                <button type="button" class="btn btn-amber" data-subject="{{ group.subject }}" data-filename="{{ pdf.filename }}" onclick="movePdfFromButton(this)">Přesunout</button>
+                <button type="button" class="btn btn-red" data-subject="{{ group.subject }}" data-filename="{{ pdf.filename }}" onclick="deletePdfFromButton(this)">Smazat</button>
+              </div>
+            </details>
+          </div>
+        </div>
         {% else %}
-        <p class="muted" style="margin:8px 0 0;">V tomto předmětu zatím nejsou žádná archivovaná PDF.</p>
-        {% endif %}
+        <p class="muted" style="margin:6px 0 0;">V tomto předmětu zatím nejsou žádné uložené PDF soubory.</p>
+        {% endfor %}
       </div>
       {% else %}
-      <div class="card"><p class="muted">Archiv zatím neobsahuje žádná PDF.</p></div>
+      <div class="card"><p class="muted">V archivu zatím nejsou žádná PDF.</p></div>
       {% endfor %}
     </section>
 
@@ -736,15 +636,200 @@
         {% endif %}
       </div>
     </section>
+
+    <!-- TAB 6: SETTINGS & QUOTA DIAGNOSTICS -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="card">
+        <h2>Nastavení kvóty, modelů a aktuálních předmětů</h2>
+        <form id="settings-form">
+          <h3>1. Aktuální předměty (pro automatickou kontrolu nedotčených sekcí poznámek)</h3>
+          <p class="muted">
+            Zkontrolováno v aktuální verzi: <strong>{{ audit_progress.audited_targets }}</strong> / <strong>{{ audit_progress.total_targets }}</strong> sekcí
+            (nedotčených zbývá: <strong>{{ audit_progress.untouched_targets }}</strong>).
+          </p>
+          {% if vault_subjects %}
+          <div class="subject-chips">
+            {% for subj, cnt in vault_subjects.items() %}
+            {% set prog = audit_progress.per_subject.get(subj, {}) %}
+            <label class="check-label subject-chip">
+              <input type="checkbox" class="active-subject-cb" value="{{ subj }}" {% if subj.lower() in active_subjects_lower %}checked{% endif %} />
+              <span><strong>{{ subj }}</strong> ({{ cnt }} pozn.{% if prog %} · {{ prog.get('untouched', 0) }} nedotč.{% endif %})</span>
+            </label>
+            {% endfor %}
+          </div>
+          {% else %}
+          <p class="muted">Ve vaultu zatím nebyly detekovány žádné předměty.</p>
+          {% endif %}
+
+          <h3 style="margin-top:18px;">2. Základní režim &amp; Autonomie</h3>
+          <div class="grid-3">
+            <div>
+              <label for="agy_night_window">Noční drain okno (HH:MM-HH:MM)</label>
+              <input id="agy_night_window" name="agy_night_window" type="text" value="{{ settings.agy_night_window }}" />
+            </div>
+            <div>
+              <label for="agy_pool_mode">Režim výběru agy poolu</label>
+              <select id="agy_pool_mode" name="agy_pool_mode">
+                <option value="auto" {% if settings.agy_pool_mode == 'auto' %}selected{% endif %}>auto (podle volné kvóty a resetů)</option>
+                <option value="gemini" {% if settings.agy_pool_mode == 'gemini' %}selected{% endif %}>pouze Gemini</option>
+                <option value="claude" {% if settings.agy_pool_mode == 'claude' %}selected{% endif %}>pouze Claude</option>
+              </select>
+            </div>
+            <div>
+              <label for="default_provider">Výchozí provider</label>
+              <select id="default_provider" name="default_provider">
+                <option value="agy" {% if settings.default_provider == 'agy' %}selected{% endif %}>agy</option>
+                <option value="gemini-api" {% if settings.default_provider == 'gemini-api' %}selected{% endif %}>gemini-api</option>
+                <option value="claude-api" {% if settings.default_provider == 'claude-api' %}selected{% endif %}>claude-api</option>
+              </select>
+            </div>
+          </div>
+
+          <div style="display:flex; flex-direction:column; gap:10px; margin-top:14px;">
+            <label class="check-label">
+              <input type="checkbox" id="auto_idle_enabled" {% if settings.auto_idle_enabled == '1' %}checked{% endif %} />
+              <span>Povolit autonomní práci při volné kvótě (<code>00_Inbox/</code> &rarr; náhodná nedotčená sekce aktivních předmětů)</span>
+            </label>
+            <p class="muted" style="margin:0;">
+              Systémové návrhy (Tier 3 sandbox &amp; GitOps deploy) se nyní spravují v nadřazeném <a href="{{ evolver_url }}" style="color:#38bdf8;">GitOps Evolveru (:3050)</a>.
+            </p>
+          </div>
+
+          <details id="pool-settings-advanced" class="advanced-box">
+            <summary id="pool-settings-summary">Pokročilé nastavení poolů (Gemini: {{ settings.agy_gemini_model }} · Claude: {{ settings.agy_claude_model }})</summary>
+            <div class="grid-2">
+              {% for pool_key, pool_title in [('gemini', 'Gemini pool'), ('claude', 'Claude pool')] %}
+              {% set model_key = 'agy_' ~ pool_key ~ '_model' %}
+              {% set day_prot_key = 'agy_' ~ pool_key ~ '_day_protect_5h' %}
+              {% set day_res_key = 'agy_' ~ pool_key ~ '_day_5h_reserve_pct' %}
+              {% set night_en_key = 'agy_' ~ pool_key ~ '_night_drain_enabled' %}
+              {% set wk_pct_key = 'agy_' ~ pool_key ~ '_weekly_pct_per_day' %}
+              {% set wk_anchor_key = 'agy_' ~ pool_key ~ '_weekly_anchor_time' %}
+              {% set cur_model = settings.get(model_key, '') %}
+              {% set pool_models = (available_models or {}).get(pool_key, []) %}
+              <div class="subcard">
+                <h4>{{ pool_title }}</h4>
+                <label for="{{ model_key }}">Model</label>
+                <select id="{{ model_key }}" name="{{ model_key }}">
+                  {% for m in pool_models %}
+                  <option value="{{ m }}" {% if cur_model == m %}selected{% endif %}>{{ m }}</option>
+                  {% endfor %}
+                  {% if cur_model and cur_model not in pool_models %}
+                  <option value="{{ cur_model }}" selected>{{ cur_model }} (vlastní)</option>
+                  {% endif %}
+                </select>
+                <label class="check-label" style="margin-top:10px;">
+                  <input type="checkbox" id="{{ day_prot_key }}" {% if settings.get(day_prot_key, '1') == '1' %}checked{% endif %} />
+                  <span>Chránit 5h rezervu přes den</span>
+                </label>
+                <label for="{{ day_res_key }}">Denní 5h rezerva (%)</label>
+                <input id="{{ day_res_key }}" name="{{ day_res_key }}" type="number" min="5" max="95" value="{{ settings.get(day_res_key, '30') }}" />
+                <label class="check-label" style="margin-top:10px;">
+                  <input type="checkbox" id="{{ night_en_key }}" {% if settings.get(night_en_key, '1') == '1' %}checked{% endif %} />
+                  <span>Povolit noční drain</span>
+                </label>
+                <label for="{{ wk_pct_key }}">Týdenní rezerva (% týdne / den)</label>
+                <input id="{{ wk_pct_key }}" name="{{ wk_pct_key }}" type="number" step="0.5" min="0" max="50" value="{{ settings.get(wk_pct_key, '20') }}" />
+                <label for="{{ wk_anchor_key }}">Týdenní kotva (HH:MM, prázdné = vypnuto)</label>
+                <input id="{{ wk_anchor_key }}" name="{{ wk_anchor_key }}" type="text" placeholder="např. 09:00" value="{{ settings.get(wk_anchor_key, '') }}" />
+              </div>
+              {% endfor %}
+            </div>
+          </details>
+
+          <div class="btn-row">
+            <button type="submit" class="btn btn-primary">Uložit nastavení</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <details id="quota-diagnostics" class="advanced-box" style="margin-top:0;">
+          <summary>Detail regulátoru kvóty (Gemini &amp; Claude)</summary>
+          <p class="muted" style="margin-top:0;">
+            Noční drain okno je nastaveno na <strong>{{ settings.agy_night_window }}</strong> (režim poolů: <strong>{{ settings.agy_pool_mode }}</strong>).
+            Každý pool má vlastní ochranu 5h rezervy přes den, noční drain, denní týdenní rezervu a volitelnou týdenní kotvu.
+          </p>
+          <div class="grid-2" style="margin:12px 0 0;">
+            {% for pool_key, p in (quota.pools or {}).items() %}
+            <div class="subcard">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <strong>{{ pool_key | upper }} ({{ p.model }})</strong>
+                <span class="status-badge {% if p.can_drain %}status-completed{% else %}status-queued{% endif %}">
+                  {% if p.can_drain %}DRAIN POVOLEN{% else %}CHRÁNĚNO{% endif %}
+                </span>
+              </div>
+              <ul class="kv-list">
+                <li><span>5h limit (podlaha {{ p.min_5h_floor_pct }} %):</span><strong>{{ p.five_hour_pct if p.five_hour_pct is not none else '?' }} % {% if p.is_5h_active %}(reset za {{ p.hours_to_5h_reset }} h){% else %}(neaktivní){% endif %}</strong></li>
+                <li><span>Týdenní limit:</span><strong>{{ p.weekly_pct if p.weekly_pct is not none else '?' }} % {% if p.is_weekly_active %}(za {{ p.hours_to_weekly_reset }} h){% else %}(neaktivní){% endif %}</strong></li>
+                <li><span>Týdenní rezerva (základ / efektivní):</span><strong>{{ p.weekly_reserve_pct }} % / {{ p.effective_weekly_reserve_pct }} %</strong></li>
+                <li><span>Přebytek nad rezervou:</span><strong>{{ p.weekly_surplus_pct }} %</strong></li>
+                <li><span>Týdenní kotva:</span><strong>{{ p.anchor_target_hhmm or 'vypnuto' }}{% if p.is_weekly_anchor %} (aktivní){% endif %}</strong></li>
+                <li><span>Stav:</span><code>{{ p.reason }}</code></li>
+              </ul>
+            </div>
+            {% endfor %}
+          </div>
+        </details>
+      </div>
+    </section>
   </main>
 
   <script>
     const KATEX_MACROS = {{ katex_macros | tojson }};
 
-    function showFlash(msg) {
+    function showFlash(msg, { isError = false } = {}) {
       const el = document.getElementById("flash-area");
       el.textContent = msg;
+      el.classList.toggle("error", Boolean(isError));
       el.classList.remove("hidden");
+      if (isError && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }
+
+    async function apiRequest(method, url, payload = null) {
+      const opts = { method };
+      if (payload !== null) {
+        opts.headers = { "Content-Type": "application/json" };
+        opts.body = JSON.stringify(payload);
+      }
+      const res = await fetch(url, opts);
+      const data = await res.json().catch(() => ({}));
+      return {
+        ok: res.ok,
+        status: res.status,
+        data,
+        error: data.detail || res.statusText || ("HTTP " + res.status)
+      };
+    }
+
+    async function apiPost(url, payload = null) {
+      return apiRequest("POST", url, payload);
+    }
+
+    async function apiDelete(url) {
+      return apiRequest("DELETE", url);
+    }
+
+    function suggestTitleFromFilename(filename) {
+      const base = String(filename || "").replace(/\.[^.\/\\]+$/, "");
+      return base.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+    }
+
+    function updateUploadAdvancedSummary() {
+      const summaryEl = document.getElementById("upload-advanced-summary");
+      if (!summaryEl) return;
+      const providerEl = document.getElementById("provider");
+      const modeEl = document.getElementById("schedule_mode");
+      const targetEl = document.getElementById("target_path");
+      const fallbackEl = document.querySelector('#upload-advanced input[name="allow_api_fallback"]');
+      const parts = [];
+      if (providerEl && providerEl.value) parts.push(providerEl.value);
+      if (modeEl) parts.push(modeEl.value === "drain" ? "drain" : "okamžitě");
+      if (targetEl && targetEl.value.trim()) parts.push("cíl: " + targetEl.value.trim());
+      if (fallbackEl && fallbackEl.checked) parts.push("API fallback");
+      summaryEl.textContent = "Pokročilé volby" + (parts.length ? " (" + parts.join(" · ") + ")" : "");
     }
 
     function toggleBox(id) {
@@ -844,16 +929,31 @@
 
     if (filesInput) {
       filesInput.addEventListener("change", () => {
-        for (const f of Array.from(filesInput.files || [])) {
+        const added = Array.from(filesInput.files || []);
+        for (const f of added) {
           const exists = selectedFiles.some(
             (existing) => existing.name === f.name && existing.size === f.size && existing.lastModified === f.lastModified
           );
           if (!exists) selectedFiles.push(f);
         }
         filesInput.value = "";
+        const titleInput = document.getElementById("title");
+        if (titleInput && !titleInput.value.trim() && selectedFiles.length > 0) {
+          titleInput.value = suggestTitleFromFilename(selectedFiles[0].name);
+        }
         renderSelectedFiles();
       });
     }
+
+    ["provider", "schedule_mode", "target_path"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener("change", updateUploadAdvancedSummary);
+        el.addEventListener("input", updateUploadAdvancedSummary);
+      }
+    });
+    const fallbackCheckbox = document.querySelector('#upload-advanced input[name="allow_api_fallback"]');
+    if (fallbackCheckbox) fallbackCheckbox.addEventListener("change", updateUploadAdvancedSummary);
 
     document.getElementById("job-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -864,8 +964,8 @@
         : (filesInput && filesInput.files ? Array.from(filesInput.files) : []);
       filesToSend.forEach((f) => fd.append("files", f));
       const res = await fetch("/api/jobs", { method: "POST", body: fd });
-      const data = await res.json();
-      if (!res.ok) return showFlash("Chyba: " + (data.detail || res.statusText));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return showFlash("Chyba: " + (data.detail || res.statusText), { isError: true });
       selectedFiles = [];
       renderSelectedFiles();
       showFlash("Úkol #" + data.id + " zařazen do fronty.");
@@ -900,29 +1000,18 @@
       if (activeSubjectsVal !== undefined) {
         payload.active_subjects = activeSubjectsVal;
       }
-      const res = await fetch("/api/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      if (res.ok) {
-        showFlash("Nastavení uloženo.");
-        setTimeout(() => location.reload(), 600);
-      } else {
-        showFlash("Uložení nastavení selhalo.");
+      const out = await apiPost("/api/settings", payload);
+      if (!out.ok) {
+        return showFlash("Uložení nastavení selhalo: " + out.error, { isError: true });
       }
+      showFlash("Nastavení uloženo.");
+      setTimeout(() => location.reload(), 600);
     });
 
     async function approveDiff(id) {
-      const res = await fetch("/api/diffs/" + id + "/approve", { method: "POST" });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        showFlash("Validace/Schválení selhalo: " + (data.detail || res.statusText));
-        const flashEl = document.getElementById("flash-area");
-        if (flashEl && typeof flashEl.scrollIntoView === "function") {
-          flashEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
-        return;
+      const out = await apiPost("/api/diffs/" + id + "/approve");
+      if (!out.ok) {
+        return showFlash("Validace/Schválení selhalo: " + out.error, { isError: true });
       }
       location.reload();
     }
@@ -930,18 +1019,12 @@
     async function rebaseDiff(id) {
       const btn = document.getElementById("rebase-btn-" + id);
       if (btn) btn.disabled = true;
-      const res = await fetch("/api/diffs/" + id + "/rework", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          feedback: "Rebase navržených změn na aktuální verzi souboru ve vaultu bez přepsání novějších úprav."
-        })
+      const out = await apiPost("/api/diffs/" + id + "/rework", {
+        feedback: "Rebase navržených změn na aktuální verzi souboru ve vaultu bez přepsání novějších úprav."
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      if (!out.ok) {
         if (btn) btn.disabled = false;
-        showFlash("Rebase selhal: " + (data.detail || res.statusText));
-        return;
+        return showFlash("Rebase selhal: " + out.error, { isError: true });
       }
       showFlash("Rebase úloha zařazena do fronty.");
       location.reload();
@@ -996,178 +1079,163 @@
       }
 
       try {
-        const res = await fetch("/api/diffs/approve-batch", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ diff_ids: ids })
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data.detail || res.statusText);
+        const out = await apiPost("/api/diffs/approve-batch", { diff_ids: ids });
+        if (!out.ok) {
+          throw new Error(out.error);
         }
-        showFlash("Hromadně schváleno " + data.count + " změn.");
+        showFlash("Hromadně schváleno " + out.data.count + " změn.");
         location.reload();
       } catch (err) {
         updateBatchSelectionUI();
-        showFlash("Hromadné schválení selhalo: " + (err && err.message ? err.message : String(err)));
-        const flashEl = document.getElementById("flash-area");
-        if (flashEl && typeof flashEl.scrollIntoView === "function") {
-          flashEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
+        showFlash("Hromadné schválení selhalo: " + (err && err.message ? err.message : String(err)), { isError: true });
       }
     }
 
     async function submitRework(id) {
       const feedback = document.getElementById("rework-input-" + id).value;
-      const res = await fetch("/api/diffs/" + id + "/rework", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ feedback })
-      });
-      const data = await res.json();
-      if (!res.ok) return showFlash("Chyba: " + (data.detail || res.statusText));
+      const out = await apiPost("/api/diffs/" + id + "/rework", { feedback });
+      if (!out.ok) return showFlash("Chyba: " + out.error, { isError: true });
       location.reload();
     }
 
     async function submitManualEdit(id) {
       const content = document.getElementById("edit-textarea-" + id).value;
-      const res = await fetch("/api/diffs/" + id + "/manual-edit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content })
-      });
-      const data = await res.json();
-      if (!res.ok) return showFlash("Chyba validace: " + (data.detail || res.statusText));
+      const out = await apiPost("/api/diffs/" + id + "/manual-edit", { content });
+      if (!out.ok) return showFlash("Chyba validace: " + out.error, { isError: true });
       location.reload();
     }
 
     async function rejectDiff(id) {
-      const res = await fetch("/api/diffs/" + id + "/reject", { method: "POST" });
-      if (res.ok) location.reload();
+      const out = await apiPost("/api/diffs/" + id + "/reject");
+      if (!out.ok) return showFlash("Zahození změny selhalo: " + out.error, { isError: true });
+      location.reload();
     }
 
     async function triggerNoteReview(mode) {
-      const res = await fetch("/api/review/trigger", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ schedule_mode: mode })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return showFlash("Nelze spustit kontrolu: " + (data.detail || res.statusText));
-      showFlash("Kontrola poznámky #" + data.id + " zařazena: " + data.title);
+      const out = await apiPost("/api/review/trigger", { schedule_mode: mode });
+      if (!out.ok) return showFlash("Nelze spustit kontrolu: " + out.error, { isError: true });
+      showFlash("Kontrola poznámky #" + out.data.id + " zařazena: " + out.data.title);
       setTimeout(() => location.reload(), 700);
     }
 
     async function retryJob(id) {
-      const res = await fetch("/api/jobs/" + id + "/retry", { method: "POST" });
-      if (res.ok) location.reload();
+      const out = await apiPost("/api/jobs/" + id + "/retry");
+      if (!out.ok) return showFlash("Opakování úlohy selhalo: " + out.error, { isError: true });
+      location.reload();
     }
 
     async function cancelJob(id) {
       if (!confirm("Zrušit úlohu #" + id + "? Dosud nespuštěná úloha už nebude zpracována.")) return;
-      const res = await fetch("/api/jobs/" + id + "/cancel", { method: "POST" });
-      if (res.ok) return location.reload();
-      const data = await res.json().catch(() => ({}));
-      showFlash("Úlohu nelze zrušit: " + (data.detail || res.statusText));
+      const out = await apiPost("/api/jobs/" + id + "/cancel");
+      if (out.ok) return location.reload();
+      showFlash("Úlohu nelze zrušit: " + out.error, { isError: true });
       setTimeout(() => location.reload(), 1200);
     }
 
     async function triggerDrain() {
-      const res = await fetch("/api/queue/trigger-drain", { method: "POST" });
-      const data = await res.json();
-      showFlash("Drain spuštěn (" + data.promoted + " úloh přesunuto).");
+      const out = await apiPost("/api/queue/trigger-drain");
+      if (!out.ok) return showFlash("Spuštění drain fronty selhalo: " + out.error, { isError: true });
+      showFlash("Drain spuštěn (" + out.data.promoted + " úloh přesunuto).");
       setTimeout(() => location.reload(), 700);
     }
 
     async function verifyAllCalc() {
-      const out = document.getElementById("calc-verify-out");
-      out.classList.remove("hidden");
-      out.textContent = "Spouštím Python ověřovací skripty...";
-      const res = await fetch("/api/calc/verify", { method: "POST" });
-      const data = await res.json();
-      out.textContent = (data.ok ? "[OK]\n" : "[CHYBA]\n") + data.output;
+      const outEl = document.getElementById("calc-verify-out");
+      outEl.classList.remove("hidden");
+      outEl.textContent = "Spouštím Python ověřovací skripty...";
+      const out = await apiPost("/api/calc/verify");
+      if (!out.ok) {
+        outEl.textContent = "[CHYBA]\n" + out.error;
+        return;
+      }
+      outEl.textContent = (out.data.ok ? "[OK]\n" : "[CHYBA]\n") + out.data.output;
     }
 
-    async function reconcilePdfArchive() {
-      const res = await fetch("/api/pdfs/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({})
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return showFlash("Synchronizace PDF selhala: " + (data.detail || res.statusText));
-      const s = (data.sync && data.sync.sync) || {};
+    async function togglePdfSync(subject, enabled) {
+      const out = await apiPost("/api/pdfs/sync", { subject, enabled: Boolean(enabled) });
+      if (!out.ok) {
+        showFlash("Změna synchronizace PDF selhala: " + out.error, { isError: true });
+        setTimeout(() => location.reload(), 900);
+        return;
+      }
       showFlash(
-        `Vault synchronizován (do archivu: ${s.pulled_to_archive || 0}, do vaultu: ${s.copied_to_vault || 0}, odebráno z vaultu: ${s.removed_from_vault || 0}).`
+        enabled
+          ? `Synchronizace předmětu ${subject} do vaultu zapnuta.`
+          : `Synchronizace předmětu ${subject} vypnuta (novější soubory byly staženy zpět do archivu).`
       );
       setTimeout(() => location.reload(), 600);
     }
 
-    document.querySelectorAll(".pdf-sync-toggle").forEach((cb) => {
-      cb.addEventListener("change", async () => {
-        const subject = cb.dataset.subject || "";
-        const enabled = cb.checked;
-        cb.disabled = true;
-        const res = await fetch("/api/pdfs/sync", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ subject, enabled })
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          cb.checked = !enabled;
-          cb.disabled = false;
-          return showFlash("Změna syncu PDF selhala: " + (data.detail || res.statusText));
+    async function reconcilePdfArchive() {
+      const out = await apiPost("/api/pdfs/reconcile");
+      if (!out.ok) {
+        return showFlash("Synchronizace PDF archivu selhala: " + out.error, { isError: true });
+      }
+      const s = out.data.sync || {};
+      showFlash(
+        `Synchronizace dokončena: staženo do archivu ${s.pulled_to_archive || 0}, ` +
+        `zkopírováno do vaultu ${s.copied_to_vault || 0}, odebráno z vaultu ${s.removed_from_vault || 0}.`
+      );
+      setTimeout(() => location.reload(), 700);
+    }
+
+    async function movePdfFromButton(btn) {
+      const srcSubject = btn.dataset.subject || "";
+      const filename = btn.dataset.filename || "";
+      const container = btn.closest(".pdf-manage-controls");
+      const input = container ? container.querySelector('input[type="text"]') : null;
+      const dstSubject = input ? input.value.trim() : "";
+      if (!dstSubject) {
+        return showFlash("Zadej cílový předmět pro přesun PDF.", { isError: true });
+      }
+      const out = await apiPost("/api/pdfs/move", {
+        src_subject: srcSubject,
+        filename,
+        dst_subject: dstSubject
+      });
+      if (!out.ok) {
+        return showFlash("Přesun PDF selhal: " + out.error, { isError: true });
+      }
+      showFlash(`Soubor ${filename} přesunut do předmětu ${out.data.subject}.`);
+      setTimeout(() => location.reload(), 600);
+    }
+
+    async function deletePdfFromButton(btn) {
+      const subject = btn.dataset.subject || "";
+      const filename = btn.dataset.filename || "";
+      if (!confirm(`Trvale smazat PDF "${filename}" z předmětu ${subject}?`)) return;
+      const url = "/api/pdfs/" + encodeURIComponent(subject) + "/" + encodeURIComponent(filename);
+      const out = await apiDelete(url);
+      if (!out.ok) {
+        return showFlash("Smazání PDF selhalo: " + out.error, { isError: true });
+      }
+      showFlash(`Soubor ${filename} byl smazán.`);
+      setTimeout(() => location.reload(), 600);
+    }
+
+    function filterPdfArchive(query) {
+      const q = String(query || "").trim().toLowerCase();
+      document.querySelectorAll(".pdf-subject-card").forEach((card) => {
+        const rows = Array.from(card.querySelectorAll(".pdf-row"));
+        if (!rows.length) {
+          const subj = (card.dataset.subject || "").toLowerCase();
+          card.classList.toggle("hidden", Boolean(q) && !subj.includes(q));
+          return;
         }
-        showFlash(enabled ? `Sync PDF zapnut pro ${subject}.` : `Sync PDF vypnut pro ${subject} (upravené kopie zálohovány).`);
-        setTimeout(() => location.reload(), 500);
-      });
-    });
-
-    document.querySelectorAll(".pdf-move-toggle-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const card = btn.closest(".subcard");
-        const box = card ? card.querySelector(".pdf-move-box") : null;
-        if (box) box.classList.toggle("hidden");
-      });
-    });
-
-    document.querySelectorAll(".pdf-move-confirm-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const srcSubject = btn.dataset.subject || "";
-        const filename = btn.dataset.filename || "";
-        const box = btn.closest(".pdf-move-box");
-        const dstInput = box ? box.querySelector(".pdf-move-dst") : null;
-        const dstSubject = dstInput ? dstInput.value.trim() : "";
-        if (!dstSubject) return showFlash("Zadej cílový předmět.");
-        const res = await fetch("/api/pdfs/move", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ src_subject: srcSubject, filename, dst_subject: dstSubject })
+        let visibleCount = 0;
+        rows.forEach((row) => {
+          const hay = row.dataset.pdfSearch || "";
+          const show = !q || hay.includes(q);
+          row.classList.toggle("hidden", !show);
+          if (show) visibleCount += 1;
         });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) return showFlash("Přesun PDF selhal: " + (data.detail || res.statusText));
-        showFlash(`Přesunuto do ${data.subject}/${data.filename}.`);
-        setTimeout(() => location.reload(), 500);
+        card.classList.toggle("hidden", Boolean(q) && visibleCount === 0);
       });
-    });
-
-    document.querySelectorAll(".pdf-delete-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const subject = btn.dataset.subject || "";
-        const filename = btn.dataset.filename || "";
-        if (!confirm(`Trvale smazat PDF "${filename}" z archivu předmětu ${subject} (i ze Syncthingu)?`)) return;
-        const url = `/api/pdfs/${encodeURIComponent(subject)}/${encodeURIComponent(filename)}`;
-        const res = await fetch(url, { method: "DELETE" });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) return showFlash("Smazání PDF selhalo: " + (data.detail || res.statusText));
-        showFlash(`Smazáno ${filename}.`);
-        setTimeout(() => location.reload(), 400);
-      });
-    });
+    }
 
     colorizeDiffs();
     updateBatchSelectionUI();
+    updateUploadAdvancedSummary();
   </script>
 </body>
 </html>
